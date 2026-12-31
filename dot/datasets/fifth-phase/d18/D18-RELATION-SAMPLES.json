@@ -1,0 +1,515 @@
+{
+  "scope": "Hash-only metadata; original source assets stay local. G1 candidate row semantics only; not Raw protocol samples or G2.",
+  "sites": {
+    "E09-archive": {
+      "offline": [
+        {
+          "current_revision_equal": false,
+          "dataset_id": "D18-OFFLINE-09-01",
+          "expected": "Preserve stored status and evidence; event-time AP/Radio/Topology UNKNOWN unless exact historical identity proven; no local/peer interchange.",
+          "local_radio_number": 1,
+          "peer": {
+            "alias_types": [
+              "h3c_r2_derived"
+            ],
+            "candidate_count": 1,
+            "candidate_name_match_count": null,
+            "candidate_section_nonempty_count": 0,
+            "candidate_station_nonempty_count": 0,
+            "derived_alias_candidate_count": 1,
+            "distinct_candidate_ac_count": 1,
+            "distinct_candidate_physical_mac_count": 1,
+            "distinct_candidate_serial_count": 1,
+            "max_priority_candidate_count": 1,
+            "observed_radio_alias_candidate_count": 0
+          },
+          "raw_evidence": {
+            "byte_slice_sha256": "34b1697aabadd483ccb2665bb05b77ac858265303c72bb56cad38db698b0eea4",
+            "computed_line_from_offset": 53623,
+            "offset_line_equal": true,
+            "peer_token_matches_slice": true,
+            "raw_container_sha256": "c453269e4737c27af13c0b9decd87395bd41a94d49d72d8ab27b99c5195513f3",
+            "raw_logical_sha256": "4449c74ec35ae240575e80a6f17aa4394423eae224bcd64688b65e4923f96720",
+            "raw_offset_end": 3369486,
+            "raw_offset_start": 3369329,
+            "slice_length": 157,
+            "source_line_number": 53623,
+            "status": "EXACT_SOURCE_HASH_AND_BYTE_SLICE"
+          },
+          "raw_offset_end": 3369486,
+          "raw_offset_start": 3369329,
+          "session_ref": "4073b485c2fef81afcf2393cbd4bd53a1f7a157c6a8e5801e78b6039aff0a97c",
+          "source_db_sha256": "8983e518911f77d4716e5a7eeb44c804b80866354a602c8914fe41a3074a5f47",
+          "source_file_hashes": {
+            "archive_sha256": null,
+            "bundle_member_sha256": null,
+            "content_sha256": "4449c74ec35ae240575e80a6f17aa4394423eae224bcd64688b65e4923f96720",
+            "raw_sha256": "c453269e4737c27af13c0b9decd87395bd41a94d49d72d8ab27b99c5195513f3",
+            "sha256": "c453269e4737c27af13c0b9decd87395bd41a94d49d72d8ab27b99c5195513f3"
+          },
+          "source_file_ref": "c15ae99e079a2a3d317f148a02b7daab1860dd8a8aabee6dc66b7e55ad53f8f0",
+          "source_line_number": 53623,
+          "source_mapping_status": "ready",
+          "source_revision_present": true,
+          "source_row_ref": "95162d451a98968abc3b172987d757311acf681fe8045549dd136262f24c71a6",
+          "source_row_sha256": "f84d2ae1e3e3a926d61345099cb0a1f7b16b4bbe1a93dcf8c9b5cb0df2997d6b",
+          "stored_has_peer_radio_id": true,
+          "stored_reason": "switch_station_missing",
+          "stored_section_present": false,
+          "stored_station_present": false,
+          "stored_status": "matched"
+        },
+        {
+          "current_revision_equal": false,
+          "dataset_id": "D18-OFFLINE-09-02",
+          "expected": "Preserve stored status and evidence; event-time AP/Radio/Topology UNKNOWN unless exact historical identity proven; no local/peer interchange.",
+          "local_radio_number": 1,
+          "peer": {
+            "alias_types": [],
+            "candidate_count": 0,
+            "candidate_name_match_count": null,
+            "candidate_section_nonempty_count": 0,
+            "candidate_station_nonempty_count": 0,
+            "derived_alias_candidate_count": 0,
+            "distinct_candidate_ac_count": 0,
+            "distinct_candidate_physical_mac_count": 0,
+            "distinct_candidate_serial_count": 0,
+            "max_priority_candidate_count": 0,
+            "observed_radio_alias_candidate_count": 0
+          },
+          "raw_evidence": {
+            "byte_slice_sha256": "32008797a9b0292a5e11492b7a17505565a4b072c4b3f9ea525e078bbce373c1",
+            "computed_line_from_offset": 62076,
+            "offset_line_equal": true,
+            "peer_token_matches_slice": true,
+            "raw_container_sha256": "65f4b78957d28df502ce0171d98bd9b71da78a8f0bf098efce332b53415d28a3",
+            "raw_logical_sha256": "af25bbc3f4babd3369f59dae01fd2be5161cb92e5aaeb4b8a63a7e6e66771e14",
+            "raw_offset_end": 6567277,
+            "raw_offset_start": 6567120,
+            "slice_length": 157,
+            "source_line_number": 62076,
+            "status": "EXACT_SOURCE_HASH_AND_BYTE_SLICE"
+          },
+          "raw_offset_end": 6567277,
+          "raw_offset_start": 6567120,
+          "session_ref": "91a546d2d21dfc926bddd390432a239e317cc45ca70dde0c97c525d9c2b3b27b",
+          "source_db_sha256": "08746ee7562bf3bf73bae060e5ca8e2b141ddc1a003ed69a5625396c61ab2810",
+          "source_file_hashes": {
+            "archive_sha256": null,
+            "bundle_member_sha256": null,
+            "content_sha256": "af25bbc3f4babd3369f59dae01fd2be5161cb92e5aaeb4b8a63a7e6e66771e14",
+            "raw_sha256": "65f4b78957d28df502ce0171d98bd9b71da78a8f0bf098efce332b53415d28a3",
+            "sha256": "65f4b78957d28df502ce0171d98bd9b71da78a8f0bf098efce332b53415d28a3"
+          },
+          "source_file_ref": "5efb663bc45b9afe4b40221c3a032be80a71d9885901e3165258b736d460ea51",
+          "source_line_number": 62076,
+          "source_mapping_status": "ready",
+          "source_revision_present": true,
+          "source_row_ref": "ee1ab5bd0cff36ea88f9aa260f1bcf9e6510ae90d5511313fc205ab7cf55f4ad",
+          "source_row_sha256": "d3ef7f674735d7693d9e2bcb44e4a0fc11ede77ca8c15e7eb81fdc5168da53c2",
+          "stored_has_peer_radio_id": false,
+          "stored_reason": "exact_alias_not_found",
+          "stored_section_present": false,
+          "stored_station_present": false,
+          "stored_status": "unresolved"
+        },
+        {
+          "current_revision_equal": false,
+          "dataset_id": "D18-OFFLINE-09-03",
+          "expected": "Preserve stored status and evidence; event-time AP/Radio/Topology UNKNOWN unless exact historical identity proven; no local/peer interchange.",
+          "local_radio_number": 1,
+          "peer": {
+            "alias_types": [
+              "h3c_r1_derived",
+              "h3c_r2_derived"
+            ],
+            "candidate_count": 2,
+            "candidate_name_match_count": null,
+            "candidate_section_nonempty_count": 0,
+            "candidate_station_nonempty_count": 0,
+            "derived_alias_candidate_count": 2,
+            "distinct_candidate_ac_count": 1,
+            "distinct_candidate_physical_mac_count": 2,
+            "distinct_candidate_serial_count": 2,
+            "max_priority_candidate_count": 2,
+            "observed_radio_alias_candidate_count": 0
+          },
+          "raw_evidence": {
+            "byte_slice_sha256": "2ce51f736598a7b018964c6783ad71c675710207ee80893d1b7730a6a1153751",
+            "computed_line_from_offset": 50343,
+            "offset_line_equal": true,
+            "peer_token_matches_slice": true,
+            "raw_container_sha256": "65f4b78957d28df502ce0171d98bd9b71da78a8f0bf098efce332b53415d28a3",
+            "raw_logical_sha256": "af25bbc3f4babd3369f59dae01fd2be5161cb92e5aaeb4b8a63a7e6e66771e14",
+            "raw_offset_end": 5290925,
+            "raw_offset_start": 5290768,
+            "slice_length": 157,
+            "source_line_number": 50343,
+            "status": "EXACT_SOURCE_HASH_AND_BYTE_SLICE"
+          },
+          "raw_offset_end": 5290925,
+          "raw_offset_start": 5290768,
+          "session_ref": "78817d0c6c5d816242e70d4df6becba108ad4f555b89d9c8a37c35af95da80b5",
+          "source_db_sha256": "08746ee7562bf3bf73bae060e5ca8e2b141ddc1a003ed69a5625396c61ab2810",
+          "source_file_hashes": {
+            "archive_sha256": null,
+            "bundle_member_sha256": null,
+            "content_sha256": "af25bbc3f4babd3369f59dae01fd2be5161cb92e5aaeb4b8a63a7e6e66771e14",
+            "raw_sha256": "65f4b78957d28df502ce0171d98bd9b71da78a8f0bf098efce332b53415d28a3",
+            "sha256": "65f4b78957d28df502ce0171d98bd9b71da78a8f0bf098efce332b53415d28a3"
+          },
+          "source_file_ref": "5efb663bc45b9afe4b40221c3a032be80a71d9885901e3165258b736d460ea51",
+          "source_line_number": 50343,
+          "source_mapping_status": "ready",
+          "source_revision_present": true,
+          "source_row_ref": "58d25562d22f36aaebc7d986a55e0a860ebd1128a176b2915998f3e731c887ac",
+          "source_row_sha256": "d7a6e6985afd02fa53691e265a8dd70009defe44c0ec0dc5799805e2d335fb5b",
+          "stored_has_peer_radio_id": false,
+          "stored_reason": "duplicate_exact_alias",
+          "stored_section_present": false,
+          "stored_station_present": false,
+          "stored_status": "ambiguous"
+        }
+      ],
+      "online": [
+        {
+          "both_current_candidate_intersection": 0,
+          "dataset_id": "D18-ONLINE-09-01",
+          "expected": "peer relationship UNKNOWN; do not use local alias as peer; persisted snapshot/session association only when respective join matches",
+          "local": {
+            "alias_types": [
+              "ac_ap_mac",
+              "base_ap_mac",
+              "legacy_mac"
+            ],
+            "candidate_count": 1,
+            "candidate_name_match_count": null,
+            "candidate_section_nonempty_count": 0,
+            "candidate_station_nonempty_count": 1,
+            "derived_alias_candidate_count": 0,
+            "distinct_candidate_ac_count": 1,
+            "distinct_candidate_physical_mac_count": 1,
+            "distinct_candidate_serial_count": 1,
+            "max_priority_candidate_count": 1,
+            "observed_radio_alias_candidate_count": 0
+          },
+          "local_historic_radio_key_present": false,
+          "peer": {
+            "alias_types": [],
+            "candidate_count": 0,
+            "candidate_name_match_count": null,
+            "candidate_section_nonempty_count": 0,
+            "candidate_station_nonempty_count": 0,
+            "derived_alias_candidate_count": 0,
+            "distinct_candidate_ac_count": 0,
+            "distinct_candidate_physical_mac_count": 0,
+            "distinct_candidate_serial_count": 0,
+            "max_priority_candidate_count": 0,
+            "observed_radio_alias_candidate_count": 0
+          },
+          "peer_historic_radio_key_present": false,
+          "session_ref": "9bcda51bf77b9557b79481881e7de6f54decfda34dddd8d64501b08fdb1640ea",
+          "snapshot_ref": "d9e5f834eda619148abd94ed28c9b5e4b5d9c789d6e70f781cfcc773de1d1ac5",
+          "snapshot_status": "not_checked",
+          "source_db_sha256": "df419d7a07d3d2735312f4401b6f2e6220dd860daf7a3892347c10f4d7c65d43",
+          "source_row_ref": "028d19ef72e129388b5edff4c13e8aac7a4e6da5831bde7ed6b355d747080b6f",
+          "source_row_sha256": "ed226ae864fe822508811a71b4f70c89d7f8f33ffafb9356bb786c3821a3b76d",
+          "stored_reason": "exact_alias_not_found",
+          "stored_status": "unresolved"
+        },
+        {
+          "both_current_candidate_intersection": 0,
+          "dataset_id": "D18-ONLINE-09-02",
+          "expected": "peer relationship UNKNOWN; do not use local alias as peer; persisted snapshot/session association only when respective join matches",
+          "local": {
+            "alias_types": [
+              "h3c_r1_derived",
+              "h3c_r2_derived"
+            ],
+            "candidate_count": 2,
+            "candidate_name_match_count": null,
+            "candidate_section_nonempty_count": 0,
+            "candidate_station_nonempty_count": 0,
+            "derived_alias_candidate_count": 2,
+            "distinct_candidate_ac_count": 1,
+            "distinct_candidate_physical_mac_count": 2,
+            "distinct_candidate_serial_count": 2,
+            "max_priority_candidate_count": 2,
+            "observed_radio_alias_candidate_count": 0
+          },
+          "local_historic_radio_key_present": false,
+          "peer": {
+            "alias_types": [],
+            "candidate_count": 0,
+            "candidate_name_match_count": 0,
+            "candidate_section_nonempty_count": 0,
+            "candidate_station_nonempty_count": 0,
+            "derived_alias_candidate_count": 0,
+            "distinct_candidate_ac_count": 0,
+            "distinct_candidate_physical_mac_count": 0,
+            "distinct_candidate_serial_count": 0,
+            "max_priority_candidate_count": 0,
+            "observed_radio_alias_candidate_count": 0
+          },
+          "peer_historic_radio_key_present": false,
+          "session_ref": "2d8ddaa6cff601183a18b9e2f32d15fd9fe5439bd167877f506e0e387b2344bd",
+          "snapshot_ref": "90dfa75d949dc7795e52b9aa9bb085bd4ca65d4509420e8098a4049871f4789e",
+          "snapshot_status": "not_checked",
+          "source_db_sha256": "df419d7a07d3d2735312f4401b6f2e6220dd860daf7a3892347c10f4d7c65d43",
+          "source_row_ref": "69333b97c1137e550d2a37a8846c832f716416e52d4c659dbc75c61dc5af0cf7",
+          "source_row_sha256": "3b6bd44fea7191fd63c0abfe81ca5d5b529b0ff6228c0bf6ede2c5c4d3aab597",
+          "stored_reason": "exact_alias_not_found",
+          "stored_status": "unresolved"
+        },
+        {
+          "both_current_candidate_intersection": 0,
+          "dataset_id": "D18-ONLINE-09-03",
+          "expected": "peer relationship UNKNOWN; do not use local alias as peer; persisted snapshot/session association only when respective join matches",
+          "local": {
+            "alias_types": [],
+            "candidate_count": 0,
+            "candidate_name_match_count": null,
+            "candidate_section_nonempty_count": 0,
+            "candidate_station_nonempty_count": 0,
+            "derived_alias_candidate_count": 0,
+            "distinct_candidate_ac_count": 0,
+            "distinct_candidate_physical_mac_count": 0,
+            "distinct_candidate_serial_count": 0,
+            "max_priority_candidate_count": 0,
+            "observed_radio_alias_candidate_count": 0
+          },
+          "local_historic_radio_key_present": false,
+          "peer": {
+            "alias_types": [],
+            "candidate_count": 0,
+            "candidate_name_match_count": 0,
+            "candidate_section_nonempty_count": 0,
+            "candidate_station_nonempty_count": 0,
+            "derived_alias_candidate_count": 0,
+            "distinct_candidate_ac_count": 0,
+            "distinct_candidate_physical_mac_count": 0,
+            "distinct_candidate_serial_count": 0,
+            "max_priority_candidate_count": 0,
+            "observed_radio_alias_candidate_count": 0
+          },
+          "peer_historic_radio_key_present": false,
+          "session_ref": "b6873d6d63972ad7c314c720891c86552f41364993af66747b1ea1abdbf554ef",
+          "snapshot_ref": "208137e4de77add6670f7914f0893f81b391e4a88165c03154ae5fbb1d7ae4f4",
+          "snapshot_status": "not_checked",
+          "source_db_sha256": "df419d7a07d3d2735312f4401b6f2e6220dd860daf7a3892347c10f4d7c65d43",
+          "source_row_ref": "e240ca552f2f7c0f3ef28555d51e3d0d5e79068e800e9c48547cea584c5f573f",
+          "source_row_sha256": "1df915edb1f35f45100c8b5963ed9e5d09bb8fe762d756fa9fef160a3d8de59b",
+          "stored_reason": "exact_alias_not_found",
+          "stored_status": "unresolved"
+        }
+      ]
+    },
+    "E10-archive": {
+      "offline": [
+        {
+          "current_revision_equal": false,
+          "dataset_id": "D18-OFFLINE-10-01",
+          "expected": "Preserve stored status and evidence; event-time AP/Radio/Topology UNKNOWN unless exact historical identity proven; no local/peer interchange.",
+          "local_radio_number": 1,
+          "peer": {
+            "alias_types": [
+              "h3c_r1_derived"
+            ],
+            "candidate_count": 1,
+            "candidate_name_match_count": null,
+            "candidate_section_nonempty_count": 0,
+            "candidate_station_nonempty_count": 0,
+            "derived_alias_candidate_count": 1,
+            "distinct_candidate_ac_count": 1,
+            "distinct_candidate_physical_mac_count": 1,
+            "distinct_candidate_serial_count": 1,
+            "max_priority_candidate_count": 1,
+            "observed_radio_alias_candidate_count": 0
+          },
+          "raw_evidence": {
+            "byte_slice_sha256": "21f45247960f3c79c2d56965744b955f922d079180ff5221b6b17e242ddf02fb",
+            "computed_line_from_offset": 4,
+            "offset_line_equal": true,
+            "peer_token_matches_slice": true,
+            "raw_container_sha256": "def185f8983b98bc0f32ef39302a21df28602c2cf5daaa951cbb4fd76dc76377",
+            "raw_logical_sha256": "8e2efa6bbc6b5f697faa88198f64420ed154116e2da92f8c4ad3e9811ca4ccb7",
+            "raw_offset_end": 515,
+            "raw_offset_start": 345,
+            "slice_length": 170,
+            "source_line_number": 4,
+            "status": "EXACT_SOURCE_HASH_AND_BYTE_SLICE"
+          },
+          "raw_offset_end": 515,
+          "raw_offset_start": 345,
+          "session_ref": "6962a8204ff743a09e8eb3ea87dfdd227093959caa47e379bacfde458c59fdcf",
+          "source_db_sha256": "75c84123640ed4885a57413c0968ddb2ce3f84e3a9ff97d0bdf33f149cbf819b",
+          "source_file_hashes": {
+            "archive_sha256": null,
+            "bundle_member_sha256": null,
+            "content_sha256": "8e2efa6bbc6b5f697faa88198f64420ed154116e2da92f8c4ad3e9811ca4ccb7",
+            "raw_sha256": "def185f8983b98bc0f32ef39302a21df28602c2cf5daaa951cbb4fd76dc76377",
+            "sha256": "def185f8983b98bc0f32ef39302a21df28602c2cf5daaa951cbb4fd76dc76377"
+          },
+          "source_file_ref": "a31afc158619d0fe521039c5111b2f02695214113d637fc44389fd2e7822d141",
+          "source_line_number": 4,
+          "source_mapping_status": "ready",
+          "source_revision_present": true,
+          "source_row_ref": "afe03dba28aed163b37d9652d48e11f6a702591d70862c8c88776c7b4007c2de",
+          "source_row_sha256": "464fde9fdf2ed73cac597d860d88bf6feb107b104e0c3332f4ce49eae95ede55",
+          "stored_has_peer_radio_id": true,
+          "stored_reason": "switch_station_missing",
+          "stored_section_present": false,
+          "stored_station_present": false,
+          "stored_status": "matched"
+        },
+        {
+          "current_revision_equal": false,
+          "dataset_id": "D18-OFFLINE-10-02",
+          "expected": "Preserve stored status and evidence; event-time AP/Radio/Topology UNKNOWN unless exact historical identity proven; no local/peer interchange.",
+          "local_radio_number": 1,
+          "peer": {
+            "alias_types": [
+              "h3c_r1_derived"
+            ],
+            "candidate_count": 1,
+            "candidate_name_match_count": null,
+            "candidate_section_nonempty_count": 0,
+            "candidate_station_nonempty_count": 0,
+            "derived_alias_candidate_count": 1,
+            "distinct_candidate_ac_count": 1,
+            "distinct_candidate_physical_mac_count": 1,
+            "distinct_candidate_serial_count": 1,
+            "max_priority_candidate_count": 1,
+            "observed_radio_alias_candidate_count": 0
+          },
+          "raw_evidence": {
+            "status": "ISOLATED_RAW_NOT_AVAILABLE"
+          },
+          "raw_offset_end": 14629117,
+          "raw_offset_start": 14628957,
+          "session_ref": "9687f130149f01402f5be8d8613f7ff5bf60095569529c50d99a50f73a0767a7",
+          "source_db_sha256": "5bd8898c3f702c27115d9937a6d578d40a6f2e82c5500239115ab8f304730e67",
+          "source_file_hashes": {
+            "archive_sha256": null,
+            "bundle_member_sha256": null,
+            "content_sha256": "82b07650faaf28f9d9192aa3304f94cdb6ebd9f984bebfd6c4bfb3fbb13c466c",
+            "raw_sha256": "947c69628434e85291c498900870fa32b02ff8f57f3e67e72ff5fc54dbf64f50",
+            "sha256": "947c69628434e85291c498900870fa32b02ff8f57f3e67e72ff5fc54dbf64f50"
+          },
+          "source_file_ref": "12e60b3ded5deb4754654a1ff4d2f050127d1afab31a95eaad735f4b03a3a868",
+          "source_line_number": 132862,
+          "source_mapping_status": "unknown",
+          "source_revision_present": true,
+          "source_row_ref": "c10d33e60115c9ef18838de777e9f29dbb76d675f3359d557345d0ae45502803",
+          "source_row_sha256": "5bb8cafe79994deaf8f453190132b562b471742b2ce97b517908c5d567595f3c",
+          "stored_has_peer_radio_id": true,
+          "stored_reason": "station_topology_missing",
+          "stored_section_present": false,
+          "stored_station_present": false,
+          "stored_status": "matched"
+        },
+        {
+          "current_revision_equal": false,
+          "dataset_id": "D18-OFFLINE-10-03",
+          "expected": "Preserve stored status and evidence; event-time AP/Radio/Topology UNKNOWN unless exact historical identity proven; no local/peer interchange.",
+          "local_radio_number": 1,
+          "peer": {
+            "alias_types": [
+              "h3c_r2_derived"
+            ],
+            "candidate_count": 1,
+            "candidate_name_match_count": null,
+            "candidate_section_nonempty_count": 0,
+            "candidate_station_nonempty_count": 0,
+            "derived_alias_candidate_count": 1,
+            "distinct_candidate_ac_count": 1,
+            "distinct_candidate_physical_mac_count": 1,
+            "distinct_candidate_serial_count": 1,
+            "max_priority_candidate_count": 1,
+            "observed_radio_alias_candidate_count": 0
+          },
+          "raw_evidence": {
+            "byte_slice_sha256": "c81719841a3f9c87674d86fa346093cb6c142b7cd1e29fe77da0d66a5972ceca",
+            "computed_line_from_offset": 4,
+            "offset_line_equal": true,
+            "peer_token_matches_slice": true,
+            "raw_container_sha256": "cfaa3174a75bb97e588c7c721ce04e44486d5c4a5f36a531214650c1fecf3372",
+            "raw_logical_sha256": "94481a0ca1b7eab1175aa4ffa1bcc91a19554b0c7d991c891f64f48787d874cf",
+            "raw_offset_end": 527,
+            "raw_offset_start": 345,
+            "slice_length": 182,
+            "source_line_number": 4,
+            "status": "EXACT_SOURCE_HASH_AND_BYTE_SLICE"
+          },
+          "raw_offset_end": 527,
+          "raw_offset_start": 345,
+          "session_ref": "f092dfecd168b17fe44e070db466d8a2ad331fa535e0a7239d7c5b344439897d",
+          "source_db_sha256": "3fc7ffff0b3ce1f5d08fe9d2f74441a4af0e23c7d36084b4e4854857de94fb8f",
+          "source_file_hashes": {
+            "archive_sha256": null,
+            "bundle_member_sha256": null,
+            "content_sha256": "94481a0ca1b7eab1175aa4ffa1bcc91a19554b0c7d991c891f64f48787d874cf",
+            "raw_sha256": "cfaa3174a75bb97e588c7c721ce04e44486d5c4a5f36a531214650c1fecf3372",
+            "sha256": "cfaa3174a75bb97e588c7c721ce04e44486d5c4a5f36a531214650c1fecf3372"
+          },
+          "source_file_ref": "39a714d130248291072fc925885b19a8337baef61b9230d55d2d92622159c66a",
+          "source_line_number": 4,
+          "source_mapping_status": "unknown",
+          "source_revision_present": true,
+          "source_row_ref": "6f4dc1730fe9aacfbae507105aeb30ad5d21ef2b9ff127927f2b3d4a0e681064",
+          "source_row_sha256": "5cc399c06c7ef608ce808c44a23259bc87c2cd2e40f62449a81acb21f86860d8",
+          "stored_has_peer_radio_id": false,
+          "stored_reason": "EMPTY_OR_OTHER",
+          "stored_section_present": false,
+          "stored_station_present": false,
+          "stored_status": "unresolved"
+        }
+      ],
+      "online": [
+        {
+          "both_current_candidate_intersection": 0,
+          "dataset_id": "D18-ONLINE-10-01",
+          "expected": "peer relationship UNKNOWN; do not use local alias as peer; persisted snapshot/session association only when respective join matches",
+          "local": {
+            "alias_types": [
+              "h3c_r2_derived"
+            ],
+            "candidate_count": 1,
+            "candidate_name_match_count": null,
+            "candidate_section_nonempty_count": 0,
+            "candidate_station_nonempty_count": 0,
+            "derived_alias_candidate_count": 1,
+            "distinct_candidate_ac_count": 1,
+            "distinct_candidate_physical_mac_count": 1,
+            "distinct_candidate_serial_count": 1,
+            "max_priority_candidate_count": 1,
+            "observed_radio_alias_candidate_count": 0
+          },
+          "local_historic_radio_key_present": false,
+          "peer": {
+            "alias_types": [],
+            "candidate_count": 0,
+            "candidate_name_match_count": 0,
+            "candidate_section_nonempty_count": 0,
+            "candidate_station_nonempty_count": 0,
+            "derived_alias_candidate_count": 0,
+            "distinct_candidate_ac_count": 0,
+            "distinct_candidate_physical_mac_count": 0,
+            "distinct_candidate_serial_count": 0,
+            "max_priority_candidate_count": 0,
+            "observed_radio_alias_candidate_count": 0
+          },
+          "peer_historic_radio_key_present": false,
+          "session_ref": "69076192913a35e36b945e0425091b5ed04d2da542664464c1688db0326b3e1b",
+          "snapshot_ref": "19e81347a4fc198e2c22428dc825ef07cd9e199175587adbc0e6083ee913c3d5",
+          "snapshot_status": "not_checked",
+          "source_db_sha256": "26fc0b3d596c6564595eef4e4c96fa264522305aa8aeadff53d4ef9010a5d3f7",
+          "source_row_ref": "616405e0564b8ed5efefc494488d9bc83f5274a4ad8088b0f303cdb8b1a557d9",
+          "source_row_sha256": "d22581e21a0661a6475a0114264d1dce2c993c5df360bd714ba25cf2767099e9",
+          "stored_reason": "exact_alias_not_found",
+          "stored_status": "unresolved"
+        }
+      ]
+    }
+  }
+}
