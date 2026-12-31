@@ -2,7 +2,14 @@
 
 ## 使用范围
 
-上一轮接管报告核对 `nc-v2@90373f2f7519711445212705823e92c0fe590b5b` 的阶段交付。三项验收门分别见[统一采集引擎](V2-Collection-Engine-Acceptance.md)、[四库一致性](V2-Four-Store-Acceptance.md)及 [V1 运行隔离](V2-V1-Runtime-Isolation-Acceptance.md)。[CW 六项集成](V2-CW-Integration-Acceptance.md)已完成主线集成验证。历史提交 `2675084793fa101edc6e362ff9c4a68fa048a9cb` 调整通用 Backend 的 [设备任务计划 API](../../src/netconsole/backend/api/device_operations_router.py) 及 [UUID 请求和局点 JSON 存储](../../src/netconsole/services/device_task_service.py)。该 SHA 的 [设备任务回归](../../tests/test_device_task_center.py) 62 PASS。正式 Product 的任务创建仍由 [Ground 原生表单](../../apps/desktop_renderer/src/views/rail-transit/GroundNativeStartPlan.vue) 接入 [Persistent Catalog](../../src/netconsole/backend/v2_persistent_catalog.py)。初次盘点为 `c81b6adf53109bd6c37b2ec0a1c604ff6a0581f0`，C086/E097 核对 `67340cf6407aaedf848517aad34b8a9d3e2160f5`，F103/A100/B095 核对 `9600cd0aca37d743aeee77709f803bdefb8d2aff`。下文各次验收以原源码 SHA 计证。V1 参考为冻结的 `nc-v1@3c4c23fd2681a2058f00d69318fce51364ea2234`，`main` 同 SHA。V2 产品以[架构清单](../../config/architecture/product_architecture.json)、[版本源码](../../src/netconsole/core/version.py)、[功能注册](../../src/netconsole/core/feature_registry.py)和[路径解析](../../src/netconsole/core/paths.py)为准。历史测试结果按原提交理解，现场部署状态待核。
+当前接管基线回读为 GitHub `nc-v2@8308aadb8a6e402ffca2349c874d8e464596136a`。三项验收门分别见[统一采集引擎](V2-Collection-Engine-Acceptance.md)、[四库一致性](V2-Four-Store-Acceptance.md)及 [V1 运行隔离](V2-V1-Runtime-Isolation-Acceptance.md)。[CW 六项集成](V2-CW-Integration-Acceptance.md)和 J012/J013 的历史结果继续按各自实际 SHA、环境和测试范围计证。V1 参考为冻结资产，V2 产品以[架构清单](../../config/architecture/product_architecture.json)、[版本源码](../../src/netconsole/core/version.py)、[功能注册](../../src/netconsole/core/feature_registry.py)和[路径解析](../../src/netconsole/core/paths.py)为准。历史测试结果按原提交理解，现场部署状态待核。
+
+## J015 当前主线回读与剩余公共缺口
+
+- **W247/W251 已进入主线等价提交。** W247 `617e6440f100c514811e49688a13b99294a616db` 已由主线 `eb220b91492436d596f128bec0774f36b3c86d5a` 合入，W251 `343275fe2932d5c81550265bc7bbdf8ac80d8533` 已由主线 `8308aadb8a6e402ffca2349c874d8e464596136a` 合入。两项均以 patch-id 回读确认，不能重复开发。
+- **V1 旧入口仍为 PARTIAL。** 六类消费者继续分别记录正式 Product、普通 Backend、TEST/fixtures、构建与启动、迁移/保全和历史工具。`electron_runtime` 仍是 POSIX TEST replay sidecar 消费者，普通 Backend、迁移工具及旧仓储仍有隔离消费者。W251 删除无消费者的旧 MESH parser，不代表所有旧运行入口已退役，也不改变 Gate C 的 `PARTIAL`。
+- **Gate A fixed-grant bypass 仍未关闭。** 现有定向证据证明通常有限采集经公共 Scheduler、Admission 和 SSH 预算运行。固定授权路径最终调用共享有限执行函数，但 `run_fixed` 保留独立 fixed-owner/占用集合，交换机服务明确记载 fixed grant 没有 live exact stop route，Catalog 的固定授权历史读取也有 owner-specific 分支。当前没有跨来源证据证明固定授权与公共准入、停止、排空和预算统计在所有正式来源上完全同一边界，因此该项继续记为 `PARTIAL`，不得改成 Gate A PASS。
+- **历史证据范围不变。** 既有 PASS、SKIP、FAIL、NOT VERIFIED 继续绑定原 SHA、原环境和原测试范围。Windows GUI、同源正式制品、真实设备及长稳不因本次文档更新而变为已验证。
 
 ## P0 十源业务接管矩阵
 

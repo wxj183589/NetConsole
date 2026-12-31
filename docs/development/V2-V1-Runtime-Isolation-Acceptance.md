@@ -1,10 +1,17 @@
 # Gate C：V2 产品运行隔离与 V1 退役证据
 
-本轮集成核对到 GitHub `nc-v2@bb22eb324643ccb6bd6d963943c7762bb8c1dc85`。E201 负责历史源码、受管 Backend 和隔离候选验证，ROG 负责主线集成和产品验收。E201 从 `22141e3920f015685997c1872255341f0b91ac8f` 建立，在 GitHub `nc-v2@340d70a30b96ceecdc1112e418a8f7e5f0c1a4d6` 上提交连接修复 `4f7d28d0e6447b6e5bbbe8ce735f72383d23bcf9`。E201 自动化结果绑定到相应的实际测试提交。GitHub 冻结的 `main` 与 `nc-v1` 均回读为 `3c4c23fd2681a2058f00d69318fce51364ea2234`，冻结源码版本标记为 `v1.5.30`。
+历史证据按各自实际测试 SHA 保留。当前主线回读为 GitHub `nc-v2@8308aadb8a6e402ffca2349c874d8e464596136a`。E201 及其后续 J008-J013 证据仍按原提交和环境解释，不能改写为当前 SHA 的新运行验证。GitHub 冻结的 `main` 与 `nc-v1` 继续按冻结资产处理。
 
 **Gate C 为 PARTIAL。** 正式入口、受管调用、旧入口拒绝及构建隔离的定向验证通过。待验范围包括同源正式制品、实际运行中的 Backend 构建身份、Windows GUI、V1 实物保全和现场停用。V1 历史批量导入继续暂缓。[接管缺口](V2-Takeover-Gaps.md) · [数据保全](V1-Data-Preservation-Plan.md) · [V1 退役路线](V1-Retirement-Roadmap.md)
 
 报告提交前，GitHub 主线回读到 `ceba9233feb8185bf49c17c29716c4925f122ec7`。相对 E201 测试基线，新增驻留计划管理和调度器顺序变更，涉及持久 Catalog 的业务路由及调度执行链。报告中的 Backend 测试状态仍绑定表中的实际测试版本。
+
+## J015 当前主线回读
+
+- **W247 已合入。** CW 分支 `cw/product-ui-22141` 的 W247 提交 `617e6440f100c514811e49688a13b99294a616db` 与主线 `eb220b91492436d596f128bec0774f36b3c86d5a` 的 patch-id 一致。主线已退役无消费者的旧 MR runtime layer，并将在线 MR 调度实现归位到 V2 服务路径。该结果只证明该切片已合入，不代表所有旧运行入口均已退役。
+- **W251 已合入。** CW 分支提交 `343275fe2932d5c81550265bc7bbdf8ac80d8533` 与当前主线 `8308aadb8a6e402ffca2349c874d8e464596136a` 的 patch-id 一致。`src/netconsole/core/mr_collect/parser/mesh_parser.py` 已确认在正式代码、测试和 Product 构建图中无消费者并删除。旧 MESH 适配器删除仍不等于旧运行入口整体关闭。
+- **六类消费者边界保持 PARTIAL。** 正式 Product 的 V2 入口和受管源码路径继续按整数身份、Product child、四库和公共 Tasks 验证。普通 Backend、`electron_runtime` 的 POSIX TEST replay sidecar、测试夹具、打包/启动辅助路径以及迁移和历史保全工具仍分别存在隔离消费者。它们必须继续按六类消费者记录，不能因为 W247/W251 的无消费者删除就改记为全部退役。
+- **Gate C 不变。** 当前仍为 `PARTIAL`。W247/W251 只更新已完成的退役切片，未改变同源 Electron 制品、Backend 构建身份、Windows GUI、真实资产保全和现场停用的未验证边界。历史测试中的 PASS、SKIP、FAIL 和 NOT VERIFIED 继续绑定原 SHA、原环境和原测试范围。
 
 ## 六类消费者与处置
 
