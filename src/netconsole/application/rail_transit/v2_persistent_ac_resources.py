@@ -406,11 +406,6 @@ def _native_capture_from_receipt(item, payload: bytes, receipt: bytes) -> Intege
 
 def read_ac_switch_over_report(site, task_id: int, session_id: int, receipt_sha256: str) -> tuple[dict, CollectionHistoryItem, bytes]:
     """Project one AC-reported report with the original capture's provenance."""
-    from netconsole.core.ap_identity.normalizers import normalize_mac_key
-    from netconsole.application.rail_transit.v2_fit_ap_connection_time_updates import _unique_rows_by_name
-    from netconsole.application.rail_transit.v2_fit_ap_snapshot_events import _apid
-    from netconsole.parsers.h3c.ac.wlan_ap_address_parser import parse_wlan_ap_addresses
-    from netconsole.parsers.h3c.ac.wlan_ap_parser import parse_wlan_ap_list
     from netconsole.parsers.h3c.ac.wlan_ap_switch_over_record_parser import parse_wlan_ap_switch_over_record
     from netconsole.repositories.v2_persistent_collection_tasks import read_exact_persisted_task_raw_evidence
 
@@ -439,20 +434,10 @@ def read_ac_switch_over_report(site, task_id: int, session_id: int, receipt_sha2
         # prompt or a header without rows cannot establish an empty report.
         return {**report, "status": "unparseable"}, item, payload
 
-    inventory = parse_wlan_ap_list(outputs["display wlan ap all"])
-    apids = Counter(_apid(row.get("apid")) for row in inventory)
-    inventory_by_name = _unique_rows_by_name(inventory)
-    addresses = [row for line in outputs["display wlan ap all address"].splitlines()
-                 for row in parse_wlan_ap_addresses(line).values()]
-    addresses_by_name = _unique_rows_by_name(addresses)
-    macs = Counter(normalize_mac_key(row.get("ap_mac")) for row in addresses)
     for record in records:
-        name = record["reported_ap_name"]
-        inventory_row, address = inventory_by_name.get(name), addresses_by_name.get(name)
-        apid = _apid(inventory_row.get("apid")) if inventory_row else None
-        mac = normalize_mac_key(address.get("ap_mac")) if address else None
-        record["ap_mac"] = (mac if apid is not None and apids[apid] == 1 and mac is not None
-                            and mac != "000000000000" and not int(mac[:2], 16) & 1 and macs[mac] == 1 else None)
+        # This report carries no event-time MAC. Even a unique same-name AP in
+        # the capture inventory may be a successor to the historical event's AP.
+        record["ap_mac"] = None
     return {**report, "status": "observed" if complete else "partial", "records": records}, item, payload
 
 
