@@ -780,9 +780,10 @@ def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id
             run = key[:3]
             if selected:
                 with ExitStack() as imported_pins:
-                    imported=read_imported_syslog_segment(site,root,imported_pins,run_id=run_id,session_id=session_id,stream_id=stream_id,segment_id=segment_id,include_radio_events=include_radio_events,include_original_payloads=include_original_payloads,_page_ledger=page_ledger)
+                    imported=read_imported_syslog_segment(site,root,imported_pins,run_id=run_id,session_id=session_id,stream_id=stream_id,segment_id=segment_id,include_radio_events=True,include_original_payloads=True,_page_ledger=page_ledger)
                 if imported is not None:
                     _bound,full,_payload,_receipt=imported[:4]
+                    payloads = imported[5]
                     events=imported[4] if include_radio_events else None
                     origins[key]="MACHINE_RETURN"
                     if include_original_payloads:
@@ -795,9 +796,10 @@ def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id
                     evidence, closed = runs[run][:2]
                     native = read_enrolled_syslog_segment(
                         runtime, site, root, evidence, closed, run_id, session_id, stream_id, segment_id,
-                        include_radio_events=include_radio_events,include_original_payloads=include_original_payloads,
+                        include_radio_events=True,include_original_payloads=True,
                     )
                     _bound, full, _payload, _receipt = native[:4]
+                    payloads = native[5]
                     events=native[4] if include_radio_events else None
                     origins[key]="NATIVE_CAPTURE"
                     if include_original_payloads:
@@ -806,9 +808,12 @@ def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id
                 # Compare only selected rows and release the full segment
                 # before opening the next one. No accumulated Raw or Facts.
                 by_sequence = {item[2]: (*item[:12], *item[13:]) for item in full}
+                payload_by_sequence = {item[2]: payload for item, payload in zip(full, payloads, strict=True)}
                 for row in selected:
                     projected = by_sequence.get(row[2])
-                    if projected is None or not matches_verified_syslog_fact(row, projected):
+                    if projected is None or not matches_verified_syslog_fact(
+                        row, projected, verified_payload=payload_by_sequence[row[2]],
+                    ):
                         raise ValueError("selected Syslog row differs from original Raw projection")
                     if row != projected:
                         corrected_times[row[:5]] = projected
