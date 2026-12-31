@@ -1,0 +1,27 @@
+# W324｜FIT-AP 独立化验收矩阵
+
+基线：`nc-v2@4e326890e7ac56a7f28178f9f6d227afa01e189b`。当前所有新实体/产品边界验收均未执行；既有专用消费者测试不能直接证明独立数据库模型。
+
+| 场景 | 预期 | CODE | TEST | PRODUCT | WINDOWS | ELECTRON | GOLDEN | FIELD |
+|---|---|---|---|---|---|---|---|---|
+| 普通设备与 FIT-AP 独立建档 | 两张实体表、ID 域不交叉 | PARTIAL（旧模型） | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED |
+| 一个 AC 管理多个 AP | 每个 AP 独立 ID、归属正确 | PARTIAL | PARTIAL（旧模型测试） | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED |
+| 多 AC 各自管理 AP | site/AC scope 隔离 | PARTIAL | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED |
+| 重复 `dis wlan ap all` | 幂等，无重复身份/历史 | PARTIAL | PARTIAL（需重写断言） | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED |
+| AP 消失与恢复 | 保留身份，恢复复用 | PARTIAL | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED |
+| AC 归属变化 | assignment 有证据，历史不改写 | PARTIAL | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED |
+| 无法核证 AP | UNCONFIRMED/AMBIGUOUS，无 confirmed 写入 | PARTIAL | PARTIAL | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED |
+| 普通设备 API 操作 AP | 明确拒绝、无写入 | NOT IMPLEMENTED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED |
+| 普通设备批量退役 | 不影响 AP | PARTIAL（有依赖保护方向） | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED |
+| FIT-AP 光衰/无线历史 | 独立身份、receipt 可回放 | PARTIAL | PARTIAL | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED |
+| Raw/Facts/Current/History 对账 | ID、task/session/generation、evidence 一致 | PARTIAL | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED |
+| 四库冷启动/恢复 | 不重复派发，身份/历史连续 | PARTIAL（公共能力） | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED | NOT VERIFIED |
+
+## 证据规则
+
+- CODE 只能引用当前源码位置；
+- TEST 必须记录实际执行命令/结果和断言；
+- PRODUCT 必须走正式 Product API/IPC；
+- WINDOWS/ELECTRON 必须有对应环境日志和截图/进程证据；
+- GOLDEN 必须有不可变原始样本、hash、解析器版本和已核证 expected；
+- FIELD 必须由真实设备或核证现场完成。
