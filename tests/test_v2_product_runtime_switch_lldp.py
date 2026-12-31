@@ -1284,3 +1284,61 @@ def test_native_lldp_retries_close_failure_index_with_original_exit_probe(
             with runtime.hold_site() as (active_site, _, __):
                 assert tasks.read_collection_raw_evidence(active_site, item.task_id)[1:] == original_pair
         assert client.get(path, params=params, headers=headers).json()["status"] == "absent"
+
+
+@pytest.mark.parametrize("operation", ["SWITCH_LLDP", "SWITCH_PORT_INVENTORY", "CONFIG_SAVE_FORCE"])
+def test_exact_stop_keeps_parked_failed_owner_pending(operation):
+    from threading import Lock
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
+    from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainCoordinator
+    from netconsole.core.v2_collection_scheduler import CollectionScheduler, ScheduleAdmission
+    from netconsole.repositories.v2_persistent_collection_tasks import CollectionTaskStatus
+
+    coordinator = RuntimeFiniteSshDrainCoordinator()
+    coordinator.operation = operation
+    task = CollectionTaskStatus(11, 12, operation, "FAILED", "FAILED", None, 42)
+    native = SimpleNamespace(task_id=11, session_id=12, site_id=1, operation=operation)
+    owner = SimpleNamespace(
+        unattended_state="DRAIN_UNCONFIRMED", shutdown_drained=False,
+        _drain_admission=Mock(return_value=native), read_control_task=Mock(return_value=task), request_shutdown=Mock(),
+    )
+    coordinator._prepared = {"original": SimpleNamespace(owner=owner, device_id=9)}
+    coordinator._lock = Lock()
+    scheduler = CollectionScheduler(max_active=1, max_queue=1, raw_budget_bytes=32)
+    job_id = catalog_collection_job_id(operation, 1, 9)
+
+    def park(exact_owner):
+        accepted, future = scheduler.submit(
+            job_id, "1:9", lambda _stop: scheduler.park_device("1:9", exact_owner),
+            owner_token=exact_owner, estimated_raw_bytes=1,
+        )
+        assert accepted == ScheduleAdmission.ACCEPTED and future is not None
+        future.result(timeout=5)
+        assert not scheduler.owns_job(job_id, exact_owner)
+        assert scheduler.owns_parked_device("1:9", exact_owner)
+
+    try:
+        park(owner)
+        pending = coordinator.cancel_exact_task(scheduler, 11, 12)
+        assert (pending["state"], pending["drain"], pending["individual_cancel_available"]) == (
+            "FAILED", "DRAIN_PENDING", True,
+        )
+        owner.request_shutdown.assert_called_once_with()
+        assert scheduler.owns_parked_device("1:9", owner)
+
+        # Stand in for a subsequent exact recovery releasing the original owner.
+        assert scheduler.release_parked_device("1:9", owner)
+        owner.unattended_state, owner.shutdown_drained = "ATTEMPTED", True
+        successor = object()
+        park(successor)
+        drained = coordinator.cancel_exact_task(scheduler, 11, 12)
+        assert (drained["drain"], drained["individual_cancel_available"]) == ("DRAINED", False)
+        owner.request_shutdown.assert_called_once_with()
+        assert scheduler.owns_parked_device("1:9", successor)
+        assert scheduler.release_parked_device("1:9", successor)
+        assert coordinator.cancel_exact_task(scheduler, 11, 12) == drained
+    finally:
+        scheduler.shutdown()
