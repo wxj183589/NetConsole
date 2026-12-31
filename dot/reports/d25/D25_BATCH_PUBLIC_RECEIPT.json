@@ -1,0 +1,28 @@
+{
+  "batch_id": "D25-d842200812ea7f5db62bc310f85b21f96a9417edd46d2d900cb5db493dac9fba",
+  "data_rows_imported": 0,
+  "local_private_batch_sha256": "87d8bea2431a981d496ef51e8cbf6c4a6582f51aca026aef432c12fb0a30bef3",
+  "metadata": {
+    "counts": {
+      "BLOCKED_SITE_OR_SOURCE_ROLE": 2,
+      "BLOCKED_SQLITE_SAFE_SNAPSHOT": 152,
+      "EXCLUDED_UNHASHED_OR_SENSITIVE": 3,
+      "PENDING_NON_SQLITE_PROVENANCE": 23147,
+      "SCHEMA_SIGNATURE_CANDIDATE": 143,
+      "UNKNOWN_SCHEMA_SIGNATURE": 11
+    },
+    "format": "D25_METADATA_PREPARATION_V1",
+    "production_write_authorized": false,
+    "rows_converted": 0,
+    "schema_state": "WAIT_SCHEMA_CANDIDATE",
+    "signatures": {
+      "MR_MESH_LINK_CANDIDATE": 3,
+      "MR_SESSION_PING_CANDIDATE": 3,
+      "OPTICAL_OBSERVATION_CANDIDATE": 140
+    },
+    "source_code_sha": "09ed2b29bce626da5a249059bfe5f73dd9ff9c53",
+    "source_inventory_sha256": "749086b11b3ddc27fe5b61ed70f64242cc10ae864105797e96ccf315b37b2a25"
+  },
+  "scope": "metadata preparation only; formal Schema and safe isolated importer pending",
+  "verification": "8 actual metadata / refusal assertions PASS"
+}
