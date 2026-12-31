@@ -23,7 +23,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     admit_collection_task, bind_collection_fit_ap_subject, finish_collection_task,
     read_collection_history_task, read_collection_raw_evidence, transition_collection_task,
 )
-from netconsole.repositories.v2_persistent_fit_ap_subjects import read_history_subjects
+from netconsole.repositories.v2_persistent_fit_ap_subjects import read_history_subjects, read_verified_ac_inventory_row
 
 
 def test_typed_same_number_subject_persists_atomically_and_cold_reads_original_ac(tmp_path):
@@ -94,6 +94,18 @@ def test_typed_same_number_subject_persists_atomically_and_cold_reads_original_a
     finish(receipt)
     original = read_collection_raw_evidence(view, admission.task_id)
     assert original[1:] == (payload, receipt)
+    selection = {"task_id": admission.task_id, "session_id": admission.session_id,
+                 "receipt_sha256": sha256(receipt).hexdigest(), "ac_id": ac,
+                 "observation_kind": "INVENTORY", "observation_ordinal": 1}
+    evidence_row = read_verified_ac_inventory_row(view, **selection)
+    assert evidence_row.original_line == "AP-01 1 R/M WA SN-01"
+    assert evidence_row.ac_id == ap == 1
+    assert not hasattr(evidence_row, "fit_ap_id")
+    assert read_verified_ac_inventory_row(view, **selection) == evidence_row
+    for wrong in ({"ac_id": other_ac}, {"session_id": 999}, {"observation_ordinal": 2},
+                  {"receipt_sha256": "0" * 64}, {"observation_kind": "DISPLAY_SORTED"}):
+        with pytest.raises((ValueError, LookupError, PermissionError)):
+            read_verified_ac_inventory_row(view, **(selection | wrong))
     # Reassignment is fixture setup via SQL, not a Product business mutation.
     with closing(sqlite3.connect(folder / "static.sqlite3")) as db, db:
         db.execute("UPDATE fit_ap_devices SET ac_id=? WHERE fit_ap_id=?", (other_ac, ap))
@@ -101,6 +113,7 @@ def test_typed_same_number_subject_persists_atomically_and_cold_reads_original_a
     assert read_history_subjects(cold, task_id=admission.task_id, session_id=admission.session_id) == (subject,)
 
     assert read_collection_raw_evidence(cold, admission.task_id) == original
+    assert read_verified_ac_inventory_row(cold, **selection) == evidence_row
     app = FastAPI()
     app.add_middleware(DesktopSessionMiddleware, token="a" * 32)
     install_closed_task_summaries(app, cold, "b" * 32)
