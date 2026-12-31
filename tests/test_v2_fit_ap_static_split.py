@@ -1,9 +1,13 @@
 """Validate the new Static boundary on freshly initialized isolated four-store sites."""
 from contextlib import closing
+from io import StringIO
+import json
 import sqlite3
 
 import pytest
 
+from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _verify_built_site
+from netconsole.backend.v2_product_first_run import serve_first_run
 from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_STATIC_VERSION, read_fit_ap_static_assignment
 from netconsole.repositories.v2_integer_foundation import IntegerSite, initialize_fit_ap_split_test_site
 
@@ -79,6 +83,28 @@ def test_fit_ap_split_initializer_never_adopts_an_existing_site(tmp_path):
         initialize_fit_ap_split_test_site(tmp_path, 1)
     assert list(folder.iterdir()) == [marker]
     assert marker.read_bytes() == b"preserve"
+
+
+def test_fit_ap_split_rejects_nonempty_root_and_legacy_publication(tmp_path):
+    root = tmp_path / "NetConsoleData-v2"
+    root.mkdir()
+    folder = initialize_fit_ap_split_test_site(root, 1)
+    original = {path: path.read_bytes() for path in folder.glob("*.sqlite3")}
+    with pytest.raises(FileExistsError, match="empty isolated TEST root"):
+        initialize_fit_ap_split_test_site(root, 2)
+    with pytest.raises(ValueError, match="foundation verification"):
+        _verify_built_site(folder, 1)
+    # The actual first-run command must stop before opening or pinning an
+    # already existing candidate root, not publish a version-3 receipt for it.
+    operator = tmp_path / "NetConsole-V2-Operator"
+    output = StringIO()
+    command = {"command": "preview-first-empty", "data_parent": str(tmp_path), "display_name": "Synthetic"}
+    assert serve_first_run(StringIO(json.dumps(command) + "\n"), output, operator=operator) == 1
+    assert json.loads(output.getvalue()) == {"event": "failed"}
+    assert not operator.exists()
+    assert list(root.iterdir()) == [folder]
+    assert not (root / ".netconsole-v2-persistent").exists()
+    assert all(path.read_bytes() == data for path, data in original.items())
 
 
 @pytest.mark.parametrize("domain", ["tasks", "history"])
