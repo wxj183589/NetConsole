@@ -26,4 +26,5 @@
 
 ## 相关文档
 
-参见 [构建与发布](../../docs/release/BUILD_AND_RELEASE.md) 和 [质量门禁](../quality/README.md)。
+参见 [构建与发布](../../docs/release/BUILD_AND_RELEASE.md)、[质量门禁](../quality/README.md)
+和[测试/脚本生命周期规范](../../docs/development/TEST_SCRIPT_LIFECYCLE.md)。
