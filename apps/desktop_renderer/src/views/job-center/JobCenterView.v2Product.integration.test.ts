@@ -57,7 +57,9 @@ vi.mock('../../api/client', () => ({
   apiErrorDetail: () => ({ message: '' }),
 }))
 vi.mock('../../components/feedback/useConfirm', () => ({ useConfirm: () => ({ confirm: mocks.confirm }) }))
-vi.mock('../../components/NcStatusTag.vue', () => ({ default: { props: ['status', 'label'], template: '<span>{{ label }}</span>' } }))
+vi.mock('../../components/NcStatusTag.vue', () => ({ default: {
+  props: ['status', 'label'], template: '<span data-testid="status-tag" :data-status="status" :data-label="label">{{ label || status }}</span>',
+} }))
 vi.mock('../../features', () => ({ isFeatureEnabled: () => true }))
 vi.mock('../../task-center/components/TaskDetailDrawer.vue', () => ({ default: { template: '<div />' } }))
 vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }) }))
@@ -214,6 +216,18 @@ describe('JobCenterView V2 product integration', () => {
     expect(resources).toContain('后端常驻内存 150.0 MiB')
     expect(resources).toContain('不是已持久化任务')
     wrapper.unmount()
+  })
+
+  it('routes persisted task states and outcomes through the shared status consumer', async () => {
+    const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })
+    try {
+      await flushPromises()
+      const tags = wrapper.findAll('[data-testid="status-tag"]')
+      expect(tags.map(tag => tag.attributes('data-status'))).toEqual(expect.arrayContaining([
+        'COMPLETED', 'RAW_ONLY', 'OBSERVED',
+      ]))
+      expect(tags.some(tag => tag.attributes('data-label') === '结果已验证')).toBe(true)
+    } finally { wrapper.unmount() }
   })
 
   it('exposes the existing native task and periodic-plan entry from the V2 Job Center', async () => {
