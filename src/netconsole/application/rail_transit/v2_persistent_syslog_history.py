@@ -21,7 +21,7 @@ from netconsole.repositories.v2_persistent_syslog_facts import (
     _read_verified_syslog_facts,
 )
 from netconsole.services.local_network_services.syslog_facts_parser import (
-    PARSER, _payload_fields, reported_device_time_with_offset,
+    PARSER, VerifiedSyslogBase, _payload_fields, reported_device_time_with_offset,
 )
 from netconsole.services.local_network_services.v2_syslog_radio_event import (
     SyslogRadioEvent, classify_verified_syslog_radio_event,
@@ -110,7 +110,7 @@ def _base_rows(slot, seal, records) -> tuple[tuple, ...]:
             envelope.received_ns, proof.raw_byte_length, proof.raw_sha256, seal.receipt_sha256, PARSER,
             *parsed,
         ))
-    return tuple(result)
+    return VerifiedSyslogBase(result, (envelope.payload for envelope, _proof in records))
 
 
 def _radio_events(rows, verified):

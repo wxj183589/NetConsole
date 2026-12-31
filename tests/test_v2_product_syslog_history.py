@@ -36,7 +36,8 @@ def _app(enrollment, active, reader, *, middleware=True):
     return app
 
 
-def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(monkeypatch, tmp_path):
+@pytest.mark.parametrize("pre_year_facts", [False, True])
+def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(monkeypatch, tmp_path, pre_year_facts):
     raw, native, run, _ = _fixture(monkeypatch, tmp_path, with_history=True)
     enrollment = raw.reservation.enrollment
     control = tmp_path / "synthetic-operator-control"
@@ -227,6 +228,19 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
         assert (site / "history.sqlite3").read_bytes() == prior
         raw_file.write_bytes(original_raw)
         native.operations.clear()
+        if pre_year_facts:
+            import subprocess
+            from pathlib import Path
+            from netconsole.services.local_network_services import syslog_facts_parser as parser
+
+            source = subprocess.run([
+                "git", "show", "9d2b3510358de1e63dd688dca97a763170a42bbb:src/netconsole/services/local_network_services/protocols.py",
+            ], cwd=Path(__file__).resolve().parents[1], check=True, stdout=subprocess.PIPE).stdout
+            old_parser = {"__name__": "baseline_syslog_protocols"}
+            exec(compile(source, "baseline_syslog_protocols", "exec"), old_parser)
+            with monkeypatch.context() as old:
+                old.setattr(parser, "parse_syslog_record", old_parser["parse_syslog_record"])
+                project(intent)
         facts = project(intent)
         assert len(facts) == 2 and project(intent) == facts
         assert cold.closed_history_segment(receipt, 1, static_file_id=static_id, history_file_id=history_id) == facts
@@ -250,6 +264,7 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
         assert "raw_sha256" not in item and "receipt_sha256" not in item
         assert "WMESH/" not in item["message"]
         assert item["device_time_with_offset"] is None  # never infer the source timezone
+        assert item["reported_time_text"] == "Jul 26 05:25:35 2026"
         assert item["received_ns"] == "1000000001" and item["address_id"] == 1
         assert item["radio_event"]["state"] == "PARSED"
         assert item["radio_event"]["event_type"] == "MESH_LINKUP"

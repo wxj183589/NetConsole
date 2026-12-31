@@ -2,6 +2,7 @@
 
 import re
 from datetime import datetime
+from hashlib import sha256
 
 from netconsole.services.local_network_services.protocols import parse_syslog_record
 
@@ -32,10 +33,31 @@ def reported_device_time_with_offset(text: str | None) -> str | None:
     return _parse_device_time(text, strict_offset=True)
 
 
-def matches_verified_syslog_fact(stored: tuple, projected: tuple) -> bool:
-    """Allow only the previous offset normalization after exact Raw reconciliation."""
+class VerifiedSyslogBase(tuple):
+    """Projection plus original payloads, supplied only after receipt verification."""
+
+    def __new__(cls, rows, payloads):
+        instance = super().__new__(cls, rows)
+        instance.payloads = tuple(payloads)
+        return instance
+
+
+def matches_verified_syslog_fact(stored: tuple, projected: tuple, *, verified_payload=None) -> bool:
+    """Accept exact rows or explicitly Raw-proven historical parser projections."""
     if stored == projected:
         return True
+    if verified_payload is not None and len(stored) == len(projected) and len(projected) in (21, 22):
+        fields = _payload_fields(verified_payload)
+        stamp = fields["reported_time_text"]
+        # Prove the *entire* old row, including length, digest, parser/mapping
+        # and absent timezone. Never accept a suffix-only timestamp heuristic.
+        if (fields["format"] == "rfc3164" and fields["reported_app_name"] is not None
+                and re.fullmatch(r"%%[0-9]{2}[A-Z][A-Z0-9_]*/[0-7]/[A-Z][A-Z0-9_]*", fields["reported_app_name"])
+                and stamp is not None and re.fullmatch(r"[A-Z][a-z]{2}\s+\d{1,2}\s+\d\d:\d\d:\d\d [0-9]{4}", stamp)
+                and projected[9:11] == (len(verified_payload), sha256(verified_payload).hexdigest())
+                and projected[-9:-3] == ("PARSED", "rfc3164", fields["priority"], fields["message"], stamp, None)
+                and (len(projected) != 22 or projected[12] == PARSER)):
+            return stored == (*projected[:-5], stamp.rsplit(" ", 1)[0], None, *projected[-3:])
     # The three identity fields follow device_time_with_offset in both Fact row layouts.
     return (
         stored[:-4] == projected[:-4] and stored[-3:] == projected[-3:]

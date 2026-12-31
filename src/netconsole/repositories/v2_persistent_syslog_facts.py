@@ -12,7 +12,7 @@ from netconsole.repositories.v2_integer_foundation import (
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
-from netconsole.services.local_network_services.syslog_facts_parser import matches_verified_syslog_fact
+from netconsole.services.local_network_services.syslog_facts_parser import VerifiedSyslogBase, matches_verified_syslog_fact
 
 _MAX_BATCH = 64
 NATIVE_SYSLOG_FACTS_GROUP = 4
@@ -24,7 +24,7 @@ _INSERT = "INSERT INTO syslog_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
 
 
 def _check_scope(base: tuple[tuple, ...]) -> tuple[int, int, int, int]:
-    if type(base) is not tuple or not 1 <= len(base) <= _MAX_BATCH:
+    if type(base) not in (tuple, VerifiedSyslogBase) or not 1 <= len(base) <= _MAX_BATCH:
         raise ValueError("Syslog Facts requires a bounded verified segment")
     session, stream, first, run, segment = base[0][:5]
     for value in (session, stream, first, run, segment):
@@ -42,7 +42,9 @@ def _read_exact(db, key, base, *, required: bool) -> tuple[tuple, ...]:
             if len(rows) != len(base):
                 raise ValueError("Syslog History differs from the exact approved Raw receipt projection")
             projected = tuple((*expected, *row[-3:]) for row, expected in zip(rows, base, strict=True))
-            if any(not matches_verified_syslog_fact(row, expected) for row, expected in zip(rows, projected, strict=True)):
+            payloads = base.payloads if type(base) is VerifiedSyslogBase else (None,) * len(base)
+            if any(not matches_verified_syslog_fact(row, expected, verified_payload=payload)
+                   for row, expected, payload in zip(rows, projected, payloads, strict=True)):
                 raise ValueError("Syslog History differs from the exact approved Raw receipt projection")
             rows = projected
         for row in rows:
@@ -130,7 +132,7 @@ def _read_verified_syslog_facts(site, base: tuple[tuple, ...], *, required=True)
 def _publish_verified_syslog_facts(site, history, base: tuple[tuple, ...], *, mapped_rows) -> tuple[tuple, ...]:
     """Commit one imported segment with independent source mapping evidence."""
     key = _check_scope(base)
-    if type(mapped_rows) is not tuple or tuple(row[:-3] for row in mapped_rows) != base:
+    if type(mapped_rows) not in (tuple, VerifiedSyslogBase) or tuple(row[:-3] for row in mapped_rows) != base:
         raise ValueError("imported Syslog mapping differs from verified Raw projection")
     for row in mapped_rows:
         device, address, state = row[-3:]
