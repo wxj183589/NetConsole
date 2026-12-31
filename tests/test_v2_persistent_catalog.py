@@ -208,6 +208,32 @@ def test_imported_v1_quick_ping_history_has_an_authenticated_separate_read_route
     assert response.json()["events"][0]["event_type"] == "STARTED"
 
 
+@pytest.mark.parametrize(("partial", "status"), [(False, 200), (True, 503)], ids=["absent", "partial"])
+def test_imported_v1_quick_ping_history_distinguishes_absent_from_partial_tables(enrolled, partial, status):
+    site, issue = enrolled
+    enrollment = issue()
+    if partial:
+        with closing(site._open("history", writable=True)) as db, db:
+            create_import_tables(db)
+            db.execute("DROP TABLE v1_imported_quick_ping_events")
+    before = _snapshot(enrollment.root)
+    query = {
+        "site_id": str(_SITE), "start_time": "2026-12-17T00:00:00Z",
+        "end_time": "2026-12-18T00:00:00Z",
+    }
+    with _open(enrollment) as app, TestClient(app) as client:
+        response = client.get("/api/v2/integer/quick-ping/imported-history", params=query, headers=_HEADERS)
+    assert response.status_code == status
+    assert response.headers["cache-control"] == "no-store"
+    if partial:
+        assert response.json() == {"detail": "imported Quick Ping History unavailable"}
+    else:
+        payload = response.json()
+        assert payload["complete"] is True
+        assert payload["facts"] == payload["events"] == payload["run_totals"] == []
+    assert _snapshot(enrollment.root) == before
+
+
 def test_product_catalog_kind_filter_supports_native_mr_selection_before_paging(enrolled):
     site, issue = enrolled
     site.register_device("same target", kind="switch")

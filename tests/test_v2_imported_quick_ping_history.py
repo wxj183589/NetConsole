@@ -62,6 +62,26 @@ def test_history_without_import_tables_reads_empty_without_mutation():
         assert db.execute("SELECT COUNT(*) FROM sqlite_schema WHERE type='table'").fetchone() == (0,)
 
 
+@pytest.mark.parametrize("missing", (
+    "v1_imported_quick_ping_imports",
+    "v1_imported_quick_ping_facts",
+    "v1_imported_quick_ping_events",
+    "v1_imported_quick_ping_run_totals",
+))
+def test_history_with_partial_import_tables_rejects_the_read_without_mutation(missing):
+    with closing(sqlite3.connect(":memory:")) as db, db:
+        _write(db)
+        db.execute(f"DROP TABLE {missing}")
+        db.execute("PRAGMA query_only=ON")
+        before = list(db.iterdump())
+        with pytest.raises(ValueError, match="incomplete imported Quick Ping History schema"):
+            read_imported_quick_ping_history(
+                db, site_id=1, start_time="2026-12-17T00:00:00Z", end_time="2026-12-18T00:00:00Z",
+                current_addresses={},
+            )
+        assert list(db.iterdump()) == before
+
+
 def test_import_is_idempotent_and_reports_address_row_drift():
     with closing(sqlite3.connect(":memory:")) as db, db:
         assert _write(db) is True
