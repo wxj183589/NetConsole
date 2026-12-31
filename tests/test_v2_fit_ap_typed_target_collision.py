@@ -71,9 +71,15 @@ def test_typed_same_number_subject_persists_atomically_and_cold_reads_original_a
                                raw_receipt_sha256=sha256(receipt).hexdigest(), raw_file_id="b" * 32,
                                receipt_file_id="c" * 32, raw_locator=locator)
 
-    wrong = seal(metadata | {"fit_ap_subjects": [asdict(replace(subject, ac_id=other_ac))]})
-    with pytest.raises(ValueError, match="original Raw receipt"):
-        finish(wrong)
+    for changed in (
+        metadata | {"fit_ap_subjects": [asdict(replace(subject, ac_id=other_ac))]},
+        metadata | {"capture": metadata["capture"] | {"ac_id": other_ac}},
+        metadata | {"raw_sha256": "0" * 64},
+    ):
+        wrong = seal(changed)
+        with pytest.raises(ValueError):
+            finish(wrong)
+        assert read_collection_history_task(view, admission.task_id) is None
     assert read_collection_history_task(view, admission.task_id) is None
     with closing(view._open("history")) as db:
         assert db.execute("SELECT * FROM collection_fit_ap_subjects").fetchall() == []
@@ -87,6 +93,7 @@ def test_typed_same_number_subject_persists_atomically_and_cold_reads_original_a
         db.execute("UPDATE fit_ap_devices SET ac_id=? WHERE fit_ap_id=?", (other_ac, ap))
     cold = _ReadOnlySite(folder, 1, Event())
     assert read_history_subjects(cold, task_id=admission.task_id, session_id=admission.session_id) == (subject,)
+
     assert read_collection_raw_evidence(cold, admission.task_id) == original
     app = FastAPI()
     app.add_middleware(DesktopSessionMiddleware, token="a" * 32)
@@ -123,3 +130,69 @@ def test_typed_same_number_subject_persists_atomically_and_cold_reads_original_a
         finish(seal(metadata | {"extra": "different receipt"}))
     seal(metadata)
     assert read_history_subjects(cold, task_id=admission.task_id, session_id=admission.session_id) == (subject,)
+
+
+@pytest.mark.parametrize("outcome", ["CANCELLED", "FAILED"])
+def test_bound_subject_without_raw_can_terminalize_without_verified_history(tmp_path, outcome):
+    folder = initialize_fit_ap_split_test_site(tmp_path, 1)
+    with closing(sqlite3.connect(folder / "static.sqlite3")) as db, db:
+        db.execute("INSERT INTO devices(name,kind) VALUES ('AC','ac')")
+        db.execute("INSERT INTO management_addresses(device_id,role,address) VALUES (1,'PRIMARY','192.0.2.1')")
+        db.execute("INSERT INTO fit_ap_devices(ac_id,name) VALUES (1,'AP')")
+    view = _ReadOnlySite(folder, 1, Event())
+    admission = admit_collection_task(view, operation="AC_FIT_AP_RESOURCES", session_id=None,
+                                     source_id=1, generation_id=1, device_id=1, address_id=1, role="PRIMARY")
+    bind_collection_fit_ap_subject(view, admission, FitApObservationSubject(1, 1, "INVENTORY", 1))
+    transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+    finish_collection_task(view, admission, outcome=outcome, error_code="BEFORE_RAW", observed_at_ns=100)
+    finish_collection_task(view, admission, outcome=outcome, error_code="BEFORE_RAW", observed_at_ns=100)
+    assert read_collection_history_task(view, admission.task_id).outcome == outcome
+    with closing(view._open("history")) as db:
+        assert db.execute("SELECT * FROM collection_fit_ap_subjects").fetchall() == []
+    assert read_history_subjects(view, task_id=admission.task_id, session_id=admission.session_id) == ()
+
+
+def test_subject_binding_and_reconciliation_reject_overflow_before_terminal(tmp_path, monkeypatch):
+    from netconsole.repositories import v2_persistent_fit_ap_subjects as subjects
+
+    folder = initialize_fit_ap_split_test_site(tmp_path, 1)
+    with closing(sqlite3.connect(folder / "static.sqlite3")) as db, db:
+        db.execute("INSERT INTO devices(name,kind) VALUES ('AC','ac')")
+        db.execute("INSERT INTO management_addresses(device_id,role,address) VALUES (1,'PRIMARY','192.0.2.1')")
+        db.execute("INSERT INTO fit_ap_devices(ac_id,name) VALUES (1,'AP')")
+    view = _ReadOnlySite(folder, 1, Event())
+    admission = admit_collection_task(view, operation="AC_FIT_AP_RESOURCES", session_id=None,
+                                     source_id=1, generation_id=1, device_id=1, address_id=1, role="PRIMARY")
+    monkeypatch.setattr(subjects, "_MAX_SUBJECTS", 1)
+    first = FitApObservationSubject(1, 1, "INVENTORY", 1)
+    bind_collection_fit_ap_subject(view, admission, first)
+    bind_collection_fit_ap_subject(view, admission, first)
+    with pytest.raises(ValueError, match="exceed bound"):
+        bind_collection_fit_ap_subject(view, admission, replace(first, observation_ordinal=2))
+    # Fault injection into the isolated candidate store proves readers do not
+    # rely solely on binding-time enforcement.
+    with closing(sqlite3.connect(folder / "tasks.sqlite3")) as db, db:
+        db.execute("INSERT INTO collection_fit_ap_subjects VALUES (?,?,?,?,?,?,?)",
+                   (admission.task_id, admission.session_id, "INVENTORY", 2, "FIT_AP", 1, 1))
+    transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+    with pytest.raises(ValueError, match="exceed bound"):
+        finish_collection_task(view, admission, outcome="CANCELLED", observed_at_ns=100)
+    assert read_collection_history_task(view, admission.task_id) is None
+
+
+@pytest.mark.parametrize("schema,receipt", [("", False), ("", True), ("history_db.", True)])
+def test_every_subject_reconciliation_select_has_sql_limit(schema, receipt):
+    from netconsole.repositories.v2_persistent_fit_ap_subjects import _bounded_rows
+
+    class Probe:
+        def execute(self, sql, args):
+            assert "LIMIT 5001" in sql and args == (1,)
+            return self
+
+        def fetchall(self):
+            return [()] * 5001
+
+    with pytest.raises(ValueError, match="exceed bound"):
+        _bounded_rows(Probe(), schema, 1, receipt=receipt)
