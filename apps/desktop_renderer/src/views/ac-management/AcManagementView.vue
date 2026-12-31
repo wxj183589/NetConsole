@@ -375,11 +375,22 @@ async function registerNativeObservedAp(ap: { name: string; address: string; mac
       message: '核对当前局点的 AC「' + controller.name + '」及管理地址 ' + endpoint.address
         + '。登记 AP「' + ap.name + '」，管理地址 ' + ap.address + '，物理 MAC ' + ap.mac + '，序列号 ' + ap.serial + '。',
     }) || !stillCurrent()) return
-    const result = await registerDiscoveredFitAp(
+    const selection = [
       { ...scope, acId: controller.device_id, addressId: endpoint.address_id }, current,
       { role: endpoint.role, address: endpoint.address }, ap,
-    )
+    ] as const
+    let result = await registerDiscoveredFitAp(...selection)
     if (!stillCurrent()) return
+    if (result.status === 'replacement_confirmation_required') {
+      if (!await confirm({ type: 'WARNING', title: '登记替换后的 FIT-AP', confirmText: '确认登记替换',
+        message: 'AP「' + ap.name + '」沿用管理地址 ' + ap.address + '。退役设备 ID ' + result.retired_device_id
+          + '，物理 MAC ' + result.retired_mac + '，序列号 ' + result.retired_serial_number
+          + '。新设备物理 MAC ' + ap.mac + '，序列号 ' + ap.serial + '。确认后将为新设备建立独立档案。',
+      }) || !stillCurrent()) return
+      result = await registerDiscoveredFitAp(...selection, result)
+      if (!stillCurrent()) return
+      if (result.status === 'replacement_confirmation_required') throw new Error('FIT-AP 替换登记未确认')
+    }
     ElMessage.success(result.status === 'registered' ? 'FIT-AP 已登记' : '此 FIT-AP 已登记')
     await loadNativeAp(controller)
   } catch {

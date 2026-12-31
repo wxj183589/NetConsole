@@ -123,30 +123,54 @@ export async function getFitApResourceCurrent(scope: FitApResourceScope, signal?
   return value
 }
 
+type RetiredFitApInstallation = {
+  retired_device_id: IntegerWireId
+  retired_address_id: IntegerWireId
+  retired_mac: string
+  retired_serial_number: string
+}
+
+type FitApRegistration =
+  | { status: 'registered' | 'already_registered'; device_id: IntegerWireId; address_id: IntegerWireId }
+  | ({ status: 'replacement_confirmation_required' } & RetiredFitApInstallation)
+
 export async function registerDiscoveredFitAp(
   scope: FitApResourceScope, current: FitApResourceCurrent,
   endpoint: { role: 'PRIMARY' | 'BACKUP'; address: string },
   ap: { name: string; address: string; mac: string; serial: string },
-): Promise<{ status: 'registered' | 'already_registered'; device_id: IntegerWireId; address_id: IntegerWireId }> {
+  replacement?: RetiredFitApInstallation,
+): Promise<FitApRegistration> {
   const params = new URLSearchParams({ site_id: exactId(scope.siteId), requested_launch_id: scope.launchId })
   if (current.status !== 'observed' || current.launch_id !== scope.launchId || exactId(current.site_id) !== exactId(scope.siteId)
     || exactId(current.ac_id) !== exactId(scope.acId) || exactId(current.address_id) !== exactId(scope.addressId)) {
     throw new Error('FIT-AP 登记观测范围已变更')
   }
-  const result = await apiRequest<{
-    site_id: IntegerWireId; launch_id: string; status: 'registered' | 'already_registered';
-    device_id: IntegerWireId; address_id: IntegerWireId;
-  }>(`/api/v2/integer/catalog/ac-fit-ap-resources/register?${params}`, {
+  const result = await apiRequest<FitApRegistration & { site_id: IntegerWireId; launch_id: string }>(`/api/v2/integer/catalog/ac-fit-ap-resources/register?${params}`, {
     method: 'POST',
     body: JSON.stringify({
       ac_id: exactId(scope.acId), address_id: exactId(scope.addressId), ...endpoint,
       source_id: exactId(current.source_id), generation_id: exactId(current.generation_id),
       observed_at_ns: current.observed_at_ns, evidence: current.evidence,
       ap_name: ap.name, ap_ip: ap.address, ap_mac: ap.mac, serial_number: ap.serial,
+      ...(replacement && {
+        retired_device_id: exactId(replacement.retired_device_id), retired_address_id: exactId(replacement.retired_address_id),
+        retired_mac: replacement.retired_mac, retired_serial_number: replacement.retired_serial_number,
+      }),
     }),
   })
-  if (exactId(result.site_id) !== exactId(scope.siteId) || result.launch_id !== scope.launchId
-    || !['registered', 'already_registered'].includes(result.status)) throw new Error('FIT-AP 登记回读未确认')
+  if (exactId(result.site_id) !== exactId(scope.siteId) || result.launch_id !== scope.launchId) throw new Error('FIT-AP 登记回读未确认')
+  if (result.status === 'replacement_confirmation_required') {
+    if (replacement || typeof result.retired_mac !== 'string' || !/^[0-9a-f]{12}$/.test(result.retired_mac)
+      || typeof result.retired_serial_number !== 'string' || !result.retired_serial_number.trim()) {
+      throw new Error('退役 FIT-AP 确认范围无效')
+    }
+    return {
+      status: result.status, retired_device_id: exactId(result.retired_device_id),
+      retired_address_id: exactId(result.retired_address_id), retired_mac: result.retired_mac,
+      retired_serial_number: result.retired_serial_number,
+    }
+  }
+  if (!['registered', 'already_registered'].includes(result.status)) throw new Error('FIT-AP 登记回读未确认')
   return { status: result.status, device_id: exactId(result.device_id), address_id: exactId(result.address_id) }
 }
 

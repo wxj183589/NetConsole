@@ -90,6 +90,7 @@ def _preflight(site, db, before_commit=None) -> None:
 
 
 FIT_AP_MAC_REASSIGNMENT_EVIDENCE = "Native Static FIT-AP controller reassignment"
+FIT_AP_MAC_RETIREMENT_EVIDENCE = "Native Static device retirement"
 
 
 def close_fit_ap_mac_periods_for_lifecycle(
@@ -104,7 +105,7 @@ def close_fit_ap_mac_periods_for_lifecycle(
     else:
         params = ",".join("?" for _ in retired_device_ids)
         scope = f"(fit_ap_id IN ({params}) OR ac_id IN ({params}))"
-        args, evidence = retired_device_ids * 2, "Native Static device retirement"
+        args, evidence = retired_device_ids * 2, FIT_AP_MAC_RETIREMENT_EVIDENCE
     return bool(db.execute(
         f"""UPDATE fit_ap_mac_periods SET effective_until_ns=?,close_evidence_reference=?,closed_at_ns=?
             WHERE {scope} AND (effective_until_ns IS NULL OR effective_until_ns>?)""",

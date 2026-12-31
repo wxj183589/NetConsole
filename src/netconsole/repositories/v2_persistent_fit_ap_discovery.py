@@ -1,10 +1,12 @@
 """Register one local FIT-AP without modifying any existing Static identity."""
 
 from contextlib import closing
+from dataclasses import dataclass
 
 from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
 from netconsole.repositories.v2_integer_foundation import (
-    _insert_device_with_addresses, _validate_managed_device_target, read_fit_ap_assignment_periods,
+    _insert_device_with_addresses, _validate_managed_device_addresses, _validate_managed_device_target,
+    read_fit_ap_assignment_periods,
 )
 from netconsole.repositories.v2_persistent_device_batch import BatchScopeChanged
 from netconsole.repositories.v2_persistent_device_metadata import (
@@ -12,7 +14,7 @@ from netconsole.repositories.v2_persistent_device_metadata import (
 )
 from netconsole.repositories.v2_persistent_fit_ap_controller_history import record_fit_ap_controller_transition
 from netconsole.repositories.v2_persistent_fit_ap_mac_periods import (
-    _preflight, fit_ap_mac_period_schema_present, insert_fit_ap_mac_period,
+    FIT_AP_MAC_RETIREMENT_EVIDENCE, _preflight, fit_ap_mac_period_schema_present, insert_fit_ap_mac_period,
 )
 from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
 
@@ -28,7 +30,68 @@ def _serial_claimants(db, serial):
     return tuple(device_id for device_id, stored in rows if fit_ap_serial_identity_key(stored) == key)
 
 
-def read_discovered_fit_ap_registration(site, *, ac_id: int, name: str, ip: str, mac: str, serial: str):
+@dataclass(frozen=True, slots=True)
+class RetiredFitApInstallation:
+    device_id: int
+    address_id: int
+    mac: str
+    serial: str
+
+
+def _replacement_candidate(db, *, ac_id, name, ip, mac, serial, observed_at_ns):
+    conflicts = db.execute(
+        """SELECT device_id FROM management_addresses WHERE address=?
+           UNION SELECT f.fit_ap_id FROM fit_ap_ac f JOIN devices d ON d.device_id=f.fit_ap_id
+           WHERE f.ac_id=? AND d.name=? LIMIT 2""", (ip, ac_id, name),
+    ).fetchall()
+    if not conflicts:
+        return None
+    conflict_message = "同一地址或该 AC 下的同名 AP 已有登记，请先核对既有设备"
+    if len(conflicts) != 1 or not fit_ap_mac_period_schema_present(db) or not device_metadata_present(db):
+        raise BatchScopeChanged(conflict_message)
+
+    old_id, = conflicts[0]
+    active = active_management_address_filter(db)
+    old = db.execute(
+        f"""SELECT a.address_id, m.serial FROM devices d JOIN fit_ap_ac f ON f.fit_ap_id=d.device_id
+            JOIN management_addresses a ON a.device_id=d.device_id
+            JOIN device_metadata m ON m.device_id=d.device_id
+            WHERE d.device_id=? AND d.kind='fit_ap' AND d.retired=1 AND d.name=? AND f.ac_id=?
+              AND a.role='PRIMARY' AND a.address=?{active} AND m.vendor='H3C' AND m.source='USER_CONFIRMED'""",
+        (old_id, name, ac_id, ip),
+    ).fetchall()
+    if len(old) != 1:
+        raise BatchScopeChanged(conflict_message)
+    old_address, old_serial = old[0]
+    period = read_fit_ap_assignment_periods(db, (old_id,)).get(old_id, 0)
+    prior = db.execute(
+        """SELECT vendor, mac, effective_until_ns, closed_at_ns, close_evidence_reference FROM fit_ap_mac_periods
+           WHERE fit_ap_id=? AND ac_id=? AND assignment_period=?
+           ORDER BY effective_from_ns DESC LIMIT 1""", (old_id, ac_id, period),
+    ).fetchone()
+    if (not fit_ap_serial_identity_key(old_serial) or _serial_claimants(db, old_serial) != (old_id,)
+            or _serial_claimants(db, serial) or prior is None):
+        raise BatchScopeChanged("退役 FIT-AP 缺少可核对的独立序列号或 MAC 证据")
+    vendor, old_mac, end, closed, evidence = prior
+    if (vendor != "H3C" or end is None or end != closed or end >= observed_at_ns
+            or evidence != FIT_AP_MAC_RETIREMENT_EVIDENCE
+            or old_mac == mac or db.execute("SELECT 1 FROM fit_ap_mac_periods WHERE mac=? LIMIT 1", (mac,)).fetchone()
+            or db.execute("SELECT 1 FROM fit_ap_mac_periods WHERE mac=? AND fit_ap_id<>? LIMIT 1",
+                          (old_mac, old_id)).fetchone()):
+        raise BatchScopeChanged("当前观测无法证明退役后的不同物理 FIT-AP")
+    return RetiredFitApInstallation(old_id, old_address, old_mac, old_serial)
+
+
+def read_fit_ap_discovery_replacement(site, **evidence):
+    with closing(site._open("static")) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        return _replacement_candidate(db, **evidence)
+
+
+def read_discovered_fit_ap_registration(
+    site, *, ac_id: int, name: str, ip: str, mac: str, serial: str, expected_reference=None,
+):
     """Read back the same physical AP only when its current registered scope still agrees."""
     with closing(site._open("static")) as db:
         db.execute("PRAGMA query_only=ON")
@@ -36,12 +99,12 @@ def read_discovered_fit_ap_registration(site, *, ac_id: int, name: str, ip: str,
         if not fit_ap_mac_period_schema_present(db):
             return None
         rows = db.execute(
-            """SELECT fit_ap_id, ac_id, assignment_period, effective_until_ns
+            """SELECT fit_ap_id, ac_id, assignment_period, effective_until_ns, evidence_reference
                FROM fit_ap_mac_periods WHERE mac=? ORDER BY period_id DESC LIMIT 2""", (mac,),
         ).fetchall()
         if not rows:
             return None
-        ap_id, associated_ac, period, closed_at = rows[0]
+        ap_id, associated_ac, period, closed_at, reference = rows[0]
         active = active_management_address_filter(db)
         endpoint = db.execute(
             f"""SELECT a.address_id FROM fit_ap_ac f JOIN devices d ON d.device_id=f.fit_ap_id
@@ -51,14 +114,15 @@ def read_discovered_fit_ap_registration(site, *, ac_id: int, name: str, ip: str,
         ).fetchall()
         if (len(rows) != 1 or associated_ac != ac_id or closed_at is not None or len(endpoint) != 1
                 or _serial_claimants(db, serial) != (ap_id,)
-                or read_fit_ap_assignment_periods(db, (ap_id,)).get(ap_id, 0) != period):
+                or read_fit_ap_assignment_periods(db, (ap_id,)).get(ap_id, 0) != period
+                or expected_reference is not None and reference != expected_reference):
             raise BatchScopeChanged("已有该 FIT-AP 物理 MAC 的登记证据，请先核对设备身份与归属")
         return ap_id, endpoint[0][0]
 
 
 def register_discovered_fit_ap(
     site, *, ac_id: int, name: str, ip: str, mac: str, serial: str, evidence_reference: str,
-    allow_history_schema: bool, allow_mac_period_schema: bool, before_commit,
+    allow_history_schema: bool, allow_mac_period_schema: bool, before_commit, observed_at_ns: int, replacement=None,
 ) -> int:
     values = validate_device_metadata_values("H3C", None, serial)
     with closing(site._open("static", writable=True)) as db, db:
@@ -67,13 +131,13 @@ def register_discovered_fit_ap(
             "SELECT 1 FROM devices WHERE device_id=? AND kind='ac' AND retired=0", (ac_id,),
         ).fetchone() is None:
             raise BatchScopeChanged("采集 AC 已变更或退役")
-        _validate_managed_device_target(db, name, "fit_ap", None, ip, None)
-        if db.execute(
-            """SELECT 1 FROM management_addresses WHERE address=?
-               UNION ALL SELECT 1 FROM fit_ap_ac f JOIN devices d ON d.device_id=f.fit_ap_id
-               WHERE f.ac_id=? AND d.name=? LIMIT 1""", (ip, ac_id, name),
-        ).fetchone() is not None:
-            raise BatchScopeChanged("同一地址或该 AC 下的同名 AP 已有登记，请先核对既有设备")
+        _validate_managed_device_addresses(ip, None)
+        candidate = _replacement_candidate(db, ac_id=ac_id, name=name, ip=ip, mac=mac, serial=serial,
+                                           observed_at_ns=observed_at_ns)
+        if candidate != replacement:
+            raise BatchScopeChanged("退役 FIT-AP 身份或确认范围已变更")
+        if candidate is None:
+            _validate_managed_device_target(db, name, "fit_ap", None, ip, None)
         if _serial_claimants(db, serial):
             raise BatchScopeChanged("该 FIT-AP 序列号已有登记，请先核对既有设备")
         ap_id = _insert_device_with_addresses(db, name, "fit_ap", None, ip, None)

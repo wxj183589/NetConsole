@@ -1,6 +1,8 @@
 """Authenticated, single-target registration from locally captured H3C evidence."""
 
+from base64 import urlsafe_b64encode
 from contextlib import ExitStack
+from hashlib import sha256
 import json
 import re
 import sqlite3
@@ -23,7 +25,8 @@ from netconsole.repositories.v2_integer_foundation import _management_address, _
 from netconsole.repositories.v2_persistent_device_batch import BatchScopeChanged, _id
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_fit_ap_discovery import (
-    read_discovered_fit_ap_registration, register_discovered_fit_ap,
+    RetiredFitApInstallation, read_discovered_fit_ap_registration, read_fit_ap_discovery_replacement,
+    register_discovered_fit_ap,
 )
 from netconsole.repositories.v2_persistent_fit_ap_resources import read_fit_ap_resource_current
 from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
@@ -31,6 +34,12 @@ from netconsole.repositories.v2_product_runtime_targets import preview_runtime_t
 
 _FIELDS = {"ac_id", "address_id", "role", "address", "source_id", "generation_id", "observed_at_ns",
            "evidence", "ap_name", "ap_ip", "ap_mac", "serial_number"}
+_REPLACEMENT_FIELDS = {"retired_device_id", "retired_address_id", "retired_mac", "retired_serial_number"}
+
+
+def _registration_result(status, registered):
+    device, address = registered
+    return {"status": status, "device_id": encode_id(device), "address_id": encode_id(address)}
 
 
 def _require_unique_h3c_identity(outputs, name, ip, mac, serial):
@@ -58,6 +67,12 @@ def _register(runtime, selection):
         "ac_id", "address_id", "source_id", "generation_id", "observed_at_ns",
     ))
     evidence = selection["evidence"]
+    replaces = None
+    if "retired_device_id" in selection:
+        replaces = RetiredFitApInstallation(
+            _id(selection["retired_device_id"]), _id(selection["retired_address_id"]),
+            selection["retired_mac"], selection["retired_serial_number"],
+        )
     role, address = selection["role"], selection["address"]
     name, ip = _name(selection["ap_name"]), _management_address(selection["ap_ip"])
     mac = require_fit_ap_mac("AP_CHASSIS_MAC", selection["ap_mac"])
@@ -88,21 +103,34 @@ def _register(runtime, selection):
         payload = _verified_native_current_ac_payload(site, root, held, current, item, role=role, address=address)
         verified_serial = _require_unique_h3c_identity(json.loads(payload), name, ip, mac, serial)
         arguments = {"ac_id": ac, "name": name, "ip": ip, "mac": mac, "serial": verified_serial}
-        registered = read_discovered_fit_ap_registration(site, **arguments)
-        if registered is not None:
-            return ("already_registered", *registered)
-
         reference = f"AC_FIT_AP_RESOURCES task={item.task_id} session={item.session_id} receipt={item.raw_receipt_sha256}"
+        if replaces is not None:
+            identity = json.dumps((replaces.mac, replaces.serial)).encode("ascii")
+            proof = urlsafe_b64encode(sha256(identity).digest()).decode("ascii").rstrip("=")
+            reference += f" replaces={replaces.device_id}/{replaces.address_id}/{proof}"
+        registered = read_discovered_fit_ap_registration(site, **arguments,
+                                                          expected_reference=reference if replaces else None)
+        if registered is not None:
+            return _registration_result("already_registered", registered)
+
+        replacement = read_fit_ap_discovery_replacement(site, **arguments, observed_at_ns=stamp)
+        if replaces is None and replacement is not None:
+            return {"status": "replacement_confirmation_required", "retired_device_id": encode_id(replacement.device_id),
+                    "retired_address_id": encode_id(replacement.address_id), "retired_mac": replacement.mac,
+                    "retired_serial_number": replacement.serial}
+        if replaces != replacement:
+            raise BatchScopeChanged("退役 FIT-AP 或管理地址已变更，请重新核对后确认")
         created = writer.mutate(
-            lambda site, **options: register_discovered_fit_ap(site, **arguments, evidence_reference=reference, **options),
+            lambda site, **options: register_discovered_fit_ap(site, **arguments, evidence_reference=reference,
+                                                                observed_at_ns=stamp, replacement=replacement, **options),
             fit_ap_controller_history=True, fit_ap_mac_periods=True, device_metadata=True,
         )
 
     with runtime.hold_site() as (site, _, __):
-        registered = read_discovered_fit_ap_registration(site, **arguments)
+        registered = read_discovered_fit_ap_registration(site, **arguments, expected_reference=reference)
     if registered is None or registered[0] != created:
         raise BatchScopeChanged("FIT-AP 登记结果尚未确认，请刷新设备档案核对")
-    return ("registered", *registered)
+    return _registration_result("registered", registered)
 
 
 def install_fit_ap_discovery_registration(app, *, runtime, active):
@@ -116,17 +144,16 @@ def install_fit_ap_discovery_registration(app, *, runtime, active):
         if (not active() or (site_id, requested_launch_id) != (str(runtime.enrollment.site_id), runtime.launch_id)
                 or sorted(key for key, _ in request.query_params.multi_items()) != ["requested_launch_id", "site_id"]):
             raise HTTPException(409, "AC FIT-AP 登记范围已变更", headers=headers)
-        if type(payload) is not dict or set(payload) != _FIELDS or any(
+        if type(payload) is not dict or set(payload) not in (_FIELDS, _FIELDS.union(_REPLACEMENT_FIELDS)) or any(
             type(value) is not str or not value.strip() or len(value) > 255 for value in payload.values()
         ):
             raise HTTPException(422, "请选择本次 AC 原始观测中的一条完整 FIT-AP", headers=headers)
         try:
-            status, device, address = _register(runtime, payload)
+            result = _register(runtime, payload)
         except BatchScopeChanged as exc:
             raise HTTPException(409, str(exc), headers=headers) from exc
         except (PersistentCatalogWriteBlocked, OSError, sqlite3.DatabaseError) as exc:
             raise HTTPException(409, "无法确认登记，请刷新设备档案并核对最新采集证据", headers=headers) from exc
         except ValueError as exc:
             raise HTTPException(400, "AC 采集证据或 FIT-AP 身份无效，请重新核对", headers=headers) from exc
-        return {"site_id": site_id, "launch_id": requested_launch_id, "status": status,
-                "device_id": encode_id(device), "address_id": encode_id(address)}
+        return {"site_id": site_id, "launch_id": requested_launch_id, **result}

@@ -11,6 +11,7 @@ import pytest
 
 from netconsole.application.rail_transit import v2_persistent_ac_resources as raw
 from netconsole.application.rail_transit import v2_persistent_fit_ap_resources as capture
+from netconsole.application.rail_transit.v2_static_catalog_upgrade import create_static_upgrade
 from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend import v2_product_ac_resources_approval as fixed
 from netconsole.backend import v2_product_first_run as first_run
@@ -44,6 +45,36 @@ def _stores(site):
     return result
 
 
+@contextmanager
+def _open_discovery(owner, ac_id, address_id):
+    budget = ResourceBudget()
+    ac = ProductRuntimeAcResourceCoordinator(owner, "AC_FIT_AP_RESOURCES", budget=budget,
+        sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+    query = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    address_scope = {"ac_id": str(ac_id), "address_id": str(address_id)}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+        runtime_finite_owners={"AC_FIT_AP_RESOURCES": ac},
+    ) as app, TestClient(app) as client:
+        def collect(request_id):
+            prepared = ac.prepare(ac_id, address_id, request_id)
+            ac.provide(request_id, prepared, 22, "fixture", "synthetic")
+            response = client.post(_AC_RESOURCES + "/collect", params=query | address_scope,
+                                   headers=_HEADERS | {"x-netconsole-ac-resource-request": request_id})
+            assert response.status_code == 200 and response.json()["status"] == "observed", response.text
+            current = client.get(_AC_RESOURCES, params=query | address_scope, headers=_HEADERS).json()
+            ap, = current["items"]
+            proof = {key: str(current[key]) for key in ("source_id", "generation_id", "observed_at_ns", "evidence")}
+            selection = {key: ap[key] for key in ("ap_name", "ap_mac", "ap_ip", "serial_number")}
+            return int(response.json()["task_id"]), address_scope | {"role": "PRIMARY", "address": _AC_IP} | proof | selection
+
+        def register(body):
+            return client.post(_AC_RESOURCES + "/register", params=query, headers=_HEADERS, json=body)
+
+        yield client, query, collect, register
+
+
 @pytest.fixture
 def discovered(admitted, monkeypatch):  # noqa: F811
     owner = admitted.owner
@@ -69,36 +100,11 @@ def discovered(admitted, monkeypatch):  # noqa: F811
         yield SimpleNamespace(host=_AC_IP, send_command_timing=lambda command, **_opts: outputs[command])
 
     monkeypatch.setattr(fixed, "open_native_ac_resource_ssh_session", ssh)
-    budget = ResourceBudget()
-    ac = ProductRuntimeAcResourceCoordinator(owner, "AC_FIT_AP_RESOURCES", budget=budget,
-        sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
-    query = {"site_id": "8", "requested_launch_id": owner.launch_id}
-    address_scope = {"ac_id": str(ac_id), "address_id": str(address_id)}
-    with catalog.open_v2_persistent_catalog(
-        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
-        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
-        runtime_finite_owners={"AC_FIT_AP_RESOURCES": ac},
-    ) as app, TestClient(app) as client:
-        def collect(request_id):
-            prepared = ac.prepare(ac_id, address_id, request_id)
-            ac.provide(request_id, prepared, 22, "fixture", "synthetic")
-            response = client.post(_AC_RESOURCES + "/collect", params=query | address_scope,
-                                   headers=_HEADERS | {"x-netconsole-ac-resource-request": request_id})
-            assert response.status_code == 200 and response.json()["status"] == "observed", response.text
-            current = client.get(_AC_RESOURCES, params=query | address_scope, headers=_HEADERS).json()
-            ap, = current["items"]
-            body = address_scope | {"role": "PRIMARY", "address": _AC_IP} | {
-                key: str(current[key]) for key in ("source_id", "generation_id", "observed_at_ns", "evidence")
-            } | {key: ap[key] for key in ("ap_name", "ap_mac", "ap_ip", "serial_number")}
-            return int(response.json()["task_id"]), body
-
-        def register(body):
-            return client.post(_AC_RESOURCES + "/register", params=query, headers=_HEADERS, json=body)
-
+    with _open_discovery(owner, ac_id, address_id) as (client, query, collect, register):
         yield SimpleNamespace(site=admitted.site, owner=owner, admission=admitted.admission, control=admitted.control,
             marker=admitted.marker, receipt_path=admitted.receipt_path,
-            selection=admitted.selection, ac_id=ac_id, other_ac=other_ac, client=client, query=query, collect=collect,
-            register=register, outputs=outputs)
+            selection=admitted.selection, ac_id=ac_id, address_id=address_id, other_ac=other_ac,
+            client=client, query=query, collect=collect, register=register, outputs=outputs)
 
 
 def test_discovered_ap_registration_is_exact_and_idempotent(discovered):
@@ -200,6 +206,159 @@ def test_discovered_ap_registration_rejects_serial_claimed_by_retired_device(dis
     receipt = f.owner.static_receipt
     result = f.register(picked)
     assert result.status_code == 409 and "序列号已有登记" in result.json()["detail"], result.text
+    assert _stores(f.site) == before and f.owner.static_receipt == receipt
+
+
+def test_discovered_ap_requires_confirmation_to_replace_a_retired_physical_identity(discovered):
+    f = discovered
+    old_task, initial = f.collect("b" * 32)
+    first = f.register(initial)
+    assert first.status_code == 200, first.text
+    old_device, old_address = (first.json()[key] for key in ("device_id", "address_id"))
+    with f.owner.hold_site() as (site, _, __):
+        old_item, old_raw, old_receipt = read_collection_raw_evidence(site, old_task)
+    original_outputs = dict(f.outputs)
+    replacement_serial = "SN-REPLACEMENT"
+    new_mac = "0011-2233-4466"
+    f.outputs.update({key: value.replace(initial["serial_number"], replacement_serial).replace(
+        "0011-2233-4455", new_mac,
+    ) for key, value in original_outputs.items()})
+    _, active_conflict = f.collect("c" * 32)
+    before = _stores(f.site)
+    receipt = f.owner.static_receipt
+    blocked = f.register(active_conflict)
+    assert blocked.status_code == 409, blocked.text
+    assert _stores(f.site) == before and f.owner.static_receipt == receipt
+
+    with f.owner.metadata_writer().open(runtime=f.owner) as writer:
+        assert writer.mutate(lambda site: site.retire_device(int(old_device)))
+    retired_stores = _stores(f.site)
+    retired_receipt = f.owner.static_receipt
+    before_retirement = f.register(active_conflict)
+    assert before_retirement.status_code == 409, before_retirement.text
+    assert _stores(f.site) == retired_stores and f.owner.static_receipt == retired_receipt
+
+    both_different = dict(f.outputs)
+    for old_value, new_value, request in ((initial["serial_number"], replacement_serial, "d"),
+                                           ("0011-2233-4455", new_mac, "e")):
+        f.outputs.update({key: value.replace(new_value, old_value) for key, value in both_different.items()})
+        _, partial = f.collect(request * 32)
+        before = _stores(f.site)
+        receipt = f.owner.static_receipt
+        rejected = f.register(partial)
+        assert rejected.status_code == 409, rejected.text
+        assert _stores(f.site) == before and f.owner.static_receipt == receipt
+    f.outputs.update(both_different)
+
+    new_task, picked = f.collect("f" * 32)
+    before = _stores(f.site)
+    static_before = _static_snapshot(f.site)
+    receipt = f.owner.static_receipt
+    preview = f.register(picked)
+    assert preview.status_code == 200, preview.text
+    predecessor = {"retired_device_id": str(old_device), "retired_address_id": str(old_address),
+                   "retired_mac": _AP_MAC, "retired_serial_number": initial["serial_number"]}
+    assert preview.json() == predecessor | {
+        "status": "replacement_confirmation_required", "site_id": "8", "launch_id": f.owner.launch_id,
+        "retired_device_id": old_device, "retired_address_id": old_address,
+    }
+    for changed in ({"retired_device_id": str(f.other_ac)}, {"retired_address_id": str(f.address_id)},
+                    {"retired_mac": "001122334400"}, {"retired_serial_number": "SN-WRONG"},
+                    {"generation_id": "999"}):
+        wrong = f.register(picked | predecessor | changed)
+        assert wrong.status_code == 409, wrong.text
+    outdated = f.register(active_conflict | predecessor)
+    assert outdated.status_code == 409, outdated.text
+    assert _stores(f.site) == before and f.owner.static_receipt == receipt
+
+    confirmed = f.register(picked | predecessor)
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["status"] == "registered"
+    new_device, new_address = (confirmed.json()[key] for key in ("device_id", "address_id"))
+    assert int(new_device) > int(old_device) and int(new_address) > int(old_address)
+    after = _stores(f.site)
+    after_receipt = f.owner.static_receipt
+    assert after["static"] != before["static"] and after_receipt != receipt
+    assert all(after[domain] == before[domain] for domain in ("dynamic", "tasks", "history"))
+    replay = f.register(picked | predecessor)
+    assert replay.status_code == 200 and replay.json() == confirmed.json() | {"status": "already_registered"}, replay.text
+    wrong_replay = f.register(picked | predecessor | {"retired_serial_number": "SN-WRONG"})
+    assert wrong_replay.status_code == 409, wrong_replay.text
+    assert _stores(f.site) == after and f.owner.static_receipt == after_receipt
+    with pytest.raises(ValueError, match="Static upgrade FIT-AP reassignment does not continue the exact base"):
+        create_static_upgrade(static_before, _static_snapshot(f.site), site_id=8)
+
+    cold = f.admission()
+    with cold.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert read_collection_raw_evidence(site, old_task) == (old_item, old_raw, old_receipt)
+        new_item, _, _ = read_collection_raw_evidence(site, new_task)
+        assert db.execute(
+            """SELECT d.device_id, a.address_id, d.retired, a.address FROM devices d
+               JOIN management_addresses a USING(device_id) WHERE d.device_id IN (?, ?) ORDER BY d.device_id""",
+            (old_device, new_device),
+        ).fetchall() == [(int(old_device), int(old_address), 1, _AP_IP), (int(new_device), int(new_address), 0, _AP_IP)]
+        assert db.execute("SELECT mac, close_evidence_reference FROM fit_ap_mac_periods WHERE fit_ap_id=?",
+                          (old_device,)).fetchone() == (_AP_MAC, repository.FIT_AP_MAC_RETIREMENT_EVIDENCE)
+
+    with _open_discovery(cold, f.ac_id, f.address_id) as (client, query, collect, register):
+        proof = query | {"ac_id": str(f.ac_id), "assignment_period": "0"}
+        period = client.get(f"{_CATALOG}/devices/{new_device}/fit-ap-mac-period", params=proof, headers=_HEADERS)
+        assert period.status_code == 200, period.text
+        reference = period.json()["period"]["evidence_reference"]
+        assert period.json()["period"]["mac"] == "001122334466"
+        assert reference.startswith(f"AC_FIT_AP_RESOURCES task={new_task} session={new_item.session_id} "
+                                    f"receipt={new_item.raw_receipt_sha256} replaces={old_device}/{old_address}/")
+        _, refreshed = collect("1" * 32)
+        detail = query | {key: refreshed[key] for key in ("ac_id", "address_id", "source_id", "generation_id",
+                                                          "observed_at_ns", "evidence")}
+        selected = client.get(_AC_RESOURCES + "/detail", params=detail | {"fit_ap_id": new_device}, headers=_HEADERS)
+        assert selected.status_code == 200 and selected.json()["status"] == "observed", selected.text
+        assert selected.json()["resource"]["serial_number"] == replacement_serial
+        retired = client.get(_AC_RESOURCES + "/detail", params=detail | {"fit_ap_id": old_device}, headers=_HEADERS)
+        assert retired.status_code == 404, retired.text
+        download = client.get(f"/api/v2/integer/tasks/history/{old_task}/raw", headers=_HEADERS,
+                              params=query | {"session_id": old_item.session_id,
+                                              "receipt_sha256": old_item.raw_receipt_sha256})
+        assert download.status_code == 200 and download.content == old_raw, download.text
+
+        with cold.metadata_writer().open(runtime=cold) as writer:
+            assert writer.mutate(lambda site: site.retire_device(int(new_device)))
+        f.outputs.update({key: value.replace(replacement_serial, "SN-THIRD").replace(new_mac, "0011-2233-4477")
+                          for key, value in both_different.items()})
+        _, next_observation = collect("2" * 32)
+        two_retired = _stores(f.site)
+        two_retired_receipt = cold.static_receipt
+        ambiguous = register(next_observation)
+        assert ambiguous.status_code == 409, ambiguous.text
+        assert _stores(f.site) == two_retired and cold.static_receipt == two_retired_receipt
+
+
+@pytest.mark.parametrize("extra_claimant", [False, True], ids=["missing-retirement-evidence", "ambiguous-address"])
+def test_discovered_ap_requires_one_retired_identity_with_mac_evidence(discovered, extra_claimant):
+    f = discovered
+    _, original = f.collect("b" * 32)
+    if extra_claimant:
+        registered = f.register(original)
+        assert registered.status_code == 200, registered.text
+        old = int(registered.json()["device_id"])
+    with f.owner.metadata_writer().open(runtime=f.owner) as writer:
+        if extra_claimant:
+            writer.mutate(lambda site: site.save_device("Other claimant", kind="switch", primary_address=_AP_IP))
+        else:
+            old = writer.mutate(lambda site: site.save_device(original["ap_name"], kind="fit_ap", primary_address=_AP_IP))
+            writer.mutate(lambda site: site.enroll_fit_ap(old, f.ac_id))
+            writer.mutate(lambda site: write_device_metadata(
+                site, old, vendor="H3C", model=None, serial=original["serial_number"], expected_updated_at_ns=None,
+            ), device_metadata=True)
+        assert writer.mutate(lambda site: site.retire_device(old))
+    f.outputs.update({key: value.replace(original["serial_number"], "SN-REPLACEMENT").replace(
+        "0011-2233-4455", "0011-2233-4466",
+    ) for key, value in f.outputs.items()})
+    _, observation = f.collect("c" * 32)
+    before = _stores(f.site)
+    receipt = f.owner.static_receipt
+    denied = f.register(observation)
+    assert denied.status_code == 409, denied.text
     assert _stores(f.site) == before and f.owner.static_receipt == receipt
 
 
