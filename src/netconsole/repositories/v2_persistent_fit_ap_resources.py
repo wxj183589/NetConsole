@@ -93,7 +93,7 @@ def _target(site, ac_id: int, address_id: int, source_id: int, generation_id: in
             raise PermissionError("AC resource source generation is not current")
 
 
-def _write_snapshot(db, history_schema, history_row, current_row):
+def _write_snapshot(db, history_schema, history_row, current_row, *, promote_current=True):
     history_table = "fit_ap_resource_facts" if history_schema == "main" else f"{history_schema}.fit_ap_resource_facts"
     read_fact = (
         "SELECT task_id,session_id,site_id,ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,"
@@ -109,12 +109,12 @@ def _write_snapshot(db, history_schema, history_row, current_row):
             raise ValueError("FIT-AP resource Current is stale or conflicts at the same timestamp")
         raise ValueError("FIT-AP resource History evidence differs from the existing task")
     prior_current = db.execute(read_current, current_row[:2]).fetchone()
-    if prior_current is not None and prior_current != current_row and (
+    if promote_current and prior_current is not None and prior_current != current_row and (
         prior_current[4] >= current_row[4]
         or (current_row[2] == prior_current[2] and current_row[3] < prior_current[3])
     ):
         raise ValueError("FIT-AP resource Current is stale or conflicts at the same timestamp")
-    if prior_current != current_row:
+    if promote_current and prior_current != current_row:
         db.execute(
             """INSERT INTO dynamic_db.fit_ap_resource_current
                (observation_id,ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json)
@@ -130,7 +130,7 @@ def _write_snapshot(db, history_schema, history_row, current_row):
                 observed_at_ns,evidence,resources_json) VALUES (NULL,?,?,?,?,?,?,?,?,?,?)""", history_row,
         )
     if db.execute(read_fact, history_row[:1]).fetchone() != history_row or (
-        db.execute(read_current, current_row[:2]).fetchone() != current_row
+        promote_current and db.execute(read_current, current_row[:2]).fetchone() != current_row
     ):
         raise ValueError("FIT-AP resource staged rows differ from the exact Raw projection")
 
@@ -159,7 +159,21 @@ def commit_terminal_fit_ap_resource_snapshot(
                 raise PermissionError("FIT-AP resource terminal commit requires the exact running task")
             _qualify(db, site.site_id, "history", "fit_ap_resource_facts", _FIT_AP_RESOURCE_FACTS_DDL, schema="history_db")
             _qualify(db, site.site_id, "dynamic", "fit_ap_resource_current", _FIT_AP_RESOURCE_CURRENT_DDL, schema="dynamic_db")
-            _write_snapshot(db, "history_db", (admission.task_id, admission.session_id, site.site_id, *current_row), current_row)
+            from netconsole.repositories.v2_persistent_fit_ap_subjects import subjects_allow_current
+
+            promote = subjects_allow_current(db, site, admission)
+            typed = db.execute("SELECT 1 FROM sqlite_schema WHERE name='collection_fit_ap_subjects'").fetchone()
+            if typed:
+                previous = db.execute(
+                    "SELECT source_id,generation_id,observed_at_ns,evidence FROM dynamic_db.fit_ap_resource_current "
+                    "WHERE ac_id=? AND address_id=?", current_row[:2],
+                ).fetchone()
+                if previous is not None and previous != (current_row[2], current_row[3], current_row[4], current_row[5]):
+                    # Incomparable sources or same/older timestamps never
+                    # replace a previously verified snapshot in the new model.
+                    promote = promote and previous[0] == current_row[2] and previous[1] <= current_row[3] and previous[2] < current_row[4]
+            _write_snapshot(db, "history_db", (admission.task_id, admission.session_id, site.site_id, *current_row),
+                            current_row, promote_current=promote)
             collection_tasks._commit_collection_finish(db, site, admission, **prepared)
             if stop is not None and stop.is_set():
                 raise InterruptedError("FIT-AP resource collection stopped before terminal commit")
