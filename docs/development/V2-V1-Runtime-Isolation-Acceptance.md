@@ -82,6 +82,10 @@ J005 来源 `e9e226415cd9d7a91a2e22bbc11d0b453b34378d`，正式集成 `b579cefce
 
 J011 来源 `11a53cc1056bd1c0200d9ef9acaf11697956d850`，主线 `75034decb7e63eb726ff5e7401fe89b7679d17d7`。新进程注册三项合成 Syslog 路由时，原先从接收器的共享模块载入普通 Ground 探测 Facts 仓储。现仅在普通 Heartbeat 压缩写入时按需载入。主线回归 128 PASS、10 个既有条件 SKIP。隔离 Schema 2 SQLite 核实原 gzip 字节、单批次和单条成功事实，`quick_check` 通过。Product 源码图仍为 449 个模块，旧仓储、旧运行时及 TEST 入口零命中。完整 POSIX replay 及同源实装保持待验。[普通压缩边界](../../src/netconsole/services/ground_unattended/syslog_runtime.py) · [新进程回归](../../tests/test_electron_runtime.py)
 
+J012 来源 `077fd08aa1df0647ac8fdd863cba3c9f98fa77a3`，正式主线 `a66edf1a6efc19cc76576866954d54e62e8c33e9`。Electron TEST 合成 Syslog 装配经 Ground wiring 导入 Heartbeat 与 Quick Ping 的已登记证据查询。三种已登记历史读取器改用同一个轻量异常类型。独立进程验证原三条路由及 OpenAPI 装配，旧 SQL 查询模块保持未加载，活动数据路径未创建。普通 Backend 与历史导出继续使用隔离的旧查询服务，旧导出路径与普通 Backend 映射仍使用同一异常对象。Product 构建入口在来源前后的依赖图均为相同 449 个模块，核对的六项旧查询、仓储、Backend 与 TEST 入口零命中。历史迁移继续引用 E201 的隔离候选证据。[合成 Syslog 装配](../../src/netconsole/backend/electron_loopback_syslog.py) · [Ground wiring](../../src/netconsole/application/rail_transit/v2_ground_wiring.py) · [共享异常](../../src/netconsole/services/ground_unattended/errors.py) · [普通 Backend 查询映射](../../src/netconsole/services/ground_unattended/application_service.py) · [定向回归](../../tests/test_electron_runtime.py)
+
+新增导入守卫在来源父基线 `6fb4573550b1018b5412bf5adad690f8f2b38f1a` 复现唯一命中 `ground_unattended.history_query`，主线合入后 Windows 定向回归 **186 PASS、18 个既有条件 SKIP**。来源父基线和 J012 来源的 Quick Ping 单次及批量历史组在 Windows 缺少 `/tmp` 时精确复现同名 **3 FAIL、7 项夹具 ERROR**。证据 `J012/source-verification.json` 和 `ROG-J012-integration/a66edf1a6/windows.xml`。完整 POSIX TEST replay 和同源产品实装继续待验。
+
 ## V1 资产保全证据
 
 保全核对使用现有清单、摘要和回执。本轮未访问业务内容、迁移或修改真实资产。现有保全记录位于 Workspace 的 `test-data/NetConsole/_evidence/G-v1-retirement-readback/20261229-1446`。
@@ -101,7 +105,7 @@ V1 最终实物保全继续标记 **NOT VERIFIED**。现场停用回执及末次
 | --- | --- | --- |
 | 旧模块引用关系完整 | PARTIAL | CW 索引与正式调用链已核对。仍需覆盖剩余普通 Backend、测试和维护工具的动态消费者。 |
 | 六类调用来源已区分 | PASS | 上文六类消费者表记录了入口、用途及隔离边界。 |
-| 保留、迁出和删除决策完成 | PARTIAL | 已处理 CW、F194/F195 的旧页面、J005 的归档边界及 J007 的 Main source map。J008、J009、J010 依次断开 TEST replay 预检、终态回执和合成 Syslog 装配的旧服务导入。普通 Backend 与迁移工具仍有隔离消费者，按实际调用处理旧仓储和任务夹具。 |
+| 保留、迁出和删除决策完成 | PARTIAL | 已处理 CW、F194/F195 的旧页面、J005 的归档边界及 J007 的 Main source map。J008 至 J012 依次隔离 TEST replay 预检、终态回执、合成 Syslog 装配、探测 Facts 仓储和旧历史 SQL 查询。普通 Backend 与迁移工具仍有隔离消费者，按实际调用处理旧仓储和任务夹具。 |
 | Product 无旧 Runtime 依赖 | PARTIAL | Windows 源码 Product Backend 与冷启动通过。当前同源 Electron 的实际运行待验。 |
 | Backend 无旧服务依赖 | PASS（受管源码路径） | 三个来源版本的六次受管运行加载集合一致，退役名单零命中。 |
 | 正式业务无旧数据库依赖 | PASS（受管源码路径） | SQLite 打开审计仅观察到获准的 V2 四库，首启及冷启检查通过。 |
