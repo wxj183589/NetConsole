@@ -2420,6 +2420,15 @@ def _serve_split_catalog(control, output, *, operator, receipt, token, launch_id
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
         app.add_middleware(DesktopSessionMiddleware, token=token)
 
+        try:
+            from netconsole.backend.v2_persistent_fit_ap_catalog import install_persistent_fit_ap_catalog_routes
+        except ModuleNotFoundError as exc:
+            # A standalone startup candidate has no C194 routes to expose.
+            if exc.name != "netconsole.backend.v2_persistent_fit_ap_catalog":
+                raise
+        else:
+            install_persistent_fit_ap_catalog_routes(app, site, launch_id)
+
         @app.get("/api/v2/integer/ready")
         def ready():
             return JSONResponse({"model": "netconsole-v2-integer", "schema_version": 1, "profile": _PROFILE,
