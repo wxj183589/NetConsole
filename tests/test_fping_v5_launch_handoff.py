@@ -241,6 +241,32 @@ class TestProductionHeartbeatFpingStopGate(TestCase):
         self.assertTrue(self.pins_closed.is_set())
         self.assertTrue(self.durable_closed.is_set())
 
+    def test_production_wrapper_releases_preclaim_failures_without_masking_original_error(self):
+        for boundary in ("resolve_fping_v5_paths", "_open_text"):
+            with self.subTest(boundary=boundary):
+                self.pins_closed.clear()
+                self.durable_closed.clear()
+                owner = self.make_owner(desktop.LaunchScopedHeartbeatRunner(native._bounded_runner))
+                failure = OSError(f"preclaim {boundary} failed")
+                fixture_exe = SimpleNamespace(fping_path=Path("fixture.exe"))
+                with (
+                    patch.object(runner, "resolve_fping_v5_paths", return_value=fixture_exe),
+                    patch.object(runner, boundary, side_effect=failure),
+                    patch.object(runner.subprocess, "Popen", side_effect=AssertionError("preclaim failure launched")) as spawn,
+                ):
+                    owner.start()
+                    owner._thread.join(2)
+                    self.assertFalse(owner._thread.is_alive())
+                    spawn.assert_not_called()
+                self.assertEqual(owner.state, "FAILED")
+                self.assertIs(owner._error, failure)
+                self.assertEqual(owner._launch_scope.launch_observation(), (False, None))
+                self.assertTrue(owner.drained, "preclaim owner retained its budget")
+                self.assertTrue(owner.stop(timeout=0))
+                self.assertEqual(owner.state, "FAILED")
+                self.assertTrue(self.pins_closed.is_set())
+                self.assertTrue(self.durable_closed.is_set())
+
     def test_popen_exception_after_claim_is_not_no_spawn(self):
         owner = self.make_owner(desktop.LaunchScopedHeartbeatRunner(native._bounded_runner))
         failure = OSError("native launch outcome unknown")
@@ -252,6 +278,8 @@ class TestProductionHeartbeatFpingStopGate(TestCase):
             owner._thread.join(2)
             spawn.assert_called_once()
         self.assertFalse(owner.stop(timeout=2))
+        self.assertEqual(owner.state, "FAILED")
+        self.assertFalse(owner.drained)
         self.assertIs(owner._error, failure)
         self.assertEqual(owner._launch_scope.launch_observation(), (True, None))
         self.assertFalse(self.pins_closed.is_set())

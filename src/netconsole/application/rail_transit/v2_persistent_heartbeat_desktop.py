@@ -339,14 +339,9 @@ def _bounded_runner(approval, stop, observe, persist, launch_scope):
             launch_scope.request_stop()
 
     try:
-        try:
-            timer = Timer(durable.approval.window_ms / 1000, launch_scope.request_stop)
-            timer.daemon = True
-            timer.start()
-        except BaseException:
-            # The native runner has not been called, so no fping child exists.
-            holder.no_spawn = True
-            raise
+        timer = Timer(durable.approval.window_ms / 1000, launch_scope.request_stop)
+        timer.daemon = True
+        timer.start()
         for _ in run_fping_v5_json(
             target=approval.target, period_ms=approval.period_ms, timeout_ms=approval.timeout_ms,
             fping_path=executable, count_json=None, stop_event=stop, parse_output=False,
@@ -354,9 +349,6 @@ def _bounded_runner(approval, stop, observe, persist, launch_scope):
             launch_scope=launch_scope,
         ):
             pass
-        claimed, _ = launch_scope.launch_observation()
-        if not claimed and holder.child is None:
-            holder.no_spawn = True  # normal early cancellation before the runner's Popen
     except FpingProcessExitUnconfirmed as exc:
         # On a later stop, check that the original watcher and child both exited.
         holder.stop_watcher = exc.stop_watcher
@@ -366,6 +358,11 @@ def _bounded_runner(approval, stop, observe, persist, launch_scope):
             timer.cancel()
             if timer.ident is not None:
                 timer.join()
+        # The runner has unwound; no worker can make a new claim through it.
+        # Early preparation failures and cooperative cancellation both have
+        # the same no-spawn proof, but a Popen exception after claim does not.
+        claimed, launch_child = launch_scope.launch_observation()
+        holder.no_spawn = not claimed and launch_child is None and holder.child is None
         holder.finished = True
 
 
