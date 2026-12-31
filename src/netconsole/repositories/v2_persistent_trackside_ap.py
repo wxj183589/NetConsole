@@ -18,7 +18,9 @@ from netconsole.core.ap_optical_capability import is_ap_optical_applicable
 from netconsole.repositories.v2_integer_foundation import read_fit_ap_assignment_periods
 from netconsole.repositories.v2_persistent_fit_ap_optical import _qualify as _qualify_optical
 from netconsole.repositories.v2_persistent_fit_ap_optical import optical_current_period_projection
-from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
+from netconsole.repositories.v2_persistent_management_address import (
+    active_management_address_filter, management_address_period_schema_present,
+)
 from netconsole.repositories.v2_persistent_switch_lldp import _qualify as _qualify_lldp
 from netconsole.repositories.v2_persistent_switch_ports import (
     _CURRENT_COLUMNS as _SWITCH_PORT_COLUMNS, _qualify as _qualify_ports, _read_ports,
@@ -336,15 +338,21 @@ def _read_current(site, static, dynamic, site_id, page, *, page_addresses=None, 
     if page_addresses is None:page_addresses=_page_addresses(static,page)
     ips = sorted({row[2] for row in page_addresses})
     owners = defaultdict(set)
+    address_periods = defaultdict(list)
     if ips:
+        has_periods = management_address_period_schema_present(static)
+        period_columns = "p.opened_at_ns,p.closed_at_ns" if has_periods else "NULL,NULL"
+        period_join = "LEFT JOIN management_address_periods p USING(address_id)" if has_periods else ""
         # A retired identity still owns evidence collected at its former address.
         # LLDP verifies the reporting switch but cannot prove which device used a shared IP.
-        for ip, device in _bounded(static.execute(
-            f"""SELECT DISTINCT a.address,d.device_id FROM management_addresses a JOIN devices d USING(device_id)
+        for ip, device, address_id, opened, closed in _bounded(static.execute(
+            f"""SELECT a.address,d.device_id,a.address_id,{period_columns}
+                FROM management_addresses a JOIN devices d USING(device_id) {period_join}
                 WHERE a.address IN ({_placeholders(ips)}) LIMIT ?""",
             (*ips, _MAX_EVIDENCE + 1),
         ), _MAX_EVIDENCE):
             owners[ip].add(device)
+            address_periods[device, ip].append((address_id, opened, closed))
         if matching is None:
             dynamic.create_function("canonical_ip", 1, _canonical_ip, deterministic=True)
             matching = _bounded(dynamic.execute(
@@ -415,6 +423,19 @@ def _read_current(site, static, dynamic, site_id, page, *, page_addresses=None, 
             continue
         if _verify_lldp is not None and not _verify_lldp(row[:6]):
             unavailable_associations.add(ap)
+            continue
+        # IP text may return after DHCP. Only the exact currently open address
+        # identity may authorize this relation at the verified LLDP instant.
+        # Keep the batch in this pinned Static snapshot: no per-neighbor SQL.
+        periods = address_periods[ap, ip]
+        current = {address for address, _, closed in periods if closed is None}
+        observed = {address for address, opened, closed in periods
+                    if (opened is None or opened <= row[4]) and (closed is None or row[4] < closed)}
+        if (len(current) != 1 or len(observed) > 1
+                or len(periods) > 1 and any(opened is None and closed is None for _, opened, closed in periods)):
+            ambiguous.add(ap)
+            continue
+        if observed != current:
             continue
         # A unique reported IP cannot choose between conflicting formal stations.
         ap_station, switch_station = devices[ap][2], devices[row[0]][2]
