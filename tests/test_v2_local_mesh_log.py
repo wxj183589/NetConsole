@@ -344,6 +344,125 @@ def test_formal_local_mesh_retry_drains_original_task_at_shutdown(ordinary, monk
         ]
 
 
+@pytest.mark.parametrize("corrupt_verification", [False, True])
+def test_formal_local_mesh_retry_after_shutdown_during_raw_verification(
+    ordinary, monkeypatch, open_formal_mesh_client, corrupt_verification,
+):  # noqa: F811
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+
+    site, runtime = ordinary.site, ordinary.runtime
+    headers = _HEADERS | {"X-NetConsole-Session": "b" * 32}
+    raw = gzip.compress(_CLOCK + _ACTIVE + _STANDBY + b"\n" * (130 * 1024), compresslevel=0, mtime=1)
+    digest = sha256(raw).hexdigest()
+    upload = {"format": "gzip", "source_name": "mr.log.gz", "expected_sha256": digest}
+    history = LOCAL_MESH_INSPECT_PATH + "/history"
+    analyze = LOCAL_MESH_INSPECT_PATH + "/analyze"
+    reads, chunks, analyses = [], [], []
+    original_analyze = durable_mesh.LocalMeshLogHistory._analyze
+
+    def count_analysis(self, site, root, row, directory, source, check_active):
+        analyses.append(row["task_id"])
+        return original_analyze(self, site, root, row, directory, source, check_active)
+
+    monkeypatch.setattr(durable_mesh.LocalMeshLogHistory, "_analyze", count_analysis)
+
+    with open_formal_mesh_client(runtime) as (client, scope):
+        with runtime.hold_site() as (_, root, __):
+            api_type = type(root.api)
+        snapshot_chunks = api_type.snapshot_chunks
+
+        def stop_during_read(api, handle, size):
+            reads.append(size)
+            for index, chunk in enumerate(snapshot_chunks(api, handle, size)):
+                if index == 0:
+                    client.app.state.request_local_mesh_shutdown()
+                    assert not client.app.state.local_mesh_shutdown_drained()
+                    if corrupt_verification:
+                        chunk = bytes((chunk[0] ^ 1,)) + chunk[1:]
+                chunks.append(len(chunk))
+                yield chunk
+
+        with monkeypatch.context() as stopping:
+            stopping.setattr(api_type, "snapshot_chunks", stop_during_read)
+            response = client.post(analyze, params=scope | upload, headers=headers, content=raw)
+        assert response.status_code == (422 if corrupt_verification else 503), response.text
+        assert client.app.state.local_mesh_shutdown_drained()
+        assert reads == [len(raw)] and sum(chunks) == len(raw)
+        assert len(chunks) > 1 and max(chunks) <= 64 * 1024
+        assert analyses == []
+        expected = ("UNCONFIRMED", "RAW_UNCONFIRMED") if corrupt_verification else ("RAW_ONLY", "INTERRUPTED")
+        with closing(site._open("history")) as db:
+            (task_id, session_id, raw_id, state, failure, report_id, size, checksum), = db.execute(
+                "SELECT task_id,session_id,raw_file_id,state,failure_code,report_id,raw_size,raw_sha256 "
+                "FROM local_mesh_analyses",
+            )
+        assert (state, failure, report_id, size, checksum) == (*expected, None, len(raw), digest)
+        with closing(site._open("tasks")) as db:
+            task_state = "DRAIN_UNCONFIRMED" if corrupt_verification else "FAILED"
+            assert db.execute("SELECT t.task_id,s.session_id,t.state FROM tasks t JOIN sessions s USING(task_id)").fetchall() == [
+                (task_id, session_id, task_state),
+            ]
+        raw_file = site.directory / "raw" / "local_mesh_log" / f"session-{session_id}" / "input.raw"
+        assert list(raw_file.parent.iterdir()) == [raw_file]
+        assert raw_file.read_bytes() == raw
+        initial_ino = raw_file.stat().st_ino
+
+    cold = ProductRuntimeAdmission(runtime._selection, runtime._receipt, "d" * 32)
+    detail = f"{history}/{task_id}"
+    with open_formal_mesh_client(cold) as (client, scope):
+        item, = client.get(history, params=scope, headers=headers).json()["items"]
+        assert (item["task_id"], item["session_id"], item["state"], item["failure_code"], item["report_id"]) == (
+            str(task_id), str(session_id), *expected, None,
+        )
+        assert analyses == []
+        identity = {key: item[key] for key in ("session_id", "origin_launch_id", "raw_sha256")}
+        params = scope | identity
+        if corrupt_verification:
+            assert client.get(detail + "/raw", params=params, headers=headers).status_code == 404
+            assert client.post(detail + "/retry", params=params, headers=headers).status_code == 404
+            assert client.post(analyze, params=scope | upload, headers=headers, content=raw).status_code == 422
+            assert analyses == []
+            return
+        assert client.get(detail + "/raw", params=params, headers=headers).content == raw
+        assert client.post(analyze, params=scope | upload, headers=headers, content=raw[:-1]).status_code == 422
+        assert client.get(history, params=scope, headers=headers).json()["items"] == [item]
+        raw_file.write_bytes(raw[:-1] + bytes((raw[-1] ^ 1,)))
+        damaged = client.post(detail + "/retry", params=params, headers=headers)
+        assert damaged.status_code == 503
+        assert client.get(history, params=scope, headers=headers).json()["items"] == [item]
+        assert analyses == []
+        raw_file.write_bytes(raw)
+
+        response = client.post(detail + "/retry", params=params, headers=headers)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert (result["task_id"], result["session_id"], result["origin_launch_id"]) == (
+            item["task_id"], item["session_id"], item["origin_launch_id"],
+        )
+        assert client.post(analyze, params=scope | upload, headers=headers, content=raw).json() == result
+        assert client.post(detail + "/retry", params=params, headers=headers).json() == result
+        assert analyses == [task_id]
+    assert raw_file.stat().st_ino == initial_ino
+    assert len(list(raw_file.parent.glob("*.json"))) == 1
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT task_id,session_id,raw_file_id FROM local_mesh_analyses").fetchall() == [
+            (task_id, session_id, raw_id),
+        ]
+
+    third = ProductRuntimeAdmission(runtime._selection, runtime._receipt, "e" * 32)
+    with open_formal_mesh_client(third) as (client, scope):
+        replay = client.get(detail, params=scope, headers=headers)
+        assert replay.status_code == 200 and replay.json() == result | {"launch_id": third.launch_id}
+        report = client.get(LOCAL_MESH_INSPECT_PATH + f"/reports/{result['report_id']}", params=scope, headers=headers)
+        assert report.status_code == 200 and sha256(report.content).hexdigest() == result["report_sha256"]
+        finished, = client.get(history, params=scope, headers=headers).json()["items"]
+        assert (finished["task_id"], finished["state"]) == (item["task_id"], "COMPLETED")
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT t.state,s.session_id FROM tasks t JOIN sessions s USING(task_id)").fetchall() == [
+            ("COMPLETED", int(item["session_id"])),
+        ]
+
+
 @pytest.mark.parametrize("interruption", ["STAGING_RAW", "RAW_READY", "PARTIAL_RAW", "NO_RAW"])
 def test_formal_local_mesh_history_raw_and_report_survive_backend_reopen(ordinary, monkeypatch, native_raw, interruption, open_formal_mesh_client):  # noqa: F811
     from netconsole.backend.v2_product_abrupt_writer_recovery import verify_interrupted_tasks
