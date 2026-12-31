@@ -22,7 +22,9 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task, read_collection_task
     from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
     from netconsole.repositories.v2_persistent_fit_ap_assignment import replace_fit_ap_controller
-    from netconsole.repositories.v2_persistent_management_address import change_management_address
+    from netconsole.repositories.v2_persistent_management_address import (
+        change_management_address, read_management_address_roles, swap_management_address_roles,
+    )
 
     site, original_target, _, keys, other_ac, *_ = enrolled_fit_ap
     line = site.register_organization("fixture line", "line")
@@ -445,7 +447,7 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
         captured.append((proof, "AP_IDENTITY_UNPROVEN"))
 
     mac_replay = admission_module.ProductRuntimeAdmission(runtime._selection, runtime._receipt, "c" * 32)
-    with open_client(mac_replay) as (_, client, params):
+    with open_client(mac_replay) as (owner, client, params):
         before_read = [file.read_bytes() for file in database_paths]
         binding = {key: params[key] for key in ("site_id", "requested_launch_id")}
         scope = binding | {"ac_id": str(other_ac)}
@@ -491,6 +493,62 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
             assert len(rows) == 1 and rows[0]["raw_sha256"] == sha256(proof.payload).hexdigest()
             download = client.get(f"/api/v2/integer/tasks/history/{proof.task.task_id}/raw", params=binding | {
                 "session_id": observation["session_id"], "receipt_sha256": observation["raw_receipt_sha256"],
+            }, headers=headers)
+            assert download.status_code == 200 and download.content == proof.payload, download.text
+        assert [file.read_bytes() for file in database_paths] == before_read
+
+        connection_record_override = None
+        record_time, online = "10:00:10", prior_online
+        role_scope = scope | {"address_id": str(other_address)}
+        before_swap = owner.read_collection_evidence(collect(owner, client, role_scope, "1" * 32))
+
+    site.register_management_address(other_ac, "BACKUP", "192.0.2.48")
+    initial_roles = read_management_address_roles(site, other_ac)
+    swapped_roles = swap_management_address_roles(site, other_ac, expected=initial_roles, allow_role_swap_schema=True)
+    restored_roles = swap_management_address_roles(site, other_ac, expected=swapped_roles)
+    assert (restored_roles.primary, restored_roles.backup) == (initial_roles.primary, initial_roles.backup)
+
+    after_role_swap = admission_module.ProductRuntimeAdmission(runtime._selection, runtime._receipt, "e" * 32)
+    with open_client(after_role_swap) as (owner, client, params):
+        role_scope = params | {"ac_id": str(other_ac), "address_id": str(other_address)}
+        record_time, online = "10:00:11", True
+        after_swap = owner.read_collection_evidence(collect(owner, client, role_scope, "2" * 32))
+        assert before_swap.item.observed_at_ns < swapped_roles.revision < restored_roles.revision < after_swap.item.observed_at_ns
+        assert (before_swap.item.source_id, before_swap.item.generation_id, before_swap.item.address_id, before_swap.item.role) == (
+            after_swap.item.source_id, after_swap.item.generation_id, after_swap.item.address_id, after_swap.item.role,
+        )
+        record_time, online = "10:00:12", prior_online
+        same_role_period = owner.read_collection_evidence(collect(owner, client, role_scope, "3" * 32))
+        before_read = [file.read_bytes() for file in database_paths]
+        window = role_scope | {"from_ns": str(after_swap.item.observed_at_ns),
+                               "before_ns": str(same_role_period.item.observed_at_ns + 1), "limit": "1"}
+        history = path + "/history-events"
+        response = client.get(history, params=window, headers=headers)
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert page["events"] == page["capwap_establishment_updates"] == []
+        assert page["unresolved"] == [{"task_id": after_swap.task.task_id, "reason": "AC_ENDPOINT_CHANGED"}]
+        cursor = page["next_cursor"]
+        response = client.get(history, params=window | {"after_ns": cursor["observed_at_ns"],
+                                                        "after_task_id": str(cursor["task_id"])}, headers=headers)
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert page["unresolved"] == [] and page["next_cursor"] is None
+        if prior_online:
+            assert page["events"] == []
+            change, = page["capwap_establishment_updates"]
+            assert (change["previous_device_time"], change["device_time"]) == ("12-24 10:00:11", "12-24 10:00:12")
+        else:
+            assert page["capwap_establishment_updates"] == []
+            change, = page["events"]
+            assert change["event_kind"] == "AP_OFFLINE"
+        assert (change["fit_ap_id"], change["address_id"], change["role"]) == (other_ap, other_address, "PRIMARY")
+        assert (change["previous_task_id"], change["task_id"]) == (after_swap.task.task_id, same_role_period.task.task_id)
+
+        binding = {key: params[key] for key in ("site_id", "requested_launch_id")}
+        for proof in (before_swap, after_swap, same_role_period):
+            download = client.get(f"/api/v2/integer/tasks/history/{proof.task.task_id}/raw", params=binding | {
+                "session_id": str(proof.task.session_id), "receipt_sha256": proof.item.raw_receipt_sha256,
             }, headers=headers)
             assert download.status_code == 200 and download.content == proof.payload, download.text
         assert [file.read_bytes() for file in database_paths] == before_read
