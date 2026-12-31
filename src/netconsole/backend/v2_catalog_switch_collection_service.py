@@ -1,5 +1,6 @@
 """Exact runtime child operations for Catalog switch collection owners."""
 
+from collections import OrderedDict
 from threading import Lock
 
 from netconsole.backend.v2_product_runtime_ssh_drain import run_native_finite_ssh_collection
@@ -15,6 +16,7 @@ _OWNER_TYPES = {
     "SWITCH_LLDP": ProductRuntimeSwitchLldpCoordinator,
     "SWITCH_PORT_INVENTORY": ProductRuntimeSwitchPortCoordinator,
 }
+_FIXED_TERMINAL_LIMIT = 64
 
 
 class CatalogSwitchCollectionService:
@@ -29,6 +31,7 @@ class CatalogSwitchCollectionService:
         self._cycle = None
         self._fixed_devices: set[int] = set()
         self._fixed_dispatches = {}
+        self._fixed_terminal = OrderedDict()
         self._owners = {
             "SWITCH_LLDP": lldp_owner,
             "SWITCH_PORT_INVENTORY": port_owner,
@@ -138,7 +141,7 @@ class CatalogSwitchCollectionService:
             self._require_unreserved(device_id)
             if device_id in self._fixed_devices:
                 raise RuntimeError("fixed switch device already occupied")
-            if dispatch_id in self._fixed_dispatches:
+            if dispatch_id in self._fixed_dispatches or dispatch_id in self._fixed_terminal:
                 raise PermissionError("fixed switch dispatch already registered")
             self._fixed_devices.add(device_id)
             self._fixed_dispatches[dispatch_id] = (operation, device_id, address_id, owner)
@@ -148,9 +151,48 @@ class CatalogSwitchCollectionService:
                 address_id=address_id, dispatch_id=dispatch_id, fixed_owner=owner,
             )
         finally:
-            if not self.scheduler.owns_parked_device(f"{self.site.site_id}:{device_id}", owner):
+            parked = self.scheduler.owns_parked_device(f"{self.site.site_id}:{device_id}", owner)
+            if not parked:
+                terminal = self._fixed_terminal_readback(operation, device_id, address_id, owner)
                 with self._lock:
-                    self._fixed_devices.remove(device_id)
+                    self._fixed_devices.discard(device_id)
+                    self._fixed_dispatches.pop(dispatch_id, None)
+                    if terminal is not None:
+                        self._fixed_terminal[dispatch_id] = terminal
+                        self._fixed_terminal.move_to_end(dispatch_id)
+                        while len(self._fixed_terminal) > _FIXED_TERMINAL_LIMIT:
+                            self._fixed_terminal.popitem(last=False)
+
+    def _fixed_terminal_readback(self, operation, device_id, address_id, owner):
+        """Keep verified scalar evidence after releasing a completed fixed owner."""
+        task_id = owner.last_task_id
+        proof = owner._readback
+        if task_id is None or proof is None:
+            return None
+        session_id = owner._grant.slot.session_id
+        if (proof.admission.task_id, proof.admission.session_id, proof.admission.operation,
+                proof.admission.device_id, proof.admission.address_id) != (
+            task_id, session_id, operation, device_id, address_id,
+        ):
+            return None
+        state = "COMPLETED" if proof.outcome == "OBSERVED" else proof.outcome
+        if state not in {"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"}:
+            return None
+        receipt = None
+        if proof.receipt_sha256:
+            try:
+                evidence = owner.read_collection_evidence(task_id)
+            except (OSError, RuntimeError, ValueError):
+                return None
+            if (evidence.item.task_id, evidence.item.session_id, evidence.item.operation,
+                    evidence.item.device_id, evidence.item.address_id, evidence.item.outcome,
+                    evidence.item.fact_count, evidence.item.raw_receipt_sha256) != (
+                task_id, session_id, operation, device_id, address_id, proof.outcome, proof.count,
+                proof.receipt_sha256,
+            ):
+                return None
+            receipt = evidence.item.raw_receipt_sha256
+        return (operation, device_id, address_id, task_id, session_id, state, proof.outcome, proof.count, receipt)
 
     def cancel_fixed(self, operation, device_id, address_id, dispatch_id):
         """Stop only the fixed grant currently bound to this exact dispatch."""
@@ -158,7 +200,18 @@ class CatalogSwitchCollectionService:
         require_id(address_id)
         with self._lock:
             selected = self._fixed_dispatches.get(dispatch_id)
-        if selected is None or selected[:3] != (operation, device_id, address_id):
+            terminal = self._fixed_terminal.get(dispatch_id)
+        if selected is None:
+            if terminal is None or terminal[:3] != (operation, device_id, address_id):
+                raise PermissionError("original fixed switch dispatch required")
+            from netconsole.core.v2_integer_identity import encode_id
+
+            return {
+                "state": terminal[5], "outcome": terminal[6],
+                "task_id": encode_id(terminal[3]), "session_id": encode_id(terminal[4]),
+                "fact_count": terminal[7], "raw_receipt_sha256": terminal[8], "drain": "DRAINED",
+            }
+        if selected[:3] != (operation, device_id, address_id):
             raise PermissionError("original fixed switch dispatch required")
         owner = selected[3]
         owner.request_shutdown()
