@@ -142,6 +142,8 @@ def parse_device_retirement(payload):
 def retire_device_selection(site,targets):
     from netconsole.repositories.v2_persistent_fit_ap_mac_periods import record_fit_ap_mac_device_retirement
 
+    if any(r[2] == "fit_ap" for r in targets):
+        raise BatchScopeChanged("FIT-AP is an AC child resource; use AC FIT-AP resources")
     ids=[r[0] for r in targets];ph=",".join("?" for _ in ids)
     with closing(site._open("static",writable=True)) as db,db:
         db.execute("BEGIN IMMEDIATE");current=_read_devices(db,targets)

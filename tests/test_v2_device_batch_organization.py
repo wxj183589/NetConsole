@@ -133,12 +133,17 @@ def test_atomic_move_retire_preserves_resources_and_rejects_scope(admitted):
                            json={"targets": targets, "destination": dest})
         assert unchanged.status_code == 200 and unchanged.json()["changed_ids"] == []
         assert c.post(base+"batch-retire",params=scope|{"requested_launch_id":"b"*32},headers=headers,json={"targets":targets}).status_code==409
-        result=c.post(base+"batch-retire",params=scope,headers=headers,json={"targets":targets})
+        rejected=c.post(base+"batch-retire",params=scope,headers=headers,json={"targets":targets})
+        assert rejected.status_code==409
+        assert rejected.json()["detail"]=="FIT-AP is an AC child resource; use AC FIT-AP resources"
+        with owner.hold_site() as (s,_,__), closing(s._open("static")) as db:
+            assert db.execute("SELECT org_id,retired FROM devices ORDER BY device_id").fetchall()==[(station,0)]*3
+        result=c.post(base+"batch-retire",params=scope,headers=headers,json={"targets":targets[:1]})
         assert result.status_code==200,result.text
-        assert result.json()["retired"] is True
+        assert result.json()["device_ids"] == [admitted.device] and result.json()["retired"] is True
     restarted=admitted.admission()
     with restarted.hold_site() as (s,_,__), closing(s._open("static")) as db:
-        assert db.execute("SELECT org_id,retired FROM devices ORDER BY device_id").fetchall()==[(station,1)]*3
+        assert db.execute("SELECT org_id,retired FROM devices ORDER BY device_id").fetchall()==[(station,1),(station,0),(station,0)]
         for t,rows in preserved.items():assert db.execute(f"SELECT * FROM {t}").fetchall()==rows
     assert all(p.read_bytes()==raw for p,raw in before.items())
 
@@ -173,6 +178,9 @@ def test_single_exact_retirement_rechecks_addresses_and_fit_ap_and_preserves_rep
         runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
     ) as app, TestClient(app) as client:
         assert client.get(f"/api/v2/integer/catalog/devices/{ac}", params={"site_id": "8"}, headers=headers).status_code == 200
+        rejected_ap = client.delete(f"/api/v2/integer/catalog/devices/{ap}", params=scope, headers=headers)
+        assert rejected_ap.status_code == 400
+        assert rejected_ap.json()["detail"] == "FIT-AP is an AC child resource; use AC FIT-AP resources"
         with owner.metadata_writer().open(runtime=owner) as session:
             session.mutate(lambda site: site.add_managed_device_backup(
                 ac, name, kind="ac", org_id=admitted.line, primary_address=primary, backup_address=backup))

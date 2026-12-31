@@ -2283,6 +2283,7 @@ def test_mature_inventory_organization_address_and_type_filter_before_paging(enr
     wrong = site.register_device("Switch outside", kind="switch", org_id=depot)
     second = site.register_device("Switch B", kind="switch", org_id=line)
     loose = site.register_device("Loose device")
+    fit_ap = site.register_device("Trackside AP", kind="fit_ap", org_id=station)
     site.register_management_address(first, "PRIMARY", "192.0.2.1")
     site.register_management_address(first, "BACKUP", "198.51.100.8")
     site.register_management_address(wrong, "BACKUP", "198.51.100.8")
@@ -2303,8 +2304,10 @@ def test_mature_inventory_organization_address_and_type_filter_before_paging(enr
         assert page["items"][0]["device_id"] == str(second) and not page["has_more"]
         scope = {"site_id": str(_SITE), "inventory": "true", "search": "Loose", "unassigned": "true"}
         assert client.get(_PATH, params=scope, headers=_HEADERS).json()["items"][0]["device_id"] == str(loose)
+        ordinary = client.get(_PATH, params={"site_id": str(_SITE), "inventory": "true"}, headers=_HEADERS).json()
+        assert all(row["device_id"] != str(fit_ap) and row["kind"] != "fit_ap" for row in ordinary["items"])
         assert client.get(_PATH, params=query | {"kind": "ac"}, headers=_HEADERS).json()["items"] == []
-        for invalid in [{"org_id": "01"}, {"kind": "bad"}, {"unassigned": "true"}, {"search": ""}]:
+        for invalid in [{"org_id": "01"}, {"kind": "bad"}, {"kind": "fit_ap"}, {"unassigned": "true"}, {"search": ""}]:
             assert client.get(_PATH, params=query | invalid, headers=_HEADERS).status_code == 400
         assert client.get(_PATH, params=query | {"site_id": "2"}, headers=_HEADERS).status_code == 409
     assert _snapshot(site.root) == before

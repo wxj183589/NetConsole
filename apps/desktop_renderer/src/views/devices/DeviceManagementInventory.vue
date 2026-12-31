@@ -91,6 +91,7 @@ watch([()=>props.expectedSiteId,()=>props.expectedLaunchId,()=>detail.value?.dev
 }, {flush:'sync'})
 onBeforeUnmount(()=>sshConfigRevision++)
 const labels: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', fit_ap: 'FIT-AP', mr: 'MR', other: '其他' }
+const ordinaryLabels: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', mr: 'MR', other: '其他' }
 const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(String(row.org_id)) ?? '组织待核实'
 const writer = useDeviceInventoryWrite(props, () => load(true))
 const { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,fitApControllerReplaceAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary } = writer
@@ -674,7 +675,7 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
           <el-button :loading="exportBusy" :disabled="exportBusy || busy || loading || !loaded || !!error || selection.length > 100" @click="exportInventory(true, 'xlsx')">{{ t('devices.inventory.xlsx_selected_export', '导出勾选 XLSX') }}</el-button>
           <el-button link :disabled="busy" @click="clearSelection">清空选择</el-button>
           <el-button :icon="Edit" :disabled="selection.length !== 1 || selectedOnPage !== 1 || selection[0].retired || !capability.update || busy || loading" @click="openEdit(selection[0])">编辑</el-button>
-          <el-button type="danger" plain :disabled="selection.length > 100 || (selection.length === 1 && selectedOnPage !== 1) || selection.some(row => row.retired) || !capability.retire || busy || loading" @click="retireSelected">{{ selection.length === 1 ? '退役' : batchRetireAtomicAllowed ? '批量退役' : '逐项退役' }}</el-button>
+          <el-button type="danger" plain :disabled="selection.length > 100 || (selection.length === 1 && selectedOnPage !== 1) || selection.some(row => row.retired || row.kind === 'fit_ap') || !capability.retire || busy || loading" @click="retireSelected">{{ selection.length === 1 ? '退役' : batchRetireAtomicAllowed ? '批量退役' : '逐项退役' }}</el-button>
           <template v-if="batchOrganizationAllowed">
             <el-select v-model="batchDestination" data-testid="inventory-batch-destination" placeholder="选择目标组织" :disabled="busy||loading"><el-option label="未分组" value="__ungrouped__"/><el-option v-for="o in batchDestinationOptions" :key="identity(o.row.org_id)" :label="o.label" :value="identity(o.row.org_id)" :disabled="!o.valid"/></el-select>
             <el-button data-testid="inventory-batch-organization" :disabled="!batchDestination||busy||loading" @click="applyBatchOrganization">批量调整组织</el-button>
@@ -689,7 +690,7 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
               placeholder="搜索名称或地址" @keyup.enter="searchDevices" @clear="searchDevices" />
             <el-button :disabled="loading" @click="searchDevices">搜索</el-button>
             <el-select v-model="kind" clearable placeholder="全部类型" aria-label="设备类型">
-              <el-option v-for="(label, value) in labels" :key="value" :value="value" :label="label" />
+              <el-option v-for="(label, value) in ordinaryLabels" :key="value" :value="value" :label="label" />
             </el-select>
           </div>
         </div>
@@ -711,7 +712,7 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
                   <el-dropdown trigger="click"><el-button link :icon="MoreFilled">更多</el-button>
                     <template #dropdown><el-dropdown-menu><el-dropdown-item @click="openDetail(row)">设备资料</el-dropdown-item>
                       <el-dropdown-item :disabled="!canCopyDraft(row)" @click="copyAsNew(row)">{{t('devices.inventory.copy_as_new','复制为新建')}}</el-dropdown-item>
-                      <el-dropdown-item :disabled="!capability.retire || row.retired || busy" @click="retire(row)">退役设备</el-dropdown-item>
+                      <el-dropdown-item :disabled="!capability.retire || row.retired || row.kind === 'fit_ap' || busy" @click="retire(row)">退役设备</el-dropdown-item>
                     </el-dropdown-menu></template>
                   </el-dropdown>
                 </div>
@@ -803,7 +804,7 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
               <div class="device-detail-actions">
                 <el-button :disabled="!capability.update || detail.device.retired || busy || !actionRow"
                   @click="editDetail">编辑</el-button>
-                <el-button type="danger" plain :disabled="!capability.retire || detail.device.retired || busy || !actionRow"
+                <el-button type="danger" plain :disabled="!capability.retire || detail.device.retired || detail.device.kind === 'fit_ap' || busy || !actionRow"
                   @click="retireDetail">退役</el-button>
                 <el-button v-if="replacementAllowed && detail.device.retired && detail.device.kind !== 'fit_ap'"
                   data-testid="inventory-register-replacement" :disabled="busy || detailLoading || !actionRow"
@@ -865,7 +866,7 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
               :props="{ value: 'id', label: 'label', children: 'children' }" check-strictly clearable filterable
               placeholder="未分组" style="width:100%" /></el-form-item>
             <el-form-item label="设备类型"><el-select v-model="form.kind" :disabled="mode === 'edit' && metadataOnly" style="width:100%">
-              <el-option v-for="(label,value) in labels" :key="value" :label="label" :value="value" />
+              <el-option v-for="(label,value) in (mode === 'edit' ? labels : ordinaryLabels)" :key="value" :label="label" :value="value" />
             </el-select></el-form-item>
           </section>
           <section class="form-section"><h3>连接</h3>

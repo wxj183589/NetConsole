@@ -225,6 +225,8 @@ def _install_catalog_device_reads(app, scope, binding):
                 kind is not None and kind not in {"switch", "ac", "fit_ap", "mr", "other"}
             ) or (search is not None and (not search or search != search.strip() or any(ord(c) < 32 for c in search))):
                 raise HTTPException(400, "invalid persistent V2 inventory filter", headers=_NO_STORE)
+            if kind == "fit_ap":
+                raise HTTPException(400, "FIT-AP is an AC child resource; use AC FIT-AP resources", headers=_NO_STORE)
             organization = _optional_id(org_id)
             page = _read_catalog(lambda: catalog.list_inventory_devices(
                 search=search, organization_id=organization, unassigned=unassigned, kind=kind, after_id=cursor, limit=limit,
@@ -3492,10 +3494,13 @@ def open_v2_persistent_catalog(
                 retired = False
                 if identity is not None:
                     if writer is runtime_metadata:
-                        retired = retire_runtime_devices({identity}, lambda current: current.retire_managed_device(identity))
+                        retired = retire_runtime_devices(
+                            {identity}, lambda current: current.retire_managed_device(identity, ordinary=True),
+                        )
                     else:
                         retired = mutate(writer, lambda current: current.retire_device(
                             identity, require_ended_vehicle_assignments=True,
+                            ordinary=True,
                         ))
                 if not retired:
                     raise HTTPException(404, "persistent V2 device not found or already retired", headers=_NO_STORE)

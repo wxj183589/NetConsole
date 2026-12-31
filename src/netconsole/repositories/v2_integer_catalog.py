@@ -260,6 +260,8 @@ def _inventory_filter(*, search: str | None, organization_id: int | None,
         raise ValueError("invalid organization filter")
     if kind is not None and kind not in {"switch", "ac", "fit_ap", "mr", "other"}:
         raise ValueError("invalid device kind")
+    if kind == "fit_ap":
+        raise ValueError("FIT-AP is an AC child resource; use AC FIT-AP resources")
     if search is not None and (
         not isinstance(search, str) or search != search.strip()
         or not 1 <= len(search) <= 100 or any(ord(c) < 32 for c in search)
@@ -267,6 +269,8 @@ def _inventory_filter(*, search: str | None, organization_id: int | None,
         raise ValueError("invalid inventory search")
     criteria = ["d.device_id > ?"]
     params = [after_id or 0]
+    if kind is None:
+        criteria.append("d.kind <> 'fit_ap'")
     cte = ""
     if organization_id is not None:
         # UNION (not UNION ALL) also bounds a corrupt organization's cycle.

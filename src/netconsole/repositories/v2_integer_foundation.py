@@ -2853,7 +2853,7 @@ class IntegerSite:
                 self._export_complete_static_snapshot(connection=connection)
             return device_id
 
-    def retire_managed_device(self, device_id: int) -> bool:
+    def retire_managed_device(self, device_id: int, *, ordinary: bool = False) -> bool:
         """Retire without deleting identity, addresses, ports or collected evidence.
 
         A current AC cannot disappear underneath a current associated AP.
@@ -2862,6 +2862,10 @@ class IntegerSite:
         device_id = require_id(device_id)
         with closing(self._open("static", writable=True)) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
+            if ordinary and connection.execute(
+                "SELECT kind FROM devices WHERE device_id=?", (device_id,),
+            ).fetchone() == ("fit_ap",):
+                raise ValueError("FIT-AP is an AC child resource; use AC FIT-AP resources")
             if connection.execute(
                 """SELECT 1 FROM fit_ap_ac r JOIN devices d ON r.fit_ap_id=d.device_id
                    WHERE r.ac_id=? AND d.retired=0 LIMIT 1""", (device_id,),
@@ -2875,9 +2879,14 @@ class IntegerSite:
                 record_fit_ap_mac_device_retirement(self, connection, device_ids=(device_id,))
             return changed
 
-    def retire_device(self, device_id: int, *, require_ended_vehicle_assignments: bool = False) -> bool:
+    def retire_device(self, device_id: int, *, require_ended_vehicle_assignments: bool = False,
+                      ordinary: bool = False) -> bool:
         device_id = require_id(device_id)
         with closing(self._open("static", writable=True)) as connection, connection:
+            if ordinary and connection.execute(
+                "SELECT kind FROM devices WHERE device_id=?", (device_id,),
+            ).fetchone() == ("fit_ap",):
+                raise ValueError("FIT-AP is an AC child resource; use AC FIT-AP resources")
             if require_ended_vehicle_assignments:
                 connection.execute("BEGIN IMMEDIATE")
                 require_vehicle_mr_periods_ended(connection, (device_id,))
