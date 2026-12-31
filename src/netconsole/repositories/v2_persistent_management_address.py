@@ -469,6 +469,7 @@ def swap_management_address_roles(site, device_id, *, expected: ManagementAddres
 def change_management_address(
     site: "IntegerSite", device_id: int, *, role: str, expected_address_id: int, expected_address: str,
     replacement_address: str, allow_period_schema: bool = False, verified_fit_ap_observation: bool = False,
+    before_commit=None,
 ) -> int:
     """Write one exact address generation under the Native Catalog writer guard.
 
@@ -510,6 +511,8 @@ def change_management_address(
         )
         if not supported_kind or device[1]:
             raise DeviceEditConflict("management address change requires an active device with a supported kind")
+        if before_commit is not None and (device[0] != "fit_ap" or verified_fit_ap_observation is not True):
+            raise DeviceEditConflict("recoverable address publication requires a verified FIT-AP observation")
         active_filter = active_management_address_filter(db)
         addresses = ("SELECT address_id,address FROM management_addresses a WHERE device_id=? AND role=?"
                      + active_filter)
@@ -551,12 +554,15 @@ def change_management_address(
         if device[0] == "mr":
             from netconsole.repositories.v2_persistent_rail_base_data import roll_vehicle_device_address_assignment
             roll_vehicle_device_address_assignment(db, device_id, role, expected_address_id, new_id, changed_at)
-        preflight_static_snapshot(site._export_complete_static_snapshot(connection=db), expected_site_id=site.site_id)
+        snapshot = site._export_complete_static_snapshot(connection=db)
+        preflight_static_snapshot(snapshot, expected_site_id=site.site_id)
         if needs_generation_upgrade and (
             db.execute("PRAGMA quick_check").fetchall() != [("ok",)]
             or db.execute("PRAGMA foreign_key_check").fetchone() is not None
         ):
             raise ValueError("management address generation migration failed SQLite integrity checks")
+        if before_commit is not None:
+            before_commit(snapshot)
         return new_id
 
 

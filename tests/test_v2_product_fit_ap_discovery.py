@@ -747,3 +747,120 @@ def test_discovered_ap_cold_recovery_finishes_exact_static_publication(discovere
         assert result.status_code == 200, result.text
         assert result.json()["status"] == "already_registered" and int(result.json()["device_id"]) == device_id
         assert _stores(f.site) == after
+
+
+@pytest.mark.parametrize("return_trip", [False, True], ids=["first-address-schema", "return-to-original-ip"])
+def test_fit_ap_dhcp_cold_recovery_publishes_without_replaying_change(discovered, monkeypatch, return_trip):
+    f = discovered
+    _, initial = f.collect("b" * 32)
+    registered = f.register(initial).json()
+    device, original_id = int(registered["device_id"]), int(registered["address_id"])
+    old_id, old_ip, new_ip = original_id, _AP_IP, "192.0.2.42"
+    path = _AC_RESOURCES + "/change-address"
+
+    def select(request_id, before_ip, after_ip, address_id):
+        f.outputs.update({key: value.replace(before_ip, after_ip) for key, value in f.outputs.items()})
+        task, observed = f.collect(request_id)
+        return task, observed | {"fit_ap_id": str(device), "expected_address_id": str(address_id),
+                                 "expected_address": before_ip, "replacement_address": after_ip}
+
+    if return_trip:
+        _, selected = select("c" * 32, old_ip, new_ip, old_id)
+        response = f.client.post(path, params=f.query, headers=_HEADERS, json=selected)
+        assert response.status_code == 200, response.text
+        old_id, old_ip, new_ip = int(response.json()["address_id"]), new_ip, old_ip
+    task, selected = select("d" * 32, old_ip, new_ip, old_id)
+    with f.owner.hold_site() as (site, _, __):
+        evidence = read_collection_raw_evidence(site, task)
+    before = _stores(f.site)
+
+    def interrupted(*_):
+        raise OSError("synthetic interruption after DHCP Static commit")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(PersistentCatalogWriteSession, "_publish_generation", interrupted)
+        response = f.client.post(path, params=f.query, headers=_HEADERS, json=selected)
+        assert response.status_code == 409, response.text
+    after = _stores(f.site)
+    assert after["static"] != before["static"]
+    assert all(after[key] == before[key] for key in ("dynamic", "tasks", "history"))
+    pending = f.control / "fit-ap-address-change-publication-pending.json"
+    proof_bytes = pending.read_bytes()
+    proof = json.loads(proof_bytes)
+    assert proof["kind"] == "netconsole-v2-fit-ap-address-change-publication"
+    assert json.loads(proof["next_receipt"])["static_snapshot_sha256"] == sha256(_static_snapshot(f.site)).hexdigest()
+
+    monkeypatch.setattr(publication, "pin_persistent_windows_root", admission_module.pin_persistent_windows_root)
+    monkeypatch.setattr(publication, "_protected_profile", controls._protected_profile)
+    monkeypatch.setattr(controls, "read_fixed_catalog_selection", lambda _: f.selection)
+    monkeypatch.setattr(first_run, "verify_first_run_completion", lambda *_: None)
+
+    def live_writer(*_):
+        raise PermissionError("writer is still alive")
+
+    monkeypatch.setattr(publication, "_require_writer_exited", live_writer)
+    with pytest.raises(PermissionError, match="still alive"):
+        publication.recover_pending_publication(f.control.parent, f.selection)
+    assert pending.read_bytes() == proof_bytes and _stores(f.site) == after
+    monkeypatch.setattr(publication, "_require_writer_exited", lambda *_: None)
+    monkeypatch.setattr(publication, "_require_no_writer_children", lambda *_: None)
+    for wrong_generation in (False, True):
+        changed = json.loads(proof_bytes)
+        if wrong_generation:
+            marker = json.loads(changed["next_marker"])
+            marker["catalog_generation"] += 1
+            changed["next_marker"] = _canonical(marker).decode()
+        else:
+            changed["kind"] = "netconsole-v2-unknown-publication"
+        damaged = _canonical(changed)
+        pending.write_bytes(damaged)
+        with pytest.raises((PermissionError, ValueError)):
+            publication.recover_pending_publication(f.control.parent, f.selection)
+        assert pending.read_bytes() == damaged and _stores(f.site) == after
+        pending.write_bytes(proof_bytes)
+    publication.recover_pending_publication(f.control.parent, f.selection)
+    publication.recover_pending_publication(f.control.parent, f.selection)
+    assert _stores(f.site) == after and not pending.exists()
+    archive = f.control / f"fit-ap-address-change-publication-{proof['publication_id']}.json"
+    assert archive.read_bytes() == proof_bytes
+    cold = f.admission()
+    with cold.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert read_collection_raw_evidence(site, task) == evidence
+        rows = db.execute("SELECT address_id,address FROM management_addresses WHERE device_id=? ORDER BY address_id",
+                          (device,)).fetchall()
+        assert len(rows) == (3 if return_trip else 2)
+        successor = rows[-1][0]
+        assert successor > old_id and rows[-1][1] == new_ip
+        assert db.execute("SELECT successor_address_id FROM management_address_periods WHERE address_id=?",
+                          (old_id,)).fetchone() == (successor,)
+    with _open_discovery(cold, f.ac_id, f.address_id) as (client, query, collect, __):
+        repeated = client.post(path, params=query, headers=_HEADERS, json=selected)
+        assert repeated.status_code == 200 and int(repeated.json()["address_id"]) == successor, repeated.text
+        assert _stores(f.site) == after
+        next_task, _ = collect("e" * 32)
+        assert next_task > task
+
+
+def test_fit_ap_dhcp_before_commit_failure_rolls_back_and_can_retry(discovered, monkeypatch):
+    f = discovered
+    _, initial = f.collect("b" * 32)
+    registered = f.register(initial).json()
+    f.outputs.update({key: value.replace(_AP_IP, "192.0.2.42") for key, value in f.outputs.items()})
+    _, current = f.collect("c" * 32)
+    selected = current | {"fit_ap_id": str(registered["device_id"]), "expected_address_id": str(registered["address_id"]),
+                          "expected_address": _AP_IP, "replacement_address": "192.0.2.42"}
+    before = _stores(f.site)
+    marker, receipt = f.marker.read_bytes(), f.receipt_path.read_bytes()
+
+    def fail(*_):
+        raise OSError("synthetic DHCP witness failure before commit")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(publication, "stage_pending_publication", fail)
+        response = f.client.post(_AC_RESOURCES + "/change-address", params=f.query, headers=_HEADERS, json=selected)
+        assert response.status_code == 409, response.text
+    assert _stores(f.site) == before
+    assert (f.marker.read_bytes(), f.receipt_path.read_bytes()) == (marker, receipt)
+    assert not (f.control / "fit-ap-address-change-publication-pending.json").exists()
+    retry = f.client.post(_AC_RESOURCES + "/change-address", params=f.query, headers=_HEADERS, json=selected)
+    assert retry.status_code == 200, retry.text
