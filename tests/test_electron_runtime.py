@@ -126,6 +126,7 @@ legacy_modules = {
     "netconsole.repositories.task_repository",
     "netconsole.services.ap_identity.query_service",
     "netconsole.services.ground_unattended.application_service",
+    "netconsole.services.ground_unattended.history_query",
     "netconsole.services.job_center.local_process_adapter",
     "netconsole.services.job_center.task_application_service",
 }
@@ -140,10 +141,12 @@ assert not loaded, f"isolated replay routes loaded legacy modules: {sorted(loade
 
 
 def test_ground_v2_ports_and_error_remain_available_from_ordinary_backend():
-    from netconsole.services.ground_unattended import application_service, errors, v2_mode_ports
+    from netconsole.services.ground_unattended import application_service, errors, history_query, v2_mode_ports
 
     assert application_service.GroundV2ModePorts is v2_mode_ports.GroundV2ModePorts
     assert application_service.GroundUnattendedError is errors.GroundUnattendedError
+    assert application_service.GroundHistoryQueryError is history_query.GroundHistoryQueryError
+    assert history_query.GroundHistoryQueryError is errors.GroundHistoryQueryError
 
 
 def test_terminal_receipt_replays_sealed_ledger_without_legacy_modules(tmp_path, monkeypatch):

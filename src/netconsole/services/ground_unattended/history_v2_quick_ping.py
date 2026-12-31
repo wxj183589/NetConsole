@@ -9,7 +9,7 @@ from threading import BoundedSemaphore
 
 from netconsole.core.v2_identity_contract import ObservationKey
 from netconsole.models.api.ground_unattended import GroundHistoryPageDTO, GroundHistoryRecordDTO
-from netconsole.services.ground_unattended.history_query import GroundHistoryQueryError
+from netconsole.services.ground_unattended.errors import GroundHistoryQueryError
 from netconsole.services.ground_unattended.quick_ping_v2 import QuickPingOutputScope
 
 PARSER = "ground.quick_ping.fping_v5.v1"
