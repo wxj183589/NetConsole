@@ -749,7 +749,7 @@ def open_v2_persistent_catalog(
         from netconsole.backend.v2_local_mesh_log import install_local_mesh_log_inspection
         install_local_mesh_log_inspection(app, site, launch_id, runtime_admission=runtime_admission)
         from netconsole.backend.v2_local_tcp_diagnostic import install_local_tcp_diagnostic
-        install_local_tcp_diagnostic(app,site,launch_id)
+        local_tcp_diagnostic = install_local_tcp_diagnostic(app, site, launch_id)
         from netconsole.backend.v2_local_host_diagnostic import install_local_host_diagnostic
         local_host_diagnostic=install_local_host_diagnostic(app,site,launch_id)
         quick_ping_lock = Lock()
@@ -1299,6 +1299,7 @@ def open_v2_persistent_catalog(
         def signal_local_product_shutdowns():
             actions = [
                 ("local_diagnostic", local_host_diagnostic.request_shutdown),
+                ("local_tcp_diagnostic", local_tcp_diagnostic.request_shutdown),
                 ("local_mesh", app.state.request_local_mesh_shutdown),
             ]
             if runtime_terminal is not None:
@@ -6509,6 +6510,8 @@ def open_v2_persistent_catalog(
             if runtime_terminal is not None and not drain_confirmed(lambda: runtime_terminal.shutdown_drained):
                 return "pending"
             if not drain_confirmed(lambda: local_host_diagnostic.shutdown_drained):
+                return "pending"
+            if not drain_confirmed(lambda: local_tcp_diagnostic.shutdown_drained):
                 return "pending"
             if not drain_confirmed(app.state.local_mesh_shutdown_drained):
                 return "pending"
