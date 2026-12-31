@@ -1,13 +1,10 @@
 """Native Windows DHCP publication crash proof; only transport is synthetic."""
 
 from contextlib import closing
-import ctypes
-from ctypes import wintypes
 from hashlib import sha256
 import http.client
 import json
 import os
-from pathlib import Path
 import sys
 from textwrap import dedent
 
@@ -18,41 +15,8 @@ from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite,
 from test_v2_device_replacement_publication_recovery import (
     _CHILD, _call, _close, _native_publication_product,
 )
-from test_v2_product_quick_ping_native_control import control_temp as native_control_temp
+from test_v2_product_quick_ping_native_control import control_temp  # noqa: F401
 from test_v2_product_runtime_ac_resources import _OUTPUTS
-
-
-def _set_process_default_owner_to_user():
-    """Change only this disposable test process token, never existing object ACLs."""
-    adv = ctypes.WinDLL("advapi32", use_last_error=True)
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.GetCurrentProcess.restype = wintypes.HANDLE
-    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
-    adv.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
-                                      wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
-    adv.SetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-    token = wintypes.HANDLE()
-    if not adv.OpenProcessToken(kernel.GetCurrentProcess(), 0x0008 | 0x0080, ctypes.byref(token)):
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        size = wintypes.DWORD()
-        adv.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
-        user = ctypes.create_string_buffer(size.value)
-        if not adv.GetTokenInformation(token, 1, user, size, ctypes.byref(size)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        owner = ctypes.c_void_p.from_buffer(user)
-        if not adv.SetTokenInformation(token, 4, ctypes.byref(owner), ctypes.sizeof(owner)):
-            raise ctypes.WinError(ctypes.get_last_error())
-    finally:
-        kernel.CloseHandle(token)
-
-
-@pytest.fixture
-def control_temp():
-    if os.name == "nt":
-        _set_process_default_owner_to_user()
-    yield from native_control_temp.__wrapped__()
 
 
 _TRANSPORT = dedent("""
@@ -99,7 +63,6 @@ _TRANSPORT = dedent("""
 
 @pytest.mark.skipif(os.name != "nt", reason="requires native Windows CONTROL and actual process exit")
 def test_dhcp_publication_recovers_after_actual_writer_exit(control_temp, tmp_path):  # noqa: F811
-    _set_process_default_owner_to_user()
     (tmp_path / "source").mkdir()
     source = initialize_integer_site(tmp_path / "source", 1)
     line = source.register_organization("synthetic line", "line")
@@ -107,18 +70,14 @@ def test_dhcp_publication_recovers_after_actual_writer_exit(control_temp, tmp_pa
     source.set_syslog_settings()
     ac = source.register_device("synthetic controller", kind="ac")
     endpoint = source.register_management_address(ac, "PRIMARY", "192.0.2.20")
-    prelude = (f"import sys; sys.path.insert(0, {str(Path(__file__).parent)!r}); "
-               "from test_v2_fit_ap_dhcp_publication_recovery import _set_process_default_owner_to_user; "
-               "_set_process_default_owner_to_user();\n")
     child = _CHILD.replace("raise SystemExit(managed.serve_from_parent(",
                            "OUTPUTS = " + repr(_OUTPUTS) + "\n" + _TRANSPORT +
                            "\nraise SystemExit(managed.serve_from_parent(").replace(
                                "sys.stdin, sys.stdout, fixed_operator_directory=",
                                "sys.stdin, sys.stdout, app_owner=app_owner, fixed_operator_directory=")
-    interpreter = str(Path(sys.base_prefix) / "python.exe")
     start, arm, receipt, selection = _native_publication_product(
         control_temp, snapshot=source._export_complete_static_snapshot(), operation=publication.FIT_AP_ADDRESS_CHANGE,
-        child_source=child, process_prelude=prelude, executable=interpreter,
+        child_source=child, executable=sys._base_executable,
     )
     site = PersistentIntegerSite(receipt().root, 1)
     base = f"/api/v2/integer/catalog/ac-fit-ap-resources?site_id=1&ac_id={ac}&address_id={endpoint}"
