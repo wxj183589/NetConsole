@@ -57,6 +57,50 @@ def install_closed_task_summaries(app: FastAPI, site, launch_id: str):
 
 
 def _install_task_summary_page(app: FastAPI, site, launch_id: str, runtime):
+    @app.get("/api/v2/integer/tasks/history/{task_id}/fit-ap-subjects")
+    def task_fit_ap_subjects(request: Request, task_id: str, site_id: str, requested_launch_id: str,
+                             session_id: str, receipt_sha256: str, entity_kind: str,
+                             fit_ap_id: str, ac_id: str, after_ordinal: int = 0, limit: int = 100):
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if (site_id, requested_launch_id) != (str(site.site_id), launch_id) or not site.active():
+            raise HTTPException(409, "selected site/runtime changed", headers=_NO_STORE)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        if (len(keys) != len(set(keys)) or set(keys) - {"site_id", "requested_launch_id", "session_id",
+                "receipt_sha256", "entity_kind", "fit_ap_id", "ac_id", "after_ordinal", "limit"}):
+            raise HTTPException(400, "invalid typed subject query", headers=_NO_STORE)
+        try:
+            if (entity_kind != "FIT_AP" or not 1 <= limit <= 100 or after_ordinal < 0
+                    or not re.fullmatch(r"[a-f0-9]{64}", receipt_sha256)
+                    or any(re.fullmatch(r"[1-9][0-9]{0,18}", value) is None
+                           for value in (task_id, session_id, fit_ap_id, ac_id))):
+                raise ValueError("exact typed AP subject selection required")
+            task, session, ap, ac = map(lambda value: require_id(int(value)), (task_id, session_id, fit_ap_id, ac_id))
+            from netconsole.repositories.v2_persistent_fit_ap_subjects import read_history_subjects
+
+            scope = runtime.hold_site() if runtime is not None else nullcontext((site, None, None))
+            with scope as (owned, root, _):
+                item, payload = read_exact_persisted_task_raw(owned, task, session, receipt_sha256)
+                if runtime is not None:
+                    _verify_task_raw_file_identity(root, owned, item, payload)
+                subjects = read_history_subjects(owned, task_id=task, session_id=session)
+                chosen = [subject for subject in subjects if (subject.fit_ap_id, subject.ac_id) == (ap, ac)]
+                if not chosen or len({subject.observation_kind for subject in chosen}) != 1:
+                    raise ValueError("original AP subject not found or kind ambiguous")
+                chosen.sort(key=lambda subject: subject.observation_ordinal)
+                if after_ordinal and after_ordinal not in {subject.observation_ordinal for subject in chosen}:
+                    raise ValueError("cursor is outside original AP scope")
+                remaining = [subject for subject in chosen if subject.observation_ordinal > after_ordinal]
+                page = remaining[:limit]
+        except (OSError, ValueError, TypeError, RuntimeError, DatabaseError, PermissionError):
+            raise HTTPException(409, "persisted AP subject cannot be verified", headers=_NO_STORE) from None
+        return JSONResponse({"site_id": site_id, "launch_id": launch_id, "task_id": encode_id(task),
+                             "session_id": encode_id(session), "raw_receipt_sha256": receipt_sha256,
+                             "items": [asdict(subject) | {"fit_ap_id": encode_id(subject.fit_ap_id),
+                                        "ac_id": encode_id(subject.ac_id)} for subject in page],
+                             "next_after_ordinal": page[-1].observation_ordinal if len(remaining) > limit else None},
+                            headers=_NO_STORE)
+
     @app.get("/api/v2/integer/tasks/history")
     def task_history(request: Request, response: Response, site_id: str, requested_launch_id: str,
                      operation: str | None = None, state: str | None = None,
