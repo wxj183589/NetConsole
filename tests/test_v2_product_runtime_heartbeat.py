@@ -3025,3 +3025,49 @@ def test_new_runtime_recovers_verified_heartbeat_after_process_exit(monkeypatch,
         ).fetchone() == (task_id, "OBSERVED", 1, original_fact[-1])
     with sqlite3.connect(leaf / "tasks.sqlite3") as db:
         assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == ("COMPLETED",)
+
+
+@pytest.mark.parametrize("later_healthy", [False, True])
+@pytest.mark.parametrize("proven_writer", [False, True])
+@pytest.mark.parametrize("extended_busy", [False, True])
+def test_cold_heartbeat_busy_counts_unconfirmed_without_terminal_write(
+    later_healthy, proven_writer, extended_busy,
+):
+    import sqlite3
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+
+    from netconsole.backend import v2_product_runtime_heartbeat_recovery as recovery
+
+    identity = SimpleNamespace(source_id=7, generation_id=11)
+    site = SimpleNamespace(site_id=1, transaction_guard=nullcontext)
+    writer = "b" * 32 if proven_writer else None
+    runtime = SimpleNamespace(
+        launch_id="a" * 32, recovered_writer_launch_id=writer, _local_profile_id=8,
+        hold_site=lambda **_: nullcontext((site, None, None)),
+        hold_local_source=lambda _: nullcontext(identity),
+    )
+    busy = sqlite3.OperationalError("database is locked")
+    busy.sqlite_errorcode = sqlite3.SQLITE_BUSY_SNAPSHOT if extended_busy else sqlite3.SQLITE_BUSY
+    blocked = (3, 4, 5, 6, "PRIMARY")
+    healthy = (2, 7, 5, 6, "PRIMARY")
+    pages = [((blocked,), 3), ((healthy,), None)] if later_healthy else [((blocked,), None)]
+    windows = {4: (writer, object()), 7: (writer, object())}
+    read_page = Mock(side_effect=pages)
+    recover = Mock(side_effect=[busy, "OBSERVED"] if later_healthy else [busy])
+    with (
+        patch.object(recovery, "hold_profile", return_value=nullcontext((None, None, identity, 8))),
+        patch.object(recovery, "read_pending_heartbeat_recovery_page", read_page),
+        patch.object(recovery, "_read_writer_windows", return_value=windows) as read_windows,
+        patch.object(recovery, "_recover_slot", recover),
+        patch.object(recovery, "finish_collection_task") as finish,
+    ):
+        result = recovery.recover_prior_heartbeat_completions(runtime)
+    finish.assert_not_called()
+    assert [call.kwargs["before_session_id"] for call in read_page.call_args_list] == (
+        [None, 3] if later_healthy else [None]
+    )
+    assert [call.args[-1] for call in recover.call_args_list] == ([blocked, healthy] if later_healthy else [blocked])
+    assert read_windows.call_count == (len(pages) if proven_writer else 0)
+    assert result == (int(later_healthy), 1), result

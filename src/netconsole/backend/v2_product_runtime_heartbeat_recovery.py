@@ -505,6 +505,7 @@ def recover_prior_heartbeat_completions(runtime):
                 except _ERRORS as exc:
                     if _is_sqlite_busy(exc):
                         # Contention leaves this candidate pending for the next runtime.
+                        unconfirmed += 1
                         continue
                     if prior_writer is not None:
                         # A damaged or unbound window can still own evidence.
