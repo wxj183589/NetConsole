@@ -6,6 +6,7 @@ stop intent are recorded; no sample, receipt, dispatch or drain evidence.
 from contextlib import contextmanager
 from dataclasses import dataclass
 import re
+import sqlite3
 
 from netconsole.core.v2_integer_identity import require_id
 
@@ -62,41 +63,62 @@ def create_binding_schema(db):
     with _atomic(db):
         db.execute("CREATE UNIQUE INDEX deep_mr_exact_session ON sessions(task_id,session_id)")
         db.execute(DDL)
-        for event, exclusion in (("INSERT", ""),
-                                 ("UPDATE OF work_unit_id,online_session_id,probe_task_id,probe_session_id,mr_task_id,mr_session_id",
-                                  " AND b.work_unit_id<>OLD.work_unit_id")):
-            name = "insert" if event == "INSERT" else "update"
-            db.execute(f"""CREATE TRIGGER deep_mr_binding_{name} BEFORE {event}
-                ON deep_mr_work_bindings BEGIN
-                SELECT RAISE(ABORT,'Deep MR child reused across work or role') WHERE EXISTS (
-                    SELECT 1 FROM deep_mr_work_bindings b WHERE (
-                        b.probe_task_id IN (NEW.probe_task_id,NEW.mr_task_id)
-                        OR b.mr_task_id IN (NEW.probe_task_id,NEW.mr_task_id)
-                        OR b.probe_session_id IN (NEW.probe_session_id,NEW.mr_session_id)
-                        OR b.mr_session_id IN (NEW.probe_session_id,NEW.mr_session_id)
-                    ){exclusion});
-                SELECT RAISE(ABORT,'Deep MR probe admission mismatch') WHERE NOT EXISTS (
-                    SELECT 1 FROM collection_admissions a
-                    JOIN sessions s ON (s.task_id,s.session_id)=(a.task_id,a.session_id)
-                    JOIN mr_online_sessions m ON m.online_session_id=NEW.online_session_id
-                    WHERE (a.task_id,a.session_id)=(NEW.probe_task_id,NEW.probe_session_id)
-                      AND a.operation='QUICK_PING'
-                      AND (a.device_id,a.address_id,a.role)=(m.device_id,m.address_id,m.role)
-                      AND (a.source_id,a.generation_id)=(s.source_id,s.generation_id));
-                SELECT RAISE(ABORT,'Deep MR round admission mismatch') WHERE NEW.mr_task_id IS NOT NULL
-                    AND NOT EXISTS (
-                    SELECT 1 FROM collection_admissions a
-                    JOIN sessions s ON (s.task_id,s.session_id)=(a.task_id,a.session_id)
-                    JOIN mr_online_session_rounds r ON (r.task_id,r.session_id)=(a.task_id,a.session_id)
-                    JOIN mr_online_sessions m ON m.online_session_id=r.online_session_id
-                    JOIN collection_admissions p ON
-                        (p.task_id,p.session_id)=(NEW.probe_task_id,NEW.probe_session_id)
-                    WHERE (a.task_id,a.session_id)=(NEW.mr_task_id,NEW.mr_session_id)
-                      AND r.online_session_id=NEW.online_session_id AND a.operation='MR_MESH_LINK'
-                      AND (a.device_id,a.address_id,a.role)=(m.device_id,m.address_id,m.role)
-                      AND (a.source_id,a.generation_id)=(s.source_id,s.generation_id)
-                      AND (a.source_id,a.generation_id)=(p.source_id,p.generation_id));
-                END""")
+        for statement in _trigger_ddl():
+            db.execute(statement)
+
+
+def _trigger_ddl():
+    for event, exclusion in (("INSERT", ""),
+                             ("UPDATE OF work_unit_id,online_session_id,probe_task_id,probe_session_id,mr_task_id,mr_session_id",
+                              " AND b.work_unit_id<>OLD.work_unit_id")):
+        name = "insert" if event == "INSERT" else "update"
+        yield f"""CREATE TRIGGER deep_mr_binding_{name} BEFORE {event}
+            ON deep_mr_work_bindings BEGIN
+            SELECT RAISE(ABORT,'Deep MR child reused across work or role') WHERE EXISTS (
+                SELECT 1 FROM deep_mr_work_bindings b WHERE (
+                    b.probe_task_id IN (NEW.probe_task_id,NEW.mr_task_id)
+                    OR b.mr_task_id IN (NEW.probe_task_id,NEW.mr_task_id)
+                    OR b.probe_session_id IN (NEW.probe_session_id,NEW.mr_session_id)
+                    OR b.mr_session_id IN (NEW.probe_session_id,NEW.mr_session_id)
+                ){exclusion});
+            SELECT RAISE(ABORT,'Deep MR probe admission mismatch') WHERE NOT EXISTS (
+                SELECT 1 FROM collection_admissions a
+                JOIN sessions s ON (s.task_id,s.session_id)=(a.task_id,a.session_id)
+                JOIN mr_online_sessions m ON m.online_session_id=NEW.online_session_id
+                WHERE (a.task_id,a.session_id)=(NEW.probe_task_id,NEW.probe_session_id)
+                  AND a.operation='QUICK_PING'
+                  AND (a.device_id,a.address_id,a.role)=(m.device_id,m.address_id,m.role)
+                  AND (a.source_id,a.generation_id)=(s.source_id,s.generation_id));
+            SELECT RAISE(ABORT,'Deep MR round admission mismatch') WHERE NEW.mr_task_id IS NOT NULL
+                AND NOT EXISTS (
+                SELECT 1 FROM collection_admissions a
+                JOIN sessions s ON (s.task_id,s.session_id)=(a.task_id,a.session_id)
+                JOIN mr_online_session_rounds r ON (r.task_id,r.session_id)=(a.task_id,a.session_id)
+                JOIN mr_online_sessions m ON m.online_session_id=r.online_session_id
+                JOIN collection_admissions p ON
+                    (p.task_id,p.session_id)=(NEW.probe_task_id,NEW.probe_session_id)
+                WHERE (a.task_id,a.session_id)=(NEW.mr_task_id,NEW.mr_session_id)
+                  AND r.online_session_id=NEW.online_session_id AND a.operation='MR_MESH_LINK'
+                  AND (a.device_id,a.address_id,a.role)=(m.device_id,m.address_id,m.role)
+                  AND (a.source_id,a.generation_id)=(s.source_id,s.generation_id)
+                  AND (a.source_id,a.generation_id)=(p.source_id,p.generation_id));
+            END"""
+
+
+def _require_binding_capability(db):
+    """Version-1 exact capability; never repair or adopt same-named objects."""
+    with sqlite3.connect(":memory:") as expected:
+        expected.execute("CREATE TABLE sessions(task_id INTEGER,session_id INTEGER)")
+        expected.execute("CREATE UNIQUE INDEX deep_mr_exact_session ON sessions(task_id,session_id)")
+        expected.execute(DDL)
+        for statement in _trigger_ddl():
+            expected.execute(statement)
+        query = ("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE "
+                 "name IN ('deep_mr_work_bindings','deep_mr_exact_session',"
+                 "'deep_mr_binding_insert','deep_mr_binding_update') "
+                 "OR tbl_name='deep_mr_work_bindings' ORDER BY type,name")
+        if db.execute(query).fetchall() != expected.execute(query).fetchall():
+            raise ValueError("complete exact Deep MR binding capability required")
 
 
 def read_work_binding(db, work_unit_id):
@@ -137,6 +159,7 @@ def bind_probe(db, *, work_unit_id, online_session_id, launch_id, task_id, sessi
     """Use in the probe admission transaction before dispatch, not afterwards."""
     _token(work_unit_id)
     with _atomic(db):
+        _require_binding_capability(db)
         target = _session(db, online_session_id, launch_id)
         _task(db, task_id, session_id, "QUICK_PING", target)
         old = db.execute("SELECT 1 FROM deep_mr_work_bindings WHERE work_unit_id=?", (work_unit_id,)).fetchone()
@@ -158,6 +181,7 @@ def bind_mr(db, *, work_unit_id, launch_id, expected_revision, task_id, session_
     if type(expected_revision) is not int or expected_revision < 0:
         raise ValueError("nonnegative revision required")
     with _atomic(db):
+        _require_binding_capability(db)
         bound = read_work_binding(db, work_unit_id)
         target = _session(db, bound.online_session_id, launch_id)
         source = _task(db, task_id, session_id, "MR_MESH_LINK", target)
@@ -178,11 +202,16 @@ def bind_mr(db, *, work_unit_id, launch_id, expected_revision, task_id, session_
 
 
 def request_work_stop(db, *, work_unit_id, expected_revision, stop_id):
-    """CAS stop intent only; no terminal/Raw/process claims."""
+    """CAS stop intent only; no terminal/Raw/process claims.
+
+    Capability damage rejects durable success. The owner must still stop its
+    native resources safely; this database API does not control that action.
+    """
     _token(stop_id)
     if type(expected_revision) is not int or expected_revision < 0:
         raise ValueError("nonnegative revision required")
     with _atomic(db):
+        _require_binding_capability(db)
         bound = read_work_binding(db, work_unit_id)
         if bound.stop_id == stop_id:
             return bound

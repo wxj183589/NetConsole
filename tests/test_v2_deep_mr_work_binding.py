@@ -119,9 +119,12 @@ class DeepMrWorkBindingTests(unittest.TestCase):
 
     def test_helper_savepoint_rolls_back_trigger_failure_not_caller_work(self):
         self.probe_bind()
-        self.db.execute("CREATE TRIGGER reject_binding AFTER UPDATE ON deep_mr_work_bindings BEGIN SELECT RAISE(FAIL,'injected'); END")
-        with self.assertRaises(sqlite3.IntegrityError):
+        self.db.set_authorizer(lambda action, table, column, database, origin:
+                               sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_UPDATE
+                               and table == "deep_mr_work_bindings" else sqlite3.SQLITE_OK)
+        with self.assertRaises(sqlite3.DatabaseError):
             self.mr_bind()
+        self.db.set_authorizer(None)
         bound = read_work_binding(self.db, WORK)
         self.assertEqual((bound.mr_task_id, bound.revision), (None, 0))
         self.assertTrue(self.db.in_transaction)
@@ -188,6 +191,47 @@ class DeepMrWorkBindingTests(unittest.TestCase):
         with self.assertRaisesRegex(sqlite3.IntegrityError, "round admission"):
             self.db.execute("UPDATE deep_mr_work_bindings SET online_session_id=2 WHERE work_unit_id=?", (WORK,))
         self.assertEqual(read_work_binding(self.db, WORK).online_session_id, 1)
+
+
+
+    def test_missing_objects_fail_closed_without_repair(self):
+        for kind, name in (("TRIGGER", "deep_mr_binding_insert"),
+                           ("TRIGGER", "deep_mr_binding_update"),
+                           ("INDEX", "deep_mr_exact_session"),
+                           ("TABLE", "deep_mr_work_bindings")):
+            with self.subTest(name=name):
+                self.db.execute("SAVEPOINT damage")
+                self.db.execute(f"DROP {kind} {name}")
+                before = self.db.execute("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name").fetchall()
+                with self.assertRaisesRegex(ValueError, "complete exact"):
+                    self.probe_bind()
+                self.assertEqual(self.db.execute("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name").fetchall(), before)
+                self.db.execute("ROLLBACK TO damage")
+                self.db.execute("RELEASE damage")
+
+    def test_same_named_noop_trigger_and_wrong_index_rejected(self):
+        for kind, name, sql in (
+                ("TRIGGER", "deep_mr_binding_insert", "CREATE TRIGGER deep_mr_binding_insert BEFORE INSERT ON deep_mr_work_bindings BEGIN SELECT 1; END"),
+                ("INDEX", "deep_mr_exact_session", "CREATE UNIQUE INDEX deep_mr_exact_session ON sessions(session_id,task_id)")):
+            with self.subTest(name=name):
+                self.db.execute("SAVEPOINT damage")
+                self.db.execute(f"DROP {kind} {name}")
+                self.db.execute(sql)
+                with self.assertRaisesRegex(ValueError, "complete exact"):
+                    self.probe_bind()
+                self.db.execute("ROLLBACK TO damage")
+                self.db.execute("RELEASE damage")
+
+    def test_damaged_capability_rejects_mr_and_durable_stop_success(self):
+        self.probe_bind()
+        self.db.execute("DROP TRIGGER deep_mr_binding_update")
+        before = read_work_binding(self.db, WORK)
+        with self.assertRaisesRegex(ValueError, "complete exact"):
+            self.mr_bind()
+        with self.assertRaisesRegex(ValueError, "complete exact"):
+            request_work_stop(self.db, work_unit_id=WORK, expected_revision=0, stop_id=STOP)
+        self.assertEqual(read_work_binding(self.db, WORK), before)
+        self.assertIsNone(before.stop_id)
 
 
 
