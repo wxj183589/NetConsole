@@ -1060,7 +1060,7 @@ def _verified_return_syslog(fact,payload,*,site_id,source_id,generation_id,inclu
     from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import ClosedSyslogRawRun,_close_payload
     from netconsole.application.rail_transit.v2_persistent_syslog_history import _base_rows
     from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogRawAdmission
-    from netconsole.services.local_network_services.syslog_facts_parser import matches_verified_syslog_fact
+    from netconsole.services.local_network_services.syslog_facts_parser import historical_syslog_fact, matches_verified_syslog_fact
     packet=json.loads(payload)
     if type(packet) is not dict or packet.keys()!={"allocation","segment","closed","raw","receipt","facts"} or _canonical(packet)!=payload or packet["facts"]!=fact["items"]:
         raise ValueError("Syslog returned Raw container invalid")
@@ -1105,18 +1105,18 @@ def _verified_return_syslog(fact,payload,*,site_id,source_id,generation_id,inclu
     if len(fact["items"])!=len(base) or sha256(payload).hexdigest()!=fact["raw_sha256"]:
         raise ValueError("Syslog returned Fact count differs")
     rows=[]
-    for item,expected in zip(fact["items"],base,strict=True):
+    for item,expected,(envelope,_proof) in zip(fact["items"],base,verified,strict=True):
         if item.keys()!=set(_SYSLOG_RETURN_FIELDS):
             raise ValueError("invalid source Syslog Fact shape")
         row=tuple(item[key] for key in _SYSLOG_RETURN_FIELDS)
         projected=(*expected,*row[-3:])
-        if not matches_verified_syslog_fact(row, projected):
+        if not matches_verified_syslog_fact(row, projected, verified_payload=envelope.payload):
             raise ValueError("Syslog returned Fact differs from original segment")
         if row[-1]=="MAPPED":
             require_id(row[-3]);require_id(row[-2])
         elif row[-1] not in {"UNMAPPED","AMBIGUOUS"} or row[-3] is not None or row[-2] is not None:
             raise ValueError("Syslog returned source identity was not originally mapped")
-        rows.append(projected)
+        rows.append(historical_syslog_fact(row, projected, verified_payload=envelope.payload))
     if min(row[8] for row in rows)!=fact["observed_at_ns"] or fact["terminal_at_ns"]<max(row[8] for row in rows):
         raise ValueError("Syslog original receive/terminal clocks differ")
     if include_radio_events:
@@ -2755,7 +2755,9 @@ def _next_syslog_return_session(host):
 
 
 def _mapped_syslog_return_rows(host,fact,payload,*,session,source_id,generation_id,receipt_sha,saved_mapping=None,include_radio_events=False,include_original_payloads=False):
-    verified=_verified_return_syslog(fact,payload,site_id=host.site_id,source_id=source_id,generation_id=generation_id,include_radio_events=include_radio_events,include_original_payloads=include_original_payloads)
+    from netconsole.services.local_network_services.syslog_facts_parser import VerifiedSyslogBase
+
+    verified=_verified_return_syslog(fact,payload,site_id=host.site_id,source_id=source_id,generation_id=generation_id,include_radio_events=True,include_original_payloads=True)
     original=verified[0]
     result=[]; mappings={}
     if saved_mapping is not None and (type(saved_mapping) is not list or len(saved_mapping)!=len(original)):
@@ -2786,7 +2788,17 @@ def _mapped_syslog_return_rows(host,fact,payload,*,session,source_id,generation_
                 if saved_mapping is not None and saved_mapping[i-1]!=list(identity):
                     raise ValueError("returned Syslog unknown source mapping was changed")
             result.append((session,session,i,session,1,*row[5:11],receipt_sha,*row[12:19],*identity))
-    return (tuple(result),*verified[4:]) if include_radio_events else tuple(result)
+    rows = VerifiedSyslogBase(result, verified[5])
+    return (rows,verified[4],verified[5]) if include_radio_events and include_original_payloads else (
+        (rows,verified[4]) if include_radio_events else rows
+    )
+
+
+def _syslog_return_base(rows):
+    from netconsole.services.local_network_services.syslog_facts_parser import VerifiedSyslogBase
+
+    base = tuple(row[:-3] for row in rows)
+    return VerifiedSyslogBase(base, rows.payloads) if type(rows) is VerifiedSyslogBase else base
 
 
 def _ensure_completed_syslog_facts(host, rows):
@@ -2795,7 +2807,7 @@ def _ensure_completed_syslog_facts(host, rows):
         _publish_verified_syslog_facts, _read_verified_syslog_facts,
     )
 
-    base = tuple(row[:-3] for row in rows)
+    base = _syslog_return_base(rows)
     existing = _read_verified_syslog_facts(host, base, required=False)
     if existing and existing != rows:
         raise ValueError("returned Syslog saved mapped Facts differ")
@@ -3284,7 +3296,7 @@ def read_imported_syslog_segment(site,root,held,*,run_id,session_id,stream_id,se
     projected=_mapped_syslog_return_rows(site,fact,payload,session=session_id,source_id=source,generation_id=generation,
                                     receipt_sha=digest,saved_mapping=mapping,include_radio_events=include_radio_events,include_original_payloads=include_original_payloads)
     rows=projected[0] if include_radio_events else projected
-    if _read_verified_syslog_facts(site,tuple(row[:-3] for row in rows))!=rows or not site.active():
+    if _read_verified_syslog_facts(site,_syslog_return_base(rows))!=rows or not site.active():
         raise ValueError("imported Syslog persisted Facts differ")
     return (bound,rows,payload,receipt,*projected[1:]) if include_radio_events else (bound,rows,payload,receipt)
 
@@ -3793,7 +3805,7 @@ def _resume_unfinished_syslog_return(site,host,package_id,fact,payload,record,*,
         generation_id=generation_id,receipt_sha=digest,saved_mapping=mapping)
     # Required read, not an upsert: the committed rows independently bind the
     # mapping wrapper hash and every original receive timestamp and payload.
-    if _read_verified_syslog_facts(host,tuple(row[:-3] for row in projection))!=projection:
+    if _read_verified_syslog_facts(host,_syslog_return_base(projection))!=projection:
         raise ValueError("unfinished Syslog committed mapped Facts differ")
     admission=CollectionAdmission(site.site_id,task,session,"SYSLOG",None,None,None,None,None)
     finish_collection_task(host,admission,outcome="OBSERVED",fact_count=len(projection),raw_receipt_sha256=digest,

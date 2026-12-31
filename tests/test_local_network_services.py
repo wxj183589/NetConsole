@@ -19,6 +19,43 @@ from netconsole.services.local_network_services.manager import LocalNetworkServi
 from netconsole.services.local_network_services.protocols import parse_syslog, parse_syslog_record
 
 
+def test_h3c_year_header_preserves_published_g0_metadata_and_raw():
+    from netconsole.services.local_network_services.syslog_facts_parser import _payload_fields
+
+    # Sanitized G0-WMESH-09-device-01, Dot cd515052b546225fee4362e88f925c78c33d5be9.
+    payload = (b"<189>Dec 21 17:18:50 2026 DOT-HOST %%10WMESH/5/MESH_LINKUP: "
+               b"Mesh Link on the interface WLAN-MeshLink955 is up: peer MAC = 025c-cf2f-46ee, "
+               b"peer radio mode = 2, RSSI = 37")
+    original = bytes(payload)
+    parsed = parse_syslog_record(payload)
+    assert (parsed["format"], parsed["timestamp"], parsed["hostname"], parsed["app_name"]) == (
+        "rfc3164", "Dec 21 17:18:50 2026", "DOT-HOST", "%%10WMESH/5/MESH_LINKUP",
+    )
+    assert parsed["message"].startswith("Mesh Link on the interface WLAN-MeshLink955 is up:")
+    assert parsed["raw"].encode("utf-8") == payload == original
+    fields = _payload_fields(payload)
+    assert fields["source_time"] is None and fields["source_timezone"] is None
+
+
+@pytest.mark.parametrize("payload,timestamp,hostname,app,message", [
+    (b"<13>Nov 25 10:01:00 host daemon: ready", "Nov 25 10:01:00", "host", "daemon", "ready"),
+    (b"<13>Nov 25 10:01:00 2026 daemon: ready", "Nov 25 10:01:00", "2026", "daemon", "ready"),
+    (b"<13>Nov 25 10:01:00 host 2026: ready", "Nov 25 10:01:00", "host", "2026", "ready"),
+    (b"<13>Nov 25 10:01:00 2026 host daemon: ready", "Nov 25 10:01:00", "2026", "host daemon", "ready"),
+    (b"<13>Nov 25 10:01:00 2026 %%10WMESH/5/MESH_LINKUP: ready", "Nov 25 10:01:00", "2026", "%%10WMESH/5/MESH_LINKUP", "ready"),
+    (b"<13>Nov 25 10:01:00 2026 host %%10WMESH/5/MESH_LINKUP:", "Nov 25 10:01:00", "2026", "host %%10WMESH/5/MESH_LINKUP", ""),
+    (b"<13>1 2026-11-25T10:00:00Z host daemon 1 ID - ready", "2026-11-25T10:00:00Z", "host", "daemon", "ready"),
+    ("<189>Dec 21 17:18:50 2026 DOT-HOST %%10WMESH/5/MESH_LINKUP: 中文: 保留".encode(),
+     "Dec 21 17:18:50 2026", "DOT-HOST", "%%10WMESH/5/MESH_LINKUP", "中文: 保留"),
+])
+def test_syslog_year_extension_keeps_rfc_headers_and_utf8(payload, timestamp, hostname, app, message):
+    parsed = parse_syslog_record(payload)
+    assert (parsed["timestamp"], parsed["hostname"], parsed["app_name"], parsed["message"]) == (
+        timestamp, hostname, app, message,
+    )
+    assert parsed["raw"].encode("utf-8") == payload
+
+
 def free_port(udp=False):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as transport:
         transport.bind(("127.0.0.1", 0))
