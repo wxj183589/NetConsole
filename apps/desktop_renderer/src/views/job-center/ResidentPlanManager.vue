@@ -398,9 +398,11 @@ onBeforeUnmount(() => { viewActive = false; abortRequests() })
                   <el-button link type="primary" :loading="taskRequestId === item.parent_task_id" data-testid="resident-plan-parent-detail" @click="readParent(item.parent_task_id)">查看批次</el-button>
                 </p>
                 <div v-if="parentDetail?.task_id === item.parent_task_id" class="resident-plan-parent-result" data-testid="resident-plan-parent-result">
-                  <span>{{ taskStateLabel(parentDetail.state) }}</span>
-                  <span v-if="parentDetail.business_status">{{ outcomeLabel(parentDetail.business_status) }}</span>
-                  <span>已结算 {{ parentDetail.batch.counts.finished }}/{{ parentDetail.batch.counts.total }} · 成功 {{ parentDetail.batch.counts.observed }} · 失败 {{ parentDetail.batch.counts.failed }} · 取消 {{ parentDetail.batch.counts.cancelled }}</span>
+                  <span>调度状态 {{ taskStateLabel(parentDetail.state) }}</span>
+                  <span v-if="parentDetail.business_status !== null">业务结果 {{ outcomeLabel(parentDetail.business_status) }}</span>
+                  <span>已结算 {{ parentDetail.batch.counts.finished }}/{{ parentDetail.batch.counts.total }} · 成功 {{ parentDetail.batch.counts.observed }} · 失败 {{ parentDetail.batch.counts.failed }} · 取消 {{ parentDetail.batch.counts.cancelled }}<template v-if="parentDetail.batch.counts.raw_only"> · 仅原始数据 {{ parentDetail.batch.counts.raw_only }}</template></span>
+                  <span v-if="parentDetail.batch.counts.pending">待执行 {{ parentDetail.batch.counts.pending }}</span>
+                  <span v-if="parentDetail.batch.counts.running">运行中 {{ parentDetail.batch.counts.running }}</span>
                   <span v-if="parentDetail.batch.counts.drain_unconfirmed">排空未确认 {{ parentDetail.batch.counts.drain_unconfirmed }}</span>
                   <span v-for="(counts, operation) in parentDetail.batch.by_operation" :key="operation">{{ operationLabel(operation) }} {{ counts.finished }}/{{ counts.total }}</span>
                 </div>

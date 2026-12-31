@@ -277,11 +277,17 @@ describe('Product Resident Plan management', () => {
 
   it('keeps parent execution state and partial business result distinct', async () => {
     execution.parent_task_id = '30'
+    execution.source = 'FIT_AP_OPTICAL'
+    execution.tasks[0].operation = 'FIT_AP_OPTICAL'
     const counts = { total: 2, finished: 2, pending: 0, running: 0, observed: 1, raw_only: 0, failed: 1, cancelled: 0, drain_unconfirmed: 0 }
+    const byOperation = {
+      FIT_AP_OPTICAL: { ...counts, total: 1, finished: 1, failed: 0 },
+      AC_FIT_AP_RESOURCES: { ...counts, total: 1, finished: 1, observed: 0 },
+    }
     taskRead.mockImplementation(() => ({ site_id: siteId, launch_id: launchId, task: {
       task_id: 30, session_id: null, completed_at_ns: null, operation: 'FIT_AP_OPTICAL_PARENT',
       state: 'FAILED', business_status: 'PARTIAL_SUCCESS', created_at_ns: stamp,
-      batch: { cancel_requested: false, counts, by_operation: { FIT_AP_OPTICAL: counts } },
+      batch: { cancel_requested: false, counts, by_operation: byOperation },
     } }))
     const wrapper = view()
     try {
@@ -289,10 +295,59 @@ describe('Product Resident Plan management', () => {
       await wrapper.get('[data-testid="resident-plan-parent-detail"]').trigger('click')
       await flushPromises()
       expect(taskRead.mock.calls[0]?.[0].pathname).toBe('/api/v2/integer/tasks/30')
-      const summary = wrapper.get('[data-testid="resident-plan-parent-result"]').text()
-      expect(summary).toContain('失败')
-      expect(summary).toContain('部分成功')
-      expect(summary).toContain('已结算 2/2')
+      const summary = wrapper.get('[data-testid="resident-plan-parent-result"]')
+      expect(summary.findAll('span').map(line => line.text())).toEqual([
+        '调度状态 失败', '业务结果 部分成功', '已结算 2/2 · 成功 1 · 失败 1 · 取消 0', '轨旁 AP 光衰 1/1', 'AC / FIT-AP 1/1',
+      ])
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([
+    {
+      state: 'FAILED', businessStatus: 'PARTIAL_SUCCESS', executionState: 'PARTIAL',
+      counts: { total: 2, finished: 2, pending: 0, running: 0, observed: 1, raw_only: 1, failed: 0, cancelled: 0, drain_unconfirmed: 0 },
+      detail: ['调度状态 失败', '业务结果 部分成功', '已结算 2/2 · 成功 1 · 失败 0 · 取消 0 · 仅原始数据 1', '轨旁 AP 光衰 2/2'],
+    },
+    {
+      state: 'RUNNING', businessStatus: 'DRAIN_UNCONFIRMED', executionState: 'UNCONFIRMED',
+      counts: { total: 4, finished: 1, pending: 1, running: 1, observed: 1, raw_only: 0, failed: 0, cancelled: 0, drain_unconfirmed: 1 },
+      detail: ['调度状态 记录为运行中', '业务结果 排空未确认', '已结算 1/4 · 成功 1 · 失败 0 · 取消 0', '待执行 1', '运行中 1', '排空未确认 1', '轨旁 AP 光衰 1/4'],
+    },
+    {
+      state: 'ADMITTED', businessStatus: null, executionState: 'RUNNING',
+      counts: { total: 2, finished: 0, pending: 2, running: 0, observed: 0, raw_only: 0, failed: 0, cancelled: 0, drain_unconfirmed: 0 },
+      detail: ['调度状态 已接纳', '已结算 0/2 · 成功 0 · 失败 0 · 取消 0', '待执行 2', '轨旁 AP 光衰 0/2'],
+    },
+  ])('shows the authoritative parent counts when state is $state', async ({ state, businessStatus, executionState, counts, detail }) => {
+    execution.parent_task_id = '30'
+    execution.source = 'FIT_AP_OPTICAL'
+    execution.state = executionState
+    const child = { ...execution.tasks[0], run_id: null, operation: 'FIT_AP_OPTICAL' }
+    execution.tasks = state === 'ADMITTED' ? [] : [child]
+    if (counts.raw_only) execution.tasks.push({
+      ...child, task_id: '38', session_id: '39', state: 'RAW_ONLY', outcome: 'RAW_ONLY',
+      history: { fact_count: null, raw_receipt_sha256: receipt },
+    })
+    if (counts.drain_unconfirmed) execution.tasks.push({
+      ...child, task_id: '38', session_id: '39', state: 'DRAIN_UNCONFIRMED', outcome: 'DRAIN_UNCONFIRMED',
+      completed_at_ns: null, history: null,
+    })
+    if (state !== 'FAILED') {
+      execution.completed_at_ns = null
+      executionReads.mockImplementation(url => ({ ...historyPage(url), latest_completed: null }))
+    }
+    taskRead.mockImplementation(() => ({ site_id: siteId, launch_id: launchId, task: {
+      task_id: 30, session_id: null, completed_at_ns: null, operation: 'FIT_AP_OPTICAL_PARENT',
+      state, business_status: businessStatus, created_at_ns: stamp,
+      batch: { cancel_requested: false, counts, by_operation: { FIT_AP_OPTICAL: counts } },
+    } }))
+    const wrapper = view()
+    try {
+      await flushPromises()
+      await wrapper.get('[data-testid="resident-plan-parent-detail"]').trigger('click')
+      await flushPromises()
+      const summary = wrapper.get('[data-testid="resident-plan-parent-result"]')
+      expect(summary.findAll('span').map(line => line.text())).toEqual(detail)
     } finally { wrapper.unmount() }
   })
 
