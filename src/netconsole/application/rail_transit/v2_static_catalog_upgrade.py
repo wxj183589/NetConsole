@@ -25,8 +25,12 @@ from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories.v2_persistent_device_replacement import (
     DEVICE_REPLACEMENTS_DDL, DEVICE_REPLACEMENT_PROJECTIONS, replacement_schema_present,
 )
-from netconsole.repositories.v2_persistent_fit_ap_controller_history import FIT_AP_CONTROLLER_TRANSITION_PROJECTIONS
-from netconsole.repositories.v2_persistent_fit_ap_mac_periods import FIT_AP_MAC_PERIOD_PROJECTIONS
+from netconsole.repositories.v2_persistent_fit_ap_controller_history import (
+    FIT_AP_CONTROLLER_TRANSITION_DDL, FIT_AP_CONTROLLER_TRANSITION_PROJECTIONS, FitApControllerHistorySchemaRequired,
+)
+from netconsole.repositories.v2_persistent_fit_ap_mac_periods import (
+    FIT_AP_MAC_PERIOD_PROJECTIONS, FIT_AP_MAC_REASSIGNMENT_EVIDENCE, close_fit_ap_mac_periods_for_lifecycle,
+)
 from netconsole.repositories.v2_persistent_unattended_plan import (
     _AC_TARGETS_DDL, _DEDICATED_TARGETS_DDL, _MESH_TARGETS_DDL, _RADIO_TARGETS_DDL, _SWITCH_TARGETS_DDL,
     _STATIC_UNATTENDED_PLAN_PROJECTIONS, _STATIC_UNATTENDED_AC_PROJECTION, _STATIC_UNATTENDED_MESH_PROJECTION,
@@ -47,6 +51,8 @@ _BASE_PLAN_TABLES = {"unattended_plan_options", "unattended_plan_targets"}
 _PLAN_TABLES = _BASE_PLAN_TABLES | {"unattended_plan_mesh_targets", _AC_PLAN_TABLE, _SWITCH_PLAN_TABLE, DEDICATED_PLAN_TABLE, MR_RADIO_PLAN_TABLE}
 _ENDPOINT_SCHEMAS = (AC_UNATTENDED_SNAPSHOT_SCHEMA, SWITCH_UNATTENDED_SNAPSHOT_SCHEMA,
                      DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA, MR_RADIO_UNATTENDED_SNAPSHOT_SCHEMA)
+FIT_AP_CONTROLLER_REASSIGNMENTS = "fit_ap_controller_reassignments"
+_FIT_AP_REASSIGNMENT_TABLES = {"fit_ap_assignment_periods", "fit_ap_controller_transitions", "fit_ap_mac_periods"}
 
 
 def _canonical(value):
@@ -80,17 +86,70 @@ def _row_key(table,row,columns):
     return tuple(row[column] for column in columns[:2]) if table in {"fit_ap_segments", *foundation.VEHICLE_OPERATING_SCOPE_FIELDS} else (row[columns[0]],)
 
 
+def _fit_ap_reassignments(previous, following, *, allow_existing):
+    if all(previous.get(table) == following.get(table) for table in _FIT_AP_REASSIGNMENT_TABLES):
+        return ()
+    old_history = previous.get("fit_ap_controller_transitions", ())
+    new_history = following.get("fit_ap_controller_transitions", ())
+    changes = new_history[len(old_history):]
+    if not changes or not allow_existing:
+        if previous.get("fit_ap_assignment_periods") != following.get("fit_ap_assignment_periods"):
+            raise ValueError("Static upgrade cannot change an existing FIT-AP assignment period")
+        if new_history != old_history:
+            raise ValueError("Static upgrade cannot change witnessed FIT-AP controller history")
+        raise ValueError("Static upgrade cannot change verified FIT-AP physical MAC evidence")
+    if new_history[:len(old_history)] != old_history:
+        raise ValueError("Static upgrade requires an appended witnessed FIT-AP reassignment")
+
+    devices = {row["device_id"]: row for row in previous["devices"]}
+    target_devices = {row["device_id"]: row for row in following["devices"]}
+    assigned = {row["fit_ap_id"]: row["ac_id"] for row in previous["fit_ap_ac"]}
+    periods = {row["fit_ap_id"]: row["assignment_period"] for row in previous.get("fit_ap_assignment_periods", ())}
+    first_change = {}
+    involved = set()
+    last_id = old_history[-1]["transition_id"] if old_history else 0
+    for row in changes:
+        ap, old_ac, new_ac, period = (row[field] for field in ("fit_ap_id", "previous_ac_id", "ac_id", "assignment_period"))
+        if (ap not in assigned or old_ac != assigned[ap] or period != periods.get(ap, 0) + 1
+                or row["transition_id"] <= last_id):
+            raise ValueError("Static upgrade FIT-AP reassignment does not continue the exact base")
+        last_id = row["transition_id"]
+        first_change.setdefault(ap, row["effective_from_ns"])
+        involved.update((ap, old_ac, new_ac))
+        assigned[ap], periods[ap] = new_ac, period
+
+    if any(identity not in devices or devices[identity]["retired"] or devices[identity] != target_devices.get(identity)
+           for identity in involved):
+        raise ValueError("Static upgrade FIT-AP reassignment requires unchanged active AP and AC identities")
+    if ([row for row in previous["management_addresses"] if row["device_id"] in involved]
+            != [row for row in following["management_addresses"] if row["device_id"] in involved]):
+        raise ValueError("Static upgrade FIT-AP reassignment requires unchanged management addresses")
+    if ([row for row in previous.get("device_metadata", ()) if row["device_id"] in involved]
+            != [row for row in following.get("device_metadata", ()) if row["device_id"] in involved]):
+        raise ValueError("Static upgrade FIT-AP reassignment requires unchanged device archives")
+    if periods != {row["fit_ap_id"]: row["assignment_period"] for row in following.get("fit_ap_assignment_periods", ())}:
+        raise ValueError("Static upgrade FIT-AP assignment periods differ from the witnessed chain")
+
+    expected_mac = []
+    for row in previous.get("fit_ap_mac_periods", ()):
+        boundary = first_change.get(row["fit_ap_id"])
+        end = row["effective_until_ns"]
+        if boundary is not None and (end is None or end > boundary):
+            row = {**row, "effective_until_ns": boundary, "closed_at_ns": boundary,
+                   "close_evidence_reference": FIT_AP_MAC_REASSIGNMENT_EVIDENCE}
+        expected_mac.append(row)
+    if tuple(expected_mac) != following.get("fit_ap_mac_periods", ()):
+        raise ValueError("Static upgrade can only close FIT-AP MAC evidence at its witnessed reassignment")
+    return changes
+
+
 def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:bool):
     previous=preflight_static_snapshot(base,expected_site_id=site_id)
     following=preflight_static_snapshot(target,expected_site_id=site_id)
     if previous.records.get(PLAN_GENERATION_TABLE) != following.records.get(PLAN_GENERATION_TABLE):
         raise ValueError("Static upgrade cannot change the local unattended plan generation")
-    if previous.records.get("fit_ap_assignment_periods") != following.records.get("fit_ap_assignment_periods"):
-        raise ValueError("Static upgrade cannot change an existing FIT-AP assignment period")
-    if previous.records.get("fit_ap_controller_transitions") != following.records.get("fit_ap_controller_transitions"):
-        raise ValueError("Static upgrade cannot change witnessed FIT-AP controller history")
-    if previous.records.get("fit_ap_mac_periods") != following.records.get("fit_ap_mac_periods"):
-        raise ValueError("Static upgrade cannot change verified FIT-AP physical MAC evidence")
+    reassignments = _fit_ap_reassignments(previous.records, following.records, allow_existing=allow_existing)
+    reassigned = {row["fit_ap_id"] for row in reassignments}
     if previous.records.get("fit_ap_segment_assignment_periods") != following.records.get("fit_ap_segment_assignment_periods"):
         raise ValueError("Static upgrade cannot change FIT-AP segment periods")
     if previous.records.get("device_organization_periods") != following.records.get("device_organization_periods"):
@@ -124,12 +183,16 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
                               and "vehicles" in previous_tables)
     new_replacement_extension = ("device_replacements" not in previous_tables
                                  and following_tables == previous_tables | {"device_replacements"})
+    new_reassignment_extension = (bool(reassignments) and previous_tables < following_tables
+                                  and added_tables <= {"fit_ap_assignment_periods", "fit_ap_controller_transitions"})
     if (not previous.records.get("site_profile") or previous_tables!=following_tables
             and not (allow_existing and (new_plan_extension or new_assignment_extension or new_mesh_extension
                                          or new_ac_extension or new_switch_extension or new_dedicated_extension
-                                         or new_radio_extension or new_replacement_extension))):
+                                         or new_radio_extension or new_replacement_extension or new_reassignment_extension))):
         raise ValueError("Static upgrade requires identical complete schema; explicit extension activation is separate")
     delta={}
+    if reassignments:
+        delta[FIT_AP_CONTROLLER_REASSIGNMENTS] = reassignments
     plan_changed=(new_plan_extension or new_mesh_extension or new_ac_extension or new_switch_extension or new_dedicated_extension or new_radio_extension or any(previous.records.get(table,())!=following.records.get(table,())
                                           for table in _PLAN_TABLES))
     if plan_changed:
@@ -140,7 +203,7 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
         delta["unattended_plan_changes"]=[following.records["unattended_plan_options"][0]]
     retired_previous_orgs={row["org_id"] for row in previous.records.get("organization_retirements",())}
     for table,columns,_ in _projections(following):
-        if table in _PLAN_TABLES:
+        if table in _PLAN_TABLES or table in _FIT_AP_REASSIGNMENT_TABLES:
             continue
         if table not in previous.records:
             if table in following.records:
@@ -153,6 +216,8 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
         for key,row in old.items():
             after=new[key]
             if after==row:
+                continue
+            if table == "fit_ap_ac" and row["fit_ap_id"] in reassigned:
                 continue
             if allow_existing and table=="site_profile" and {**row,"display_name":after["display_name"]}==after:
                 label=after["display_name"]
@@ -236,9 +301,7 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
             active_installations.add(key[:4])
     if any(row["retired"] for row in delta.get("devices",())):
         raise ValueError("new device upgrade rows must be active")
-    # Exact common base permits a first confirmed association for an
-    # existing active AP, but never a replacement or extension of an
-    # already published association. Schema 1 retains its original scope.
+    # First confirmations use separate delta keys from witnessed reassignments.
     for table,confirmation in (("fit_ap_ac","fit_ap_ac_confirmations"),("fit_ap_segments","fit_ap_segment_confirmations")):
         additions=[row for row in delta.get(table,()) if row["fit_ap_id"] not in new_devices]
         prior_associated={row["fit_ap_id"] for row in previous.records.get(table,())}
@@ -369,14 +432,31 @@ def _static_snapshot(site):
     return site._export_complete_static_snapshot()
 
 
-def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=None):
-    """Caller owns ordinary native stopped writer; update only new Static rows."""
+def _apply_fit_ap_reassignments(db, rows):
+    _, columns, _ = FIT_AP_CONTROLLER_TRANSITION_PROJECTIONS[0]
+    for row in rows:
+        ap, old_ac, new_ac, period = (row[field] for field in ("fit_ap_id", "previous_ac_id", "ac_id", "assignment_period"))
+        if db.execute("UPDATE fit_ap_ac SET ac_id=? WHERE fit_ap_id=? AND ac_id=?", (new_ac, ap, old_ac)).rowcount != 1:
+            raise ValueError("Static upgrade FIT-AP controller changed before application")
+        db.execute("""INSERT INTO fit_ap_assignment_periods(fit_ap_id,assignment_period) VALUES (?,?)
+                      ON CONFLICT(fit_ap_id) DO UPDATE SET assignment_period=excluded.assignment_period""", (ap, period))
+        db.execute(f"INSERT INTO fit_ap_controller_transitions({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
+                   tuple(row[column] for column in columns))
+        close_fit_ap_mac_periods_for_lifecycle(db, fit_ap_id=ap, at_ns=row["effective_from_ns"])
+
+
+def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=None,allow_history_schema=False):
+    """Apply an exact-base upgrade in the caller's native Static writer."""
     site_id=require_id(site.site_id)
     base_digest,target_digest,target=read_static_upgrade(raw,site_id=site_id)
     base=_static_snapshot(site)
     if sha256(base).hexdigest()!=base_digest or base_digest!=expected_base:
         raise ValueError("Static upgrade requires the exact preceding enrolled snapshot")
     previous,following,delta=compare_static_upgrade(base,target,site_id=site_id,allow_existing=json.loads(raw)["schema"] in (2,9,10,12,*_ENDPOINT_SCHEMAS))
+    reassignments = delta.get(FIT_AP_CONTROLLER_REASSIGNMENTS, ())
+    new_history = reassignments and "fit_ap_controller_transitions" not in previous.records
+    if new_history and not allow_history_schema:
+        raise FitApControllerHistorySchemaRequired()
     with ExitStack() as held,closing(site._open("static",writable=True)) as db,db:
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA synchronous=FULL")
@@ -387,6 +467,15 @@ def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=Non
         if "device_replacements" in delta and not replacement_schema_present(db):
             db.execute(DEVICE_REPLACEMENTS_DDL)
         _verify_rows(db,previous)
+        if reassignments:
+            if new_history:
+                db.execute(FIT_AP_CONTROLLER_TRANSITION_DDL)
+            if "fit_ap_assignment_periods" not in previous.records:
+                db.execute(foundation._FIT_AP_ASSIGNMENT_PERIOD_DDL)
+            highwater = db.execute("SELECT seq FROM sqlite_sequence WHERE name='fit_ap_controller_transitions'").fetchone()
+            if highwater and reassignments[0]["transition_id"] <= highwater[0]:
+                raise ValueError("Static upgrade would reuse a consumed FIT-AP controller transition ID")
+            _apply_fit_ap_reassignments(db, reassignments)
         if delta.get("site_renames"):
             if not callable(site_label_guard) or len(delta["site_renames"])!=1:
                 raise PermissionError("site label version upgrade requires the registered sibling name guard")
@@ -461,6 +550,8 @@ def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=Non
             if _read_plan(db,site_id,present=True)!=plan:
                 raise ValueError("Static upgrade saved unattended plan readback differs")
         _verify_rows(db,following)
+        if reassignments and site._export_complete_static_snapshot(connection=db) != target:
+            raise ValueError("upgraded Static canonical snapshot differs before commit")
         if db.execute("PRAGMA foreign_key_check").fetchone() is not None or db.execute("PRAGMA quick_check").fetchall()!=[("ok",)]:
             raise ValueError("upgraded Static database integrity check failed")
     if sha256(_static_snapshot(site)).hexdigest()!=target_digest:

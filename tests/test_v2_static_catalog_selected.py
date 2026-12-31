@@ -273,6 +273,223 @@ def test_selected_upgrade_adds_first_exact_vehicle_assignment(admitted, monkeypa
     assert all(path.read_bytes() == data for path, data in other_stores.items())
 
 
+@pytest.mark.parametrize("with_mac_and_return", [False, True])
+def test_selected_upgrade_reassigns_witnessed_fit_ap_and_keeps_local_evidence(
+    admitted, monkeypatch, tmp_path, with_mac_and_return,  # noqa: F811
+):
+    from dataclasses import replace
+
+    from fastapi.testclient import TestClient
+
+    from netconsole.application.rail_transit import v2_static_catalog_upgrade as upgrade
+    from netconsole.backend import v2_persistent_catalog as catalog
+    from netconsole.backend.v2_persistent_catalog_writer import _static_snapshot
+    from netconsole.repositories.v2_integer_foundation import initialize_integer_site_from_snapshot
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+    from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+    from netconsole.repositories.v2_persistent_fit_ap_assignment import replace_fit_ap_controller
+    from test_v2_runtime_metadata_write import _capture_native_fit_ap, _configure_native_fit_ap_fixture
+
+    owner, peer = admitted.owner, admitted.site
+    with owner.metadata_writer().open(runtime=owner) as writer:
+        old_ac = writer.mutate(lambda site: site.save_device("Old AC", kind="ac", primary_address="192.0.2.51"))
+        new_ac = writer.mutate(lambda site: site.save_device("New AC", kind="ac", primary_address="192.0.2.52"))
+        third_ac = writer.mutate(lambda site: site.save_device("Other AC", kind="ac", primary_address="192.0.2.53"))
+        ap = writer.mutate(lambda site: site.save_device("AP", kind="fit_ap", primary_address="192.0.2.24"))
+        writer.mutate(lambda site: site.enroll_fit_ap(ap, old_ac))
+        writer.mutate(lambda site: write_device_metadata(site, ap, vendor="H3C", model="Rig AP", serial="unit-01",
+                                                        expected_updated_at_ns=None), device_metadata=True)
+        if with_mac_and_return:
+            other_ap = writer.mutate(lambda site: site.save_device("Other AP", kind="fit_ap"))
+            writer.mutate(lambda site: site.enroll_fit_ap(other_ap, old_ac))
+    with closing(peer._open("static")) as db:
+        address, = db.execute("SELECT address_id FROM management_addresses WHERE device_id=?", (ap,)).fetchone()
+    configure = _configure_native_fit_ap_fixture(monkeypatch)
+    owner.register_local_source(ap, address)
+    coordinator = configure(owner)
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": str(peer.site_id), "fit_ap_id": str(ap), "address_id": str(address)}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token=headers["x-netconsole-session"], launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+        runtime_finite_owners={"FIT_AP_OPTICAL": coordinator},
+    ) as app, TestClient(app) as client:
+        if with_mac_and_return:
+            for device, mac in ((ap, "021122334400"), (other_ap, "021122334410")):
+                registration = client.post(f"/api/v2/integer/catalog/devices/{device}/fit-ap-mac-period",
+                    params={"site_id": str(peer.site_id), "requested_launch_id": owner.launch_id,
+                            "ac_id": str(old_ac), "assignment_period": "0"}, headers=headers,
+                    json={"vendor": "H3C", "mac": mac, "evidence_reference": "Synthetic witness"})
+                assert registration.status_code == 200, registration.text
+        old_task = _capture_native_fit_ap(client, coordinator, scope | {"requested_launch_id": owner.launch_id},
+                                          headers, "c" * 32, old_ac)
+    with owner.hold_site() as (held_site, _, __):
+        local_evidence = read_collection_raw_evidence(held_site, old_task)
+    with closing(peer._open("static")) as db:
+        bound = tuple(db.execute("SELECT * FROM source_device_bindings"))
+
+    base = _static_snapshot(peer)
+    source_root = tmp_path / "static-source"
+    source_root.mkdir()
+    host = initialize_integer_site_from_snapshot(source_root, peer.site_id, base)
+    replace_fit_ap_controller(host, ap, "AP", None, new_ac, "New AC", None, "192.0.2.52", None,
+                              expected_ac_id=old_ac, expected_assignment_period=0, allow_history_schema=True)
+    if with_mac_and_return:
+        replace_fit_ap_controller(host, ap, "AP", None, old_ac, "Old AC", None, "192.0.2.51", None,
+                                  expected_ac_id=new_ac, expected_assignment_period=1, allow_history_schema=True)
+    target = _static_snapshot(host)
+
+    download = tmp_path / "Selected"
+    download.mkdir()
+    base_path = download / "FIT-AP-base.json"
+    base_path.write_bytes(base)
+    path = download / "FIT-AP-upgrade.json"
+    prior = owner.static_receipt
+
+    @contextmanager
+    def pin(folder):
+        assert folder == download
+        yield SimpleNamespace(canonical_root=folder, volume_id=prior.root_volume_id,
+                              file_id=folder.stat().st_ino.to_bytes(16, "little").hex(),
+                              api=admitted.Native(), acl=admitted.Acl())
+
+    def publish_without_replacing(source, destination):
+        os.link(source, destination)
+        source.unlink()
+
+    monkeypatch.setattr(selected, "pin_selected_windows_directory", pin)
+    monkeypatch.setattr(publisher, "_rename_no_replace", publish_without_replacing)
+    coordinator = configure(owner)
+    actions = _SelectedStaticActions(operator=admitted.control.parent, receipt=prior,
+                                     capture=lambda: _static_snapshot(peer), verify_owner=lambda: True, runtime=owner,
+                                     fit_ap_reassignment_guard=coordinator.hold_fit_ap_reassignment)
+    host_receipt = replace(prior, root=source_root, static_snapshot_sha256=sha256(target).hexdigest())
+    host_runtime = SimpleNamespace(enrollment=host_receipt, static_receipt=host_receipt)
+    host_actions = _SelectedStaticActions(operator=admitted.control.parent, receipt=host_receipt,
+                                          capture=lambda: _static_snapshot(host), verify_owner=lambda: True,
+                                          runtime=host_runtime)
+
+    def command(name, *, selected_actions=actions, **fields):
+        output = StringIO()
+        message = {"command": name, "request_id": "a" * 32, "site_id": peer.site_id,
+                   "launch_id": owner.launch_id, **fields}
+        assert selected_actions.command(message, site_id=peer.site_id, launch_id=owner.launch_id, output=output)
+        return json.loads(output.getvalue())
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bootstrap, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+        exported = command("export-selected-static-upgrade", selected_actions=host_actions,
+                           base_path=str(base_path), path=str(path))
+    assert exported["status"] == "saved", exported
+    package = path.read_bytes()
+    assert json.loads(package)["schema"] == 2
+
+    def all_stores():
+        result = {}
+        for domain in ("static", "dynamic", "tasks", "history"):
+            with closing(peer._open(domain)) as db:
+                result[domain] = tuple(db.iterdump())
+        return result
+
+    before = all_stores()
+    decoded = json.loads(package)
+    broken = json.loads(package)["target"]
+    changed_rows = broken["records"]["fit_ap_controller_transitions"]
+    changed_rows[0]["assignment_period"] = 3
+    if with_mac_and_return:
+        changed_rows[1]["assignment_period"] = 4
+    broken["records"]["fit_ap_assignment_periods"][0]["assignment_period"] = changed_rows[-1]["assignment_period"]
+    canonical_broken = upgrade._canonical(broken)
+    invalid_packages = [
+        dict(decoded, schema=1),
+        dict(decoded, base_snapshot_sha256="0" * 64),
+        dict(decoded, target=broken, target_snapshot_sha256=sha256(canonical_broken).hexdigest()),
+    ]
+    if not with_mac_and_return:
+        mismatched = json.loads(package)["target"]
+        mismatched["records"]["fit_ap_controller_transitions"][0]["previous_ac_id"] = third_ac
+        mismatched_raw = upgrade._canonical(mismatched)
+        assert upgrade.preflight_static_snapshot(mismatched_raw, expected_site_id=peer.site_id)
+        invalid_packages.append(dict(decoded, target=mismatched, target_snapshot_sha256=sha256(mismatched_raw).hexdigest()))
+        reidentified = json.loads(package)["target"]
+        archive = reidentified["records"]["device_metadata"][0]
+        archive["serial"] = "other-unit"
+        archive["updated_at_ns"] = str(int(archive["updated_at_ns"]) + 1)
+        reidentified_raw = upgrade._canonical(reidentified)
+        assert upgrade.preflight_static_snapshot(reidentified_raw, expected_site_id=peer.site_id)
+        invalid_packages.append(dict(decoded, target=reidentified,
+                                     target_snapshot_sha256=sha256(reidentified_raw).hexdigest()))
+    for invalid in invalid_packages:
+        path.write_bytes(upgrade._canonical(invalid))
+        assert command("preview-selected-static-upgrade", path=str(path))["status"] == "failed"
+        assert all_stores() == before and owner.static_receipt == prior
+    path.write_bytes(package)
+    review = command("preview-selected-static-upgrade", path=str(path))
+    assert review["status"] == "preview", review
+    expected_period = 2 if with_mac_and_return else 1
+    key = "fit_ap_controller_reassignments"
+    assert review["preview"]["counts"] == {key: expected_period}
+    assert review["preview"]["review"][0] == [key, "AP / Old AC", "New AC"]
+    if with_mac_and_return:
+        assert review["preview"]["review"][1] == [key, "AP / New AC", "Old AC"]
+
+    pending = "e" * 32
+    coordinator.prepare(ap, address, pending)
+    try:
+        while_prepared = all_stores()
+        assert command("apply-selected-static-upgrade", preview_id=review["preview_id"])["status"] == "failed"
+        assert all_stores() == while_prepared and owner.static_receipt == prior
+    finally:
+        assert coordinator.cancel(pending)
+    before = all_stores()
+    review = command("preview-selected-static-upgrade", path=str(path))
+
+    verify_rows = upgrade._verify_rows
+
+    def fail_after_updates(db, snapshot):
+        verify_rows(db, snapshot)
+        if snapshot.records.get("fit_ap_controller_transitions"):
+            raise ValueError("injected Static readback failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(upgrade, "_verify_rows", fail_after_updates)
+        assert command("apply-selected-static-upgrade", preview_id=review["preview_id"])["status"] == "failed"
+    assert all_stores() == before and owner.static_receipt == prior
+    review = command("preview-selected-static-upgrade", path=str(path))
+    assert command("apply-selected-static-upgrade", preview_id=review["preview_id"])["status"] == "imported"
+    assert _static_snapshot(peer) == target
+    with closing(peer._open("static")) as db:
+        assert tuple(db.execute("SELECT * FROM source_device_bindings")) == bound
+        if with_mac_and_return:
+            transitions = db.execute("""SELECT assignment_period,previous_ac_id,ac_id,effective_from_ns
+                                         FROM fit_ap_controller_transitions WHERE fit_ap_id=? ORDER BY assignment_period""",
+                                     (ap,)).fetchall()
+            assert [row[:3] for row in transitions] == [(1, old_ac, new_ac), (2, new_ac, old_ac)]
+            assert transitions[0][3] < transitions[1][3]
+            periods = db.execute("SELECT fit_ap_id,effective_until_ns FROM fit_ap_mac_periods ORDER BY period_id").fetchall()
+            assert periods == [(ap, transitions[0][3]), (other_ap, None)]
+    after = all_stores()
+    assert all(after[domain] == before[domain] for domain in ("dynamic", "tasks", "history"))
+    applied_receipt = owner.static_receipt
+    assert command("preview-selected-static-upgrade", path=str(path))["status"] == "unchanged"
+    assert owner.static_receipt == applied_receipt
+
+    cold = admitted.admission()
+    assert cold.static_receipt.static_snapshot_sha256 == sha256(target).hexdigest()
+    coordinator = configure(cold)
+    with catalog.open_v2_persistent_catalog(
+        cold.enrollment, session_token=headers["x-netconsole-session"], launch_id=cold.launch_id,
+        runtime_admission=cold, live_static_enrollment=cold.live_static_enrollment,
+        runtime_finite_owners={"FIT_AP_OPTICAL": coordinator},
+    ) as app, TestClient(app) as client:
+        new_task = _capture_native_fit_ap(client, coordinator, scope | {"requested_launch_id": cold.launch_id},
+                                          headers, "d" * 32, old_ac if with_mac_and_return else new_ac)
+    assert new_task != old_task
+    with cold.hold_site() as (held_site, _, __):
+        assert read_collection_raw_evidence(held_site, old_task) == local_evidence
+        assert json.loads(read_collection_raw_evidence(held_site, new_task)[2])["assignment_period"] == expected_period
+
+
 def test_selected_import_rejects_changed_file_identity_or_unenrolled_session(session):
     incoming=session.folder/"Other.json";incoming.write_bytes(session.incoming)
     review=session.command("preview-selected-static",path=str(incoming))

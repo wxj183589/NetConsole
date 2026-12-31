@@ -530,7 +530,7 @@ async function presentPersistentCatalog(
           const labels:Record<string,string>={organizations:'组织',devices:'设备',management_addresses:'管理地址',ports:'端口',
             fit_ap_ac:'AC/FIT-AP 关联',rail_segments:'区间',fit_ap_segments:'AP 区间关联',vehicles:'车辆',
             vehicle_device_address_assignments:'车辆设备地址关联',device_metadata:'设备档案'}
-          const changes:Record<string,string>={device_replacements:'设备替换',site_renames:'局点改名',fit_ap_ac_confirmations:'既有 AP 首次确认 AC',fit_ap_segment_confirmations:'既有 AP 首次确认区间',device_metadata_confirmations:'设备档案首次确认',device_metadata_updates:'设备档案更新',device_renames:'设备改名',unattended_plan_changes:'无人值守保存方案',device_retirements:'设备退役',organization_renames:'组织改名',organization_retirements:'组织退役'}
+          const changes:Record<string,string>={device_replacements:'设备替换',site_renames:'局点改名',fit_ap_ac_confirmations:'既有 AP 首次确认 AC',fit_ap_segment_confirmations:'既有 AP 首次确认区间',fit_ap_controller_reassignments:'FIT-AP 改派 AC',device_metadata_confirmations:'设备档案首次确认',device_metadata_updates:'设备档案更新',device_renames:'设备改名',unattended_plan_changes:'无人值守保存方案',device_retirements:'设备退役',organization_renames:'组织改名',organization_retirements:'组织退役'}
           const detail=Object.entries(result.preview.counts).map(([key,count])=>`${changes[key]??labels[key]}：${changes[key]?'变更':'新增'} ${count}`).join('\n')
           const review=result.preview.review??[]
           const changed=Object.entries(result.preview.counts).filter(([key])=>!!changes[key]).reduce((sum,[,n])=>sum+n,0)

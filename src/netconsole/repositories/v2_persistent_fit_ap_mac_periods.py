@@ -89,6 +89,9 @@ def _preflight(site, db, before_commit=None) -> None:
         before_commit(snapshot)
 
 
+FIT_AP_MAC_REASSIGNMENT_EVIDENCE = "Native Static FIT-AP controller reassignment"
+
+
 def close_fit_ap_mac_periods_for_lifecycle(
     db, *, fit_ap_id: int | None = None, retired_device_ids: tuple[int, ...] = (), at_ns: int | None = None,
 ) -> bool:
@@ -97,7 +100,7 @@ def close_fit_ap_mac_periods_for_lifecycle(
         return False
     changed_at = require_id(time_ns() if at_ns is None else at_ns)
     if fit_ap_id is not None:
-        scope, args, evidence = "fit_ap_id=?", (fit_ap_id,), "Native Static FIT-AP controller reassignment"
+        scope, args, evidence = "fit_ap_id=?", (fit_ap_id,), FIT_AP_MAC_REASSIGNMENT_EVIDENCE
     else:
         params = ",".join("?" for _ in retired_device_ids)
         scope = f"(fit_ap_id IN ({params}) OR ac_id IN ({params}))"

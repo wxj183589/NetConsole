@@ -229,10 +229,11 @@ def _export_command(message, *, destination, site_id, launch_id, capture, output
 class _SelectedStaticActions:
     """Main-only selected path and one-use review state for the enrolled product."""
 
-    def __init__(self, *, operator, receipt, capture, verify_owner, runtime=None):
+    def __init__(self, *, operator, receipt, capture, verify_owner, runtime=None, fit_ap_reassignment_guard=None):
         self.operator, self.receipt = operator, receipt
         self.capture, self.verify_owner = capture, verify_owner
         self.runtime = runtime
+        self.fit_ap_reassignment_guard = fit_ap_reassignment_guard
         self.preview = None
 
     @property
@@ -274,7 +275,8 @@ class _SelectedStaticActions:
                 if previous is None or previous[0]!=message["preview_id"] or previous[2]!=self.runtime.static_receipt:
                     raise PermissionError("confirmed upgrade preview missing or stale")
                 apply_selected_upgrade(previous[1],operator=self.operator,runtime=self.runtime,capture=self.capture,
-                    site_label_guard=lambda name:hold_other_site_labels(self.runtime,name))
+                    site_label_guard=lambda name:hold_other_site_labels(self.runtime,name),
+                    fit_ap_reassignment_guard=self.fit_ap_reassignment_guard)
                 result="imported"
                 # A site display-name upgrade used the same native writer
                 # and sibling proof as direct rename; notify only after commit.
@@ -1843,8 +1845,10 @@ def serve_from_parent(
                         selected_static.receipt = current
                     return True
 
+                optical = runtime_finite_owners.get("FIT_AP_OPTICAL")
                 selected_static = _SelectedStaticActions(
                     operator=operator, receipt=receipt, capture=capture, verify_owner=verify_selected_static_owner, runtime=runtime_admission,
+                    fit_ap_reassignment_guard=optical.hold_fit_ap_reassignment if optical is not None else None,
                 )
 
             capture_trackside_ap = getattr(app.state, "capture_trackside_ap_workbook", None)

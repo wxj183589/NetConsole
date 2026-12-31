@@ -505,14 +505,16 @@ test('schema-9 child protocol rejects mismatched sites and malformed import rece
   }
 })
 
-test('selected Static upgrade accepts exact vehicle address assignment counts', async context => {
+test('selected Static upgrade accepts vehicle address assignments and witnessed FIT-AP reassignments', async context => {
   await withStaticImportWire(context, vehiclePreview, async ({ launch, commands, emit, child }) => {
     const owned = await launch()
     const selected = owned.previewSelectedStaticUpgrade('D:\\Downloads\\Upgrade.json')
     const request = commands.at(-1)
     assert.equal(request.command, 'preview-selected-static-upgrade')
     const preview = { site_id: owned.siteId, base_snapshot_sha256: 'b'.repeat(64), target_snapshot_sha256: 'c'.repeat(64),
-      counts: { organizations: 1, vehicles: 1, devices: 1, management_addresses: 1, vehicle_device_address_assignments: 1 } }
+      counts: { organizations: 1, vehicles: 1, devices: 1, management_addresses: 1,
+        vehicle_device_address_assignments: 1, fit_ap_controller_reassignments: 1 },
+      review: [['fit_ap_controller_reassignments', 'AP / Old AC', 'New AC']] }
     emit({ event: 'static-upgrade-preview', request_id: request.request_id, status: 'preview',
       preview_id: request.request_id, preview })
     child.emit('exit', 0, null)

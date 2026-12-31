@@ -147,7 +147,7 @@ class SelectedStaticUpgrade:
 @contextmanager
 def _read_selected_upgrade(path,*,operator,runtime,capture):
     from netconsole.application.rail_transit.v2_static_catalog_upgrade import (
-        MAX_UPGRADE_BYTES,read_static_upgrade,compare_static_upgrade,
+        FIT_AP_CONTROLLER_REASSIGNMENTS,MAX_UPGRADE_BYTES,read_static_upgrade,compare_static_upgrade,
     )
     with _selected_parent(path,operator=operator,data_root=runtime.enrollment.root) as (parent,filename),ExitStack() as held:
         handle,identity=parent.api.open_checked(parent.canonical_root/filename,held,directory=False,read_control=True,snapshot_reader=True)
@@ -218,11 +218,15 @@ def _read_selected_upgrade(path,*,operator,runtime,capture):
             for row in snapshot.records.get(MR_RADIO_PLAN_TABLE, ()):
                 summary += f"；MR 射频 {row['radio']} {devices[row['device_id']]['name'][:24]} {row['role']} {row['address']}"
             return summary if len(summary)<=255 else summary[:254]+"…"
-        for key in ("device_replacements","unattended_plan_changes","site_renames","fit_ap_ac_confirmations","fit_ap_segment_confirmations","device_metadata_confirmations","device_metadata_updates","organization_renames","device_renames","device_retirements","organization_retirements"):
+        for key in ("device_replacements",FIT_AP_CONTROLLER_REASSIGNMENTS,"unattended_plan_changes","site_renames","fit_ap_ac_confirmations","fit_ap_segment_confirmations","device_metadata_confirmations","device_metadata_updates","organization_renames","device_renames","device_retirements","organization_retirements"):
             for after in delta.get(key,()):
                 if len(review)>=8:break
                 if key == "device_replacements":
                     item = (key, str(after["old_device_id"]), str(after["new_device_id"]))
+                elif key == FIT_AP_CONTROLLER_REASSIGNMENTS:
+                    ap = old_devices[after["fit_ap_id"]]["name"]
+                    previous_ac = old_devices[after["previous_ac_id"]]["name"]
+                    item = (key, f"{ap[:120]} / {previous_ac[:120]}", current_devices[after["ac_id"]]["name"])
                 elif key=="unattended_plan_changes":
                     item=(key,plan_summary(previous,old_devices),plan_summary(following,current_devices))
                 elif key=="site_renames":
@@ -257,8 +261,8 @@ def preview_selected_upgrade(path,*,operator,runtime,capture):
         return preview
 
 
-def apply_selected_upgrade(preview,*,operator,runtime,capture,site_label_guard=None):
-    from netconsole.application.rail_transit.v2_static_catalog_upgrade import apply_static_upgrade
+def apply_selected_upgrade(preview,*,operator,runtime,capture,site_label_guard=None,fit_ap_reassignment_guard=None):
+    from netconsole.application.rail_transit.v2_static_catalog_upgrade import FIT_AP_CONTROLLER_REASSIGNMENTS, apply_static_upgrade
     from netconsole.core.v2_unattended_plan_contract import DEDICATED_PLAN_TABLE, MR_RADIO_PLAN_TABLE
     if type(preview) is not SelectedStaticUpgrade:
         raise PermissionError("exact confirmed Static upgrade preview required")
@@ -266,11 +270,16 @@ def apply_selected_upgrade(preview,*,operator,runtime,capture,site_label_guard=N
         if confirmed!=preview:
             raise PermissionError("selected upgrade file or base changed after confirmation")
         plan_changed = any(key == "unattended_plan_changes" for key, _ in preview.counts)
+        reassigns_fit_ap = any(key == FIT_AP_CONTROLLER_REASSIGNMENTS for key, _ in preview.counts)
         records = json.loads(raw)["target"]["records"]
-        with runtime.metadata_writer().open(runtime=runtime) as session:
-            return session.mutate(lambda site:apply_static_upgrade(site,raw,expected_base=preview.base_snapshot_sha256,
-                site_label_guard=site_label_guard),managed_transfer=True,
+        with ExitStack() as held:
+            if reassigns_fit_ap and fit_ap_reassignment_guard is not None:
+                held.enter_context(fit_ap_reassignment_guard())
+            session = held.enter_context(runtime.metadata_writer().open(runtime=runtime))
+            return session.mutate(lambda site, **options:apply_static_upgrade(site,raw,expected_base=preview.base_snapshot_sha256,
+                site_label_guard=site_label_guard, **options),managed_transfer=True,
                 unattended_plan=plan_changed,
+                **({"fit_ap_controller_history": True} if reassigns_fit_ap else {}),
                 **({"unattended_ac_plan": True} if plan_changed and "unattended_plan_ac_targets" in records else {}),
                 **({"unattended_switch_plan": True} if plan_changed and "unattended_plan_switch_targets" in records else {}),
                 **({"unattended_dedicated_plan": True} if plan_changed and DEDICATED_PLAN_TABLE in records else {}),
