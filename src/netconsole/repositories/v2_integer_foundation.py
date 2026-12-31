@@ -3041,6 +3041,15 @@ def initialize_integer_site_from_snapshot(root: Path, site_id: int, data: bytes)
     return _create_new_site(IntegerSite(root, requested_id), snapshot=snapshot)
 
 
+def initialize_fit_ap_split_test_site(root: Path, site_id: int) -> Path:
+    """Build a fresh isolated site for Static/typed-store integration only."""
+    site_id = require_id(site_id)
+    folder = _scoped(root) / str(site_id)
+    folder.mkdir()
+    _build_integer_site(folder, site_id, include_heartbeat_test_history=True, split_fit_ap_static=True)
+    return folder
+
+
 def _create_new_site(site: IntegerSite, *, snapshot: StaticSnapshotPreflight | None = None) -> IntegerSite:
     folder = site.directory
     folder.mkdir()
@@ -3054,12 +3063,14 @@ def _build_integer_site(
     include_formal_syslog: bool = False, include_formal_heartbeat: bool = False,
     include_formal_ac_mesh: bool = False, include_formal_mr_mesh: bool = False,
     include_formal_mr_switch_history: bool = False, include_formal_mr_channel_busy: bool = False,
-    include_formal_mr_radio_statistics: bool = False,
+    include_formal_mr_radio_statistics: bool = False, split_fit_ap_static: bool = False,
 ) -> None:
     """Build one already-admitted directory with the canonical V2 foundation."""
     site_id = require_id(site_id)
     if not isinstance(folder, Path) or not folder.is_dir():
         raise ValueError("integer site build directory must already exist")
+    if split_fit_ap_static and (not include_heartbeat_test_history or snapshot is not None or any(folder.iterdir())):
+        raise ValueError("FIT-AP split requires a fresh isolated TEST site without a snapshot")
     if (include_formal_quick_ping or include_formal_syslog or include_formal_heartbeat or include_formal_ac_mesh or include_formal_mr_mesh or include_formal_mr_switch_history or include_formal_mr_radio_statistics) and (
         include_heartbeat_test_history or any(folder.iterdir())
     ):
@@ -3071,6 +3082,12 @@ def _build_integer_site(
         if folder.name != str(site_id) or safe_path(folder) != folder:
             raise ValueError("Heartbeat TEST History requires the canonical isolated integer site")
     for domain, schema in _STORES.items():
+        version = _SCHEMA_VERSION
+        if domain == "static" and split_fit_ap_static:
+            from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_STATIC_VERSION, split_fit_ap_static_schema
+
+            schema = split_fit_ap_static_schema(schema)
+            version = FIT_AP_SPLIT_STATIC_VERSION
         if include_formal_mr_channel_busy:
             schema = schema.replace(_DEVICE_DIAGNOSTIC_QUICK_PING_ADMISSION_DDL, _DEVICE_DIAGNOSTIC_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL).replace(
                 _DEVICE_DIAGNOSTIC_QUICK_PING_HISTORY_INDEX_DDL, _DEVICE_DIAGNOSTIC_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL,
@@ -3096,7 +3113,7 @@ def _build_integer_site(
                 "CREATE TABLE site_meta(site_id INTEGER NOT NULL CHECK(site_id > 0), "
                 "domain TEXT NOT NULL, version INTEGER NOT NULL) STRICT;" + schema,
             )
-            connection.execute("INSERT INTO site_meta VALUES (?, ?, ?)", (site_id, domain, _SCHEMA_VERSION))
+            connection.execute("INSERT INTO site_meta VALUES (?, ?, ?)", (site_id, domain, version))
             if domain == "tasks" and not include_heartbeat_test_history:
                 from netconsole.repositories.v2_product_export_tasks import _check_product_export_tasks_schema
                 _check_product_export_tasks_schema(connection, create=True)
