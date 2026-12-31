@@ -1,4 +1,4 @@
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -104,6 +104,84 @@ def _build(staging, runtime, **changes):
                                                                 should_cancel=selection.get("should_cancel"))
     finally:
         source.unlink()
+
+
+@pytest.mark.parametrize("changed", ["device_id", "address_id", "role", "effective_from", "effective_until"])
+def test_cross_source_snapshot_rejects_changed_admitted_assignment(monkeypatch, tmp_path, runtime, changed):
+    from netconsole.backend import v2_cross_source_vehicle_quality as composite
+
+    expected = dict(device_id=21, address_id=23, role="PRIMARY",
+                    effective_from=EFFECTIVE_FROM, effective_until=EFFECTIVE_UNTIL)
+    expected[changed] = {"device_id": 99, "address_id": 99, "role": "BACKUP",
+                         "effective_from": START, "effective_until": BEFORE}[changed]
+    reads = []
+    monkeypatch.setattr(runtime, "hold_local_source", lambda site: nullcontext(
+        reads.append(site) or SimpleNamespace(source_id=1, generation_id=2)), raising=False)
+    for reader in ("_mr_events", "_probe_events", "_online_events"):
+        monkeypatch.setattr(composite, reader, lambda *args, **kwargs: [])
+    monkeypatch.setattr(composite, "_syslog_events", lambda *args, **kwargs: ([], []))
+    output = tmp_path / "cross-source.json"
+    with pytest.raises(ValueError, match="车辆地址分配已变化"):
+        report.prepare_vehicle_quality_snapshot(
+            runtime, output, vehicle_id=11, assignment_id=17, kind="CROSS_SOURCE",
+            received_from=START, received_before=BEFORE, expected_assignment=expected,
+        )
+    assert not output.exists() and not reads
+
+
+@pytest.mark.parametrize("source", ["MR", "QUICK_PING", "ONLINE_MR", "SYSLOG"])
+@pytest.mark.parametrize("reader_fails", [False, True])
+def test_cross_source_snapshot_aborts_assignment_drift_during_source_read(
+    monkeypatch, tmp_path, runtime, source, reader_fails,
+):
+    from netconsole.backend import v2_cross_source_vehicle_quality as composite
+
+    expected = dict(device_id=21, address_id=23, role="PRIMARY",
+                    effective_from=EFFECTIVE_FROM, effective_until=EFFECTIVE_UNTIL)
+    monkeypatch.setattr(runtime, "hold_local_source", lambda site: nullcontext(
+        SimpleNamespace(source_id=1, generation_id=2)), raising=False)
+    for reader in ("_mr_events", "_probe_events", "_online_events"):
+        monkeypatch.setattr(composite, reader, lambda *args, **kwargs: [])
+    monkeypatch.setattr(composite, "_syslog_events", lambda *args, **kwargs: ([], []))
+
+    def drift(*args, **kwargs):
+        assert not runtime.site._transaction_gate._is_owned()
+        with closing(connect(runtime.site.directory / "static.sqlite3")) as db, db:
+            db.execute("UPDATE vehicle_device_address_assignments SET effective_until=? WHERE assignment_id=17", (BEFORE,))
+        if reader_fails:
+            raise ValueError("source failed after assignment changed")
+        return ([], []) if source == "SYSLOG" else []
+
+    reader = {"MR": "_mr_events", "QUICK_PING": "_probe_events",
+              "ONLINE_MR": "_online_events", "SYSLOG": "_syslog_events"}[source]
+    monkeypatch.setattr(composite, reader, drift)
+    output = tmp_path / "cross-source.json"
+    with pytest.raises(ValueError, match="车辆地址分配已变化"):
+        report.prepare_vehicle_quality_snapshot(
+            runtime, output, vehicle_id=11, assignment_id=17, kind="CROSS_SOURCE",
+            received_from=START, received_before=BEFORE, expected_assignment=expected,
+        )
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("with_expected", [False, True])
+def test_cross_source_snapshot_preserves_matching_and_internal_calls(monkeypatch, tmp_path, runtime, with_expected):
+    from netconsole.backend import v2_cross_source_vehicle_quality as composite
+
+    expected = dict(device_id=21, address_id=23, role="PRIMARY",
+                    effective_from=EFFECTIVE_FROM, effective_until=EFFECTIVE_UNTIL)
+    monkeypatch.setattr(runtime, "hold_local_source", lambda site: nullcontext(
+        SimpleNamespace(source_id=1, generation_id=2)), raising=False)
+    for reader in ("_mr_events", "_probe_events", "_online_events"):
+        monkeypatch.setattr(composite, reader, lambda *args, **kwargs: [])
+    monkeypatch.setattr(composite, "_syslog_events", lambda *args, **kwargs: ([], []))
+    output = tmp_path / "cross-source.json"
+    digest = report.prepare_vehicle_quality_snapshot(
+        runtime, output, vehicle_id=11, assignment_id=17, kind="CROSS_SOURCE",
+        received_from=START, received_before=BEFORE, expected_assignment=expected if with_expected else None,
+    )
+    assert sha256(output.read_bytes()).hexdigest() == digest
+    assert json.loads(output.read_bytes())["selection"]["assignment_id"] == 17
 
 
 def test_report_freezes_scope_before_raw_reads_and_covers_more_than_one_history_page(monkeypatch, tmp_path, runtime):
@@ -337,6 +415,50 @@ def test_native_heartbeat_report_reads_original_committed_task_and_raw(monkeypat
         assert (detail["O2"].value, detail["P2"].value, detail["Q2"].value, detail["R2"].value, detail["S2"].value) == (
             str(task), str(run), "1", None, digest,
         )
+
+
+def test_cross_source_export_assignment_drift_fails_before_worker_publication(monkeypatch, tmp_path, enrolled):  # noqa: F811
+    from netconsole.backend import v2_cross_source_vehicle_quality as composite
+    from netconsole.backend import v2_vehicle_quality_exports as exports
+
+    runtime, leaf, *_ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    _seed_assignments(leaf, device_id=11, address_id=22, role="BACKUP")
+    token = "a" * 32
+    scope = {"site_id": str(runtime.enrollment.site_id), "requested_launch_id": runtime.launch_id}
+    headers = {"x-netconsole-session": token}
+    payload = dict(vehicle_id="11", assignment_id="17", device_id="11", address_id="22", role="BACKUP",
+                   effective_from=EFFECTIVE_FROM, effective_until=EFFECTIVE_UNTIL, kind="CROSS_SOURCE",
+                   received_from=START, received_before=BEFORE, request_key="6" * 32)
+    workers = []
+    monkeypatch.setattr(exports, "_run_worker", lambda *args: workers.append(args))
+    monkeypatch.setattr(composite, "_mr_events", lambda *args, **kwargs: [])
+
+    def changed_source(*args, **kwargs):
+        with closing(connect(leaf / "static.sqlite3")) as db, db:
+            db.execute("UPDATE vehicle_device_address_assignments SET effective_until=? WHERE assignment_id=17", (BEFORE,))
+        return []
+
+    monkeypatch.setattr(composite, "_probe_events", changed_source)
+    route = "/api/v2/integer/vehicle-quality/exports"
+    with catalog.open_v2_persistent_catalog(runtime.enrollment, session_token=token, launch_id=runtime.launch_id,
+            runtime_admission=runtime, live_static_enrollment=runtime.live_static_enrollment) as app, TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",
+                          params={"site_id": scope["site_id"], "launch_id": runtime.launch_id}, headers=headers,
+                          json={"device_id": "11", "address_id": "22"}).status_code == 200
+        admitted = client.post(route, params=scope, headers=headers, json=payload)
+        assert admitted.status_code == 202, admitted.text
+        task_id = admitted.json()["task_id"]
+        deadline = monotonic() + 10
+        while monotonic() < deadline:
+            observed = client.get(f"{route}/{task_id}", params=scope, headers=headers)
+            assert observed.status_code == 200, observed.text
+            task = observed.json()
+            if task["status"] not in {"ADMITTED", "RUNNING"}:
+                break
+            sleep(0.01)
+        assert task["status"] == "FAILED" and task["artifact_download"] is None
+    assert workers == []
+    assert not list((leaf / "artifacts" / "vehicle-quality").iterdir())
 
 
 def test_native_vehicle_export_publishes_exact_artifact_and_resolves_it_after_restart(monkeypatch, tmp_path, enrolled):  # noqa: F811
