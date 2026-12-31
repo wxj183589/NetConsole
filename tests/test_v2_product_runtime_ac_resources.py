@@ -1071,10 +1071,17 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
     assert owner.shutdown_drained
 
 
-@pytest.mark.parametrize("durable_raw", [False, True])
-@pytest.mark.parametrize("exact_stop", [False, True], ids=["recover", "task-stop"])
-def test_ac_resource_http_recover_repairs_missing_close_index(ordinary, monkeypatch, durable_raw, exact_stop):
+@pytest.mark.parametrize(("exact_stop", "durable_raw", "race"), [
+    pytest.param(False, False, False, id="recover-False"),
+    pytest.param(False, True, False, id="recover-True"),
+    pytest.param(True, False, False, id="task-stop-False"),
+    pytest.param(True, True, False, id="task-stop-True"),
+    pytest.param(True, True, True, id="task-stop-races-recover"),
+])
+def test_ac_resource_http_recover_repairs_missing_close_index(ordinary, monkeypatch, durable_raw, exact_stop, race):  # noqa: F811
+    from concurrent.futures import ThreadPoolExecutor
     from hashlib import sha256
+    from netconsole.backend import v2_product_runtime_ssh_drain as drain
     from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
 
     site, runtime = ordinary.site, ordinary.runtime
@@ -1103,11 +1110,8 @@ def test_ac_resource_http_recover_repairs_missing_close_index(ordinary, monkeypa
     owner = ProductRuntimeAcResourceCoordinator(runtime, "AC_FIT_AP_RESOURCES", budget=budget,
         sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
     request = "b" * 32
-    scope = owner.prepare(device, address, request)
-    owner.provide(request, scope, 22, "fixture", "synthetic")
-    parked = owner.exact_dispatch_owner(device, address, request)
-    admitted = parked._drain_admission()
-    directory = site.directory / "raw" / "ac_fit_ap_resources" / f"session-{admitted.session_id}"
+    previous_request = "c" * 32
+    capture_previous = race
     dynamic = (site.directory / "dynamic.sqlite3").read_bytes()
     commands, exits = [], []
     confirmed = Event()
@@ -1127,7 +1131,9 @@ def test_ac_resource_http_recover_repairs_missing_close_index(ordinary, monkeypa
         def delayed_close(slot, *, credential_provider, **_kwargs):
             assert credential_provider(slot).slot == slot
             if durable_raw:
-                yield SimpleNamespace(host="192.0.2.81", send_command_timing=send)
+                yield SimpleNamespace(host=slot.capture.approved_address, send_command_timing=send)
+            if capture_previous:
+                return
             blocker.execute("BEGIN IMMEDIATE")
             raise HostFitApSshCloseUnconfirmed("synthetic close pending", probe)
 
@@ -1141,6 +1147,25 @@ def test_ac_resource_http_recover_repairs_missing_close_index(ordinary, monkeypa
             query = {"site_id": str(site.site_id), "requested_launch_id": ordinary.launch,
                      "ac_id": str(device), "address_id": str(address)}
             headers = {DESKTOP_SESSION_HEADER: "d" * 32, "x-netconsole-ac-resource-request": request}
+
+            if race:
+                # Publish a real observation before this task's failing capture.
+                prior_scope = owner.prepare(device, address, previous_request)
+                owner.provide(previous_request, prior_scope, 22, "fixture", "synthetic")
+                prior = client.post(base, params=query,
+                                    headers=headers | {"x-netconsole-ac-resource-request": previous_request})
+                assert prior.status_code == 200 and prior.json()["status"] == "observed", prior.text
+                with runtime.hold_site() as (view, _, __):
+                    assert read_fit_ap_resource_current(view, ac_id=device, address_id=address)
+                dynamic = (site.directory / "dynamic.sqlite3").read_bytes()
+                capture_previous = False
+                commands.clear()
+
+            scope = owner.prepare(device, address, request)
+            owner.provide(request, scope, 22, "fixture", "synthetic")
+            parked = owner.exact_dispatch_owner(device, address, request)
+            admitted = parked._drain_admission()
+            directory = site.directory / "raw" / "ac_fit_ap_resources" / f"session-{admitted.session_id}"
 
             def settle():
                 if not exact_stop:
@@ -1227,7 +1252,38 @@ def test_ac_resource_http_recover_repairs_missing_close_index(ordinary, monkeypa
                                               unrelated, owner_token=sibling_owner)
                 try:
                     assert sibling is not None and sibling_started.wait(5)
-                    recovered = settle()
+                    if race:
+                        terminal_entered, terminal_release = Event(), Event()
+                        settlements = []
+                        confirm_drain = drain.confirm_collection_drain
+
+                        def count_terminal(view, item, **kwargs):
+                            assert item == admitted
+                            terminal_entered.set()
+                            if not terminal_release.wait(10):
+                                raise TimeoutError("fixture terminal gate not released")
+                            result = confirm_drain(view, item, **kwargs)
+                            settlements.append(item.task_id)
+                            return result
+
+                        monkeypatch.setattr(drain, "confirm_collection_drain", count_terminal)
+                        with ThreadPoolExecutor(max_workers=2) as pool:
+                            first = pool.submit(settle)
+                            try:
+                                assert terminal_entered.wait(5)
+                                second = pool.submit(client.post, base + "/recover", params=query, headers=headers)
+                                pending = second.result(timeout=5)
+                                assert pending.status_code == 200 and pending.json()["status"] == "unconfirmed", pending.text
+                                assert not settlements and scheduler.owns_parked_device(key, parked)
+                                with runtime.hold_site() as (view, _, __):
+                                    assert collection_tasks.read_collection_task(view, admitted.task_id).state == "DRAIN_UNCONFIRMED"
+                                assert scheduler.owns_job("fixture-unrelated", sibling_owner)
+                            finally:
+                                terminal_release.set()
+                            recovered = first.result(timeout=5)
+                        assert settlements == [admitted.task_id]
+                    else:
+                        recovered = settle()
                     assert scheduler.owns_job("fixture-unrelated", sibling_owner)
                 finally:
                     sibling_release.set()
@@ -1237,6 +1293,8 @@ def test_ac_resource_http_recover_repairs_missing_close_index(ordinary, monkeypa
             key_name, expected = ("drain", "DRAINED") if exact_stop else ("status", "drained")
             assert recovered.status_code == 200 and recovered.json()[key_name] == expected, recovered.text
             assert settle().json() == recovered.json()
+            if race:
+                assert settlements == [admitted.task_id]
             assert exits == [False, True]
             assert commands == (list(capture.AC_RESOURCE_CAPTURE_COMMANDS) if durable_raw else [])
             assert not scheduler.owns_parked_device(key, parked) and runtime.collector_guard_drained
