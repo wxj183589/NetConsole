@@ -7,7 +7,6 @@ from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
 import json
-import sqlite3
 
 from netconsole.core.v2_collection_targets import (
     DeviceExecutionTarget, FitApObservationSubject, require_ac_observation_subject,
@@ -183,17 +182,10 @@ def require_current_subject(site, admission, subject):
     require_ac_observation_subject(execution, subject)
     if admission.operation != "AC_FIT_AP_RESOURCES":
         raise ValueError("AP observation subjects require an actual AC inventory execution")
-    # This candidate supports only A192's explicit fresh-site Static version.
-    # The caller still owns the admitted site/gate; no native root authority is issued here.
-    from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_STATIC_VERSION
-    from netconsole.repositories.v2_persistent_catalog import _no_live_journals
+    from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_SITE_VERSION
 
-    path = site.directory / "static.sqlite3"
-    _no_live_journals(path)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        if db.execute("SELECT site_id,domain,version FROM site_meta").fetchall() != [
-            (site.site_id, "static", FIT_AP_SPLIT_STATIC_VERSION),
-        ]:
+    with closing(site._open("static")) as db:
+        if site.site_schema != FIT_AP_SPLIT_SITE_VERSION:
             raise ValueError("FIT-AP subject requires the exact split Static site")
         row = db.execute(
             "SELECT ap.ac_id,ap.retired,ac.kind,ac.retired FROM fit_ap_devices ap "
