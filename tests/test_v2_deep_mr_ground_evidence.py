@@ -1,6 +1,7 @@
 """Synthetic Core adapter tests with no production reader registered."""
 
 from dataclasses import replace
+from sqlite3 import OperationalError
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -44,7 +45,10 @@ class TestDeepMrGroundEvidence(TestCase):
         self.assertEqual(result.expires_ns, 50)
 
     def test_unavailable_source_fails_closed(self):
-        for reader in (None, Mock(return_value=None), Mock(side_effect=OSError("unavailable"))):
+        for reader in (
+            None, Mock(return_value=None), Mock(side_effect=OSError("unavailable")),
+            Mock(side_effect=OperationalError("database is locked")),
+        ):
             with self.subTest(reader=reader):
                 self.assertIs(self.read(reader).state, DeepMrQualificationState.UNKNOWN)
 

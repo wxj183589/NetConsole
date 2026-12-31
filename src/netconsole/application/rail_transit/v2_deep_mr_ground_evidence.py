@@ -7,6 +7,7 @@ DTOs. No production source, authorization, history or READY is provided here.
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from sqlite3 import DatabaseError
 from typing import Protocol
 
 from netconsole.application.rail_transit.v2_deep_mr_eligibility import (
@@ -56,8 +57,11 @@ class DeepMrGroundSnapshotReader(Protocol):
         Use the owner's monotonic clock for capture and observation times.
         Read at most limit rows without pagination, deduplication or silently
         trimming the qualification window. Derive high-water independently of
-        returned rows. Mark loss, truncation or an unproven window incomplete.
-        Never substitute history, replay or client input for native observations.
+        returned rows. Overflow must be detectable; report loss, truncation,
+        timeout or an unproven window as incomplete or unavailable. The owner
+        must consume eligible evidence atomically in the same live scope and
+        advance its replay floor; this reader does not consume it. Never
+        substitute history, replay or client input for native observations.
         """
         ...
 
@@ -76,7 +80,7 @@ def read_deep_mr_ground_eligibility(
             return unknown
         snapshot = read_snapshot(context.scope, limit=context.max_observations + 1)
         now_ns = monotonic_ns()
-    except (OSError, RuntimeError, ValueError):
+    except (DatabaseError, OSError, RuntimeError, ValueError):
         return unknown
     if (type(now_ns) is not int or now_ns < started_ns or type(snapshot) is not DeepMrGroundSnapshot
             or type(snapshot.captured_ns) is not int or not started_ns <= snapshot.captured_ns <= now_ns
