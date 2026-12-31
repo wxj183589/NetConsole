@@ -351,7 +351,8 @@ def test_native_trackside_excel_create_new_preserves_original(inventory, control
         assert list(destination.iterdir()) == [target]
     workbook = load_workbook(target, data_only=True)
     try:
-        assert workbook["轨旁AP业务"].max_column == 13
+        assert workbook["轨旁AP业务"].max_column == 14
+        assert workbook["轨旁AP业务"].cell(1, 14).value == "光衰异常"
         assert workbook["轨旁AP业务"].max_row == result.row_count + 1
     finally:
         workbook.close()
