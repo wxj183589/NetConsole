@@ -50,7 +50,7 @@ def test_typed_same_number_subject_persists_atomically_and_cold_reads_original_a
     bind_collection_fit_ap_subject(view, admission, subject)
     transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
     transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
-    payload = b'{"display wlan ap all":"synthetic AP row"}'
+    payload = b'{"display wlan ap all":"AP-01 1 R/M WA SN-01"}'
     locator = f"ac_fit_ap_resources/session-{admission.session_id}/1.raw"
     path = folder / "raw" / locator
     path.parent.mkdir(parents=True)
@@ -59,6 +59,10 @@ def test_typed_same_number_subject_persists_atomically_and_cold_reads_original_a
                 "raw_sha256": sha256(payload).hexdigest(), "capture": {"site_id": 1, "source_id": 1,
                 "generation_id": 1, "ac_id": ac, "address_id": address, "role": "PRIMARY"},
                 "fit_ap_subjects": [asdict(subject)]}
+    from netconsole.application.rail_transit.v2_fit_ap_observation_rows import original_inventory_rows
+
+    metadata["observation_locations"] = [{"observation_kind": "INVENTORY", "observation_ordinal": 1,
+                                          **original_inventory_rows(payload)["INVENTORY", 1]}]
 
     def seal(value):
         receipt = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
@@ -75,6 +79,8 @@ def test_typed_same_number_subject_persists_atomically_and_cold_reads_original_a
         metadata | {"fit_ap_subjects": [asdict(replace(subject, ac_id=other_ac))]},
         metadata | {"capture": metadata["capture"] | {"ac_id": other_ac}},
         metadata | {"raw_sha256": "0" * 64},
+        {key: value for key, value in metadata.items() if key != "observation_locations"},
+        metadata | {"observation_locations": [metadata["observation_locations"][0] | {"line_sha256": "0" * 64}]},
     ):
         wrong = seal(changed)
         with pytest.raises(ValueError):
