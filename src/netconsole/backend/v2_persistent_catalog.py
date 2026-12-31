@@ -1351,6 +1351,9 @@ def open_v2_persistent_catalog(
         )
         install_persistent_fit_ap_resources_route(app, site, launch_id, owner=ac_resource_owner,
                                                   runtime_owner=runtime_ac_resources, runtime=runtime_admission)
+        from netconsole.backend.v2_persistent_fit_ap_catalog import install_persistent_fit_ap_catalog_routes
+
+        install_persistent_fit_ap_catalog_routes(app, site, launch_id, runtime=runtime_admission)
         install_persistent_ac_resource_route(app, site, launch_id, owner=ac_resource_owner, scheduler=collection_scheduler, runtime_owner=runtime_ac_resources)
         install_persistent_switch_lldp_route(app, site, launch_id, owner=switch_lldp_owner, scheduler=collection_scheduler,
                                              runtime_owner=runtime_switch_lldp,
