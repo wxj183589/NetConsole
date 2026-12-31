@@ -1,0 +1,8 @@
+6cced424b17f0dc4e0c0297f3d0329dd50645ad3dbc4c84abf6fbcb2c7cd64e5  dot/reports/COLLECTION-ENGINE-10-MATRIX.md
+a3d364da0465eccca9d7774b1a432fa5005a4b49af8f9c357291bbc4f6d6f0b8  dot/reports/F200-REAL-RAW-REPLAY.md
+900d1239a95f8a6a234195a91ff5b94ca746ddd4584b0ef487f5b6e5c288d0fd  dot/reports/FOURDB-PRODUCT-CLOSURE.md
+9f016e63cb368a61132e942ebc0135a075a482247bcc328cdc07dc3741e08ceb  dot/reports/P0-P1-IMPLEMENTATION-ORDER.md
+4283e4daf616a238d8da5adf82baea3b2419210e903df6a1aaa2301ff5b79929  dot/reports/VERIFICATION-RECEIPT.md
+4f989eddd47e796403ac7299efd1809cc5a6f11c771a4c0ffa1283220490f42c  dot/reports/W313-MAINLINE-CONVERGENCE.md
+
+# SHA-256 for the six report documents; this sums file intentionally excludes itself.
