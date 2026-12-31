@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from netconsole.application.rail_transit.v2_fit_ap_wireless import read_fit_ap_wireless
+from test_v2_fit_ap_current_observation import current_site  # noqa: F401
 
 
 @pytest.fixture
@@ -104,3 +105,55 @@ def test_observation_same_number_or_wrong_scope_never_leaks(wireless, field, val
     observed[field] = value
     with pytest.raises(PermissionError, match="typed target"):
         read_fit_ap_wireless(site, ac_id=1, fit_ap_id=1, read_observations=lambda *a, **k: observed, **readers)
+
+
+def test_actual_current_adapter_preserves_members_and_original_inventory(current_site):  # noqa: F811
+    from contextlib import closing
+    import sqlite3
+
+    from netconsole.application.rail_transit.v2_fit_ap_wireless import read_current_fit_ap_wireless
+
+    folder, site, root, query, _ = current_site
+    with closing(sqlite3.connect(folder / "static.sqlite3")) as db, db:
+        db.execute("INSERT INTO fit_ap_radios VALUES (1,1)")
+        db.execute("INSERT INTO fit_ap_wlans VALUES (1,7)")
+    before = {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+    result = read_current_fit_ap_wireless(site, root, **query)
+    assert result["fit_ap_id"] == result["ac_id"] == 1
+    assert result["radios"] == [{"radio_id": 1, "observation": None}]
+    assert result["wlans"] == [{"wlan_id": 7, "observation": None}]
+    assert result["observations_status"] == "owner_verified"
+    evidence = result["observations"]["evidence"]
+    assert evidence["task_id"] == query["expected_task_id"]
+    assert evidence["receipt_sha256"] == query["expected_receipt_sha256"]
+    assert result["observations"]["inventory"]["state_raw"]
+    assert {p: p.read_bytes() for p in before} == before
+
+
+@pytest.mark.parametrize("fault", ["wrong_ac", "stale", "raw_changed", "reassigned", "missing_subject",
+                                  "failed", "missing_row"])
+def test_actual_current_adapter_rejects_unverified_scope_without_writes(current_site, fault):  # noqa: F811
+    from contextlib import closing
+    import sqlite3
+
+    from netconsole.application.rail_transit.v2_fit_ap_wireless import read_current_fit_ap_wireless
+
+    folder, site, root, query, path = current_site
+    if fault == "wrong_ac":
+        query = query | {"ac_id": 2}
+    elif fault == "stale":
+        query = query | {"expected_task_id": 999}
+    elif fault == "raw_changed":
+        path.write_bytes(path.read_bytes() + b" ")
+    else:
+        domain = "static" if fault == "reassigned" else "dynamic" if fault == "missing_row" else "history"
+        with closing(sqlite3.connect(folder / f"{domain}.sqlite3")) as db, db:
+            sql = {"reassigned": "UPDATE fit_ap_devices SET ac_id=2 WHERE fit_ap_id=1",
+                   "missing_subject": "DELETE FROM collection_fit_ap_subjects",
+                   "failed": "UPDATE collection_history_index SET outcome='FAILED'",
+                   "missing_row": "UPDATE fit_ap_resource_current SET resources_json='[]'"}
+            db.execute(sql[fault])
+    before = {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+    with pytest.raises((LookupError, PermissionError, ValueError)):
+        read_current_fit_ap_wireless(site, root, **query)
+    assert {p: p.read_bytes() for p in before} == before
