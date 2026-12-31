@@ -108,8 +108,10 @@ def _register(runtime, selection):
             identity = json.dumps((replaces.mac, replaces.serial)).encode("ascii")
             proof = urlsafe_b64encode(sha256(identity).digest()).decode("ascii").rstrip("=")
             reference += f" replaces={replaces.device_id}/{replaces.address_id}/{proof}"
+        predecessor = None if replaces is None else replaces.device_id
         registered = read_discovered_fit_ap_registration(site, **arguments,
-                                                          expected_reference=reference if replaces else None)
+                                                          expected_reference=reference if replaces else None,
+                                                          expected_predecessor=predecessor, allow_legacy_replay=True)
         if registered is not None:
             return _registration_result("already_registered", registered)
 
@@ -124,10 +126,12 @@ def _register(runtime, selection):
             lambda site, **options: register_discovered_fit_ap(site, **arguments, evidence_reference=reference,
                                                                 observed_at_ns=stamp, replacement=replacement, **options),
             fit_ap_controller_history=True, fit_ap_mac_periods=True, device_metadata=True,
+            fit_ap_discovery_replacement=replacement is not None,
         )
 
     with runtime.hold_site() as (site, _, __):
-        registered = read_discovered_fit_ap_registration(site, **arguments, expected_reference=reference)
+        registered = read_discovered_fit_ap_registration(site, **arguments, expected_reference=reference,
+                                                          expected_predecessor=predecessor)
     if registered is None or registered[0] != created:
         raise BatchScopeChanged("FIT-AP 登记结果尚未确认，请刷新设备档案核对")
     return _registration_result("registered", registered)

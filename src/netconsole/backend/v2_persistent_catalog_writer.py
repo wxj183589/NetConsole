@@ -385,6 +385,7 @@ class PersistentCatalogWriteSession:
         device_replacement=False, recover_replacement=False, fit_ap_segment_periods=False, management_address_periods=False,
         fit_ap_point_metadata=False, vehicle_operating_scope=False, device_organization_periods=False,
         fit_ap_controller_history=False, fit_ap_mac_periods=False, management_address_role_swaps=False,
+        fit_ap_discovery_replacement=False,
     ):
         """Run one DB transaction and publish its generation under one native gate."""
         if (not callable(operation) or any(type(flag) is not bool for flag in (
@@ -394,10 +395,12 @@ class PersistentCatalogWriteSession:
                 fit_ap_segment_periods,
                 management_address_periods, fit_ap_point_metadata, vehicle_operating_scope, device_organization_periods,
                 fit_ap_controller_history, fit_ap_mac_periods, management_address_role_swaps,
+                fit_ap_discovery_replacement,
         ))
                 or (unattended_ac_plan or unattended_switch_plan or unattended_dedicated_plan
                     or unattended_plan_generation or unattended_radio_plan) and not unattended_plan
                 or recover_replacement and not device_replacement or fit_ap_mac_periods and device_replacement
+                or fit_ap_discovery_replacement and not (fit_ap_controller_history and fit_ap_mac_periods and device_metadata)
                 or management_address_role_swaps and (device_replacement or fit_ap_mac_periods or management_address_periods)):
             raise TypeError("persistent Catalog mutation requires a callable and exact metadata intent")
         with self._lock:
@@ -459,7 +462,7 @@ class PersistentCatalogWriteSession:
                     self._backup_before_device_metadata(marker_raw,receipt_raw,extension="organization-retirement")
                 elif device_metadata and not metadata_before:
                     self._backup_before_device_metadata(marker_raw,receipt_raw)
-                if device_replacement and not replacement_before:
+                if (device_replacement or fit_ap_discovery_replacement) and not replacement_before:
                     self._backup_before_device_metadata(marker_raw, receipt_raw, extension="device-replacement")
                 committed = False
                 segment_period_schema_approved = False
@@ -597,7 +600,9 @@ class PersistentCatalogWriteSession:
                         controller_history_after = fit_ap_controller_history_schema_present(db)
                         mac_periods_after = fit_ap_mac_period_schema_present(db)
                     if (replacement_before and not replacement_after
-                            or not replacement_before and replacement_after and not device_replacement):
+                            or fit_ap_discovery_replacement and not replacement_after
+                            or not replacement_before and replacement_after
+                            and not (device_replacement or fit_ap_discovery_replacement)):
                         raise PermissionError("unapproved Static device replacement extension change")
                     if segment_periods_before != segment_periods_after and (not segment_periods_after or not segment_period_schema_approved):
                         raise PermissionError("unapproved Static FIT-AP segment period extension change")
