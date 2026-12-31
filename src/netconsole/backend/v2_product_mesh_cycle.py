@@ -163,7 +163,9 @@ class ProductMeshCycle:
             if not self._deep_ground_live(context.scope):
                 return unknown
             if cursor is not None:
-                current, _ = cursor
+                current, _, owned_session = cursor
+                if owned_session is not session:
+                    return unknown
                 context = replace(context, last_consumed_sequence=current.last_consumed_sequence)
                 if current != context:
                     return unknown
@@ -187,7 +189,9 @@ class ProductMeshCycle:
             now = monotonic_ns()
             if not read_time <= now < result.expires_ns:
                 return unknown
-            self._deep_ground_cursor = replace(context, last_consumed_sequence=result.evidence.sequence), now
+            self._deep_ground_cursor = (
+                replace(context, last_consumed_sequence=result.evidence.sequence), now, session,
+            )
             return result
 
     def _deep_ground_live(self, scope):
@@ -212,13 +216,14 @@ class ProductMeshCycle:
     def _begin(self,cycle_id,target,period,token,online_session,group_stop):
         if self._deep_ground_cursor is not None:
             scope = self._deep_ground_cursor[0].scope
-            previous = self._online_session
+            previous = self._deep_ground_cursor[2]
             if (type(previous) is OnlineMrSession and type(online_session) is OnlineMrSession
                     and (previous.site_id, previous.launch_id, previous.online_session_id) == (
                         scope.site_id, scope.launch_id, scope.online_session_id,
                     )
                     and previous.state in {"STOPPED", "PARTIAL", "FAILED", "ROUND_LIMIT"}
-                    and previous.closed_at_ns is not None and online_session.state == "RUNNING"
+                    and previous.closed_at_ns is not None
+                    and online_session.state == "RUNNING" and online_session.closed_at_ns is None
                     and (online_session.site_id, online_session.launch_id) == (scope.site_id, scope.launch_id)
                     and online_session.online_session_id > scope.online_session_id):
                 self._deep_ground_cursor = None
@@ -289,11 +294,19 @@ class ProductMeshCycle:
             )
 
     def _finish_online_session(self,state):
-        if self._online_session is not None:
+        original = self._online_session
+        if original is not None:
             with self.runtime.hold_site() as (site, _, __):
-                self._online_session=finish_online_mr_session(
-                    site,self._online_session,launch_id=self.runtime.launch_id,state=state.upper(),
+                self._online_session = finished = finish_online_mr_session(
+                    site, original, launch_id=self.runtime.launch_id, state=state.upper(),
                 )
+            cursor = self._deep_ground_cursor
+            # Only the existing persistence finish path may transfer ownership
+            # to its exact returned row. A substituted equal session is not proof.
+            if (cursor is not None and cursor[2] is original and type(finished) is OnlineMrSession
+                    and finished.state == state.upper() and finished.closed_at_ns is not None
+                    and replace(finished, state=original.state, closed_at_ns=original.closed_at_ns) == original):
+                self._deep_ground_cursor = cursor[0], cursor[1], finished
 
     def _record_round_result(self, evidence):
         self._last = evidence

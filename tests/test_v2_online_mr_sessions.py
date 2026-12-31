@@ -582,15 +582,51 @@ def test_deep_slot_checks_floor_under_lock_after_two_unlocked_reads(monkeypatch)
         assert sorted(str(item.result(timeout=5).state) for item in work) == ["ELIGIBLE", "UNKNOWN"]
 
 
+def _install_deep_slot_finish(monkeypatch, slot):
+    from netconsole.backend import v2_product_mesh_cycle as mesh
+
+    @contextmanager
+    def hold_site():
+        yield slot.site, None, None
+
+    def finish(site, session, *, launch_id, state):
+        assert site is slot.site and launch_id == session.launch_id
+        return replace(session, state=state, closed_at_ns=43)
+
+    monkeypatch.setattr(slot.runtime, "hold_site", hold_site, raising=False)
+    monkeypatch.setattr(mesh, "finish_online_mr_session", finish)
+
+
 def test_deep_slot_new_session_after_confirmed_terminal_gets_fresh_cursor(monkeypatch):
-    for terminal in ("STOPPED", "DRAIN_UNCONFIRMED"):
+    slot, session, context, source, _, _ = _deep_slot(monkeypatch)
+    _install_deep_slot_finish(monkeypatch, slot)
+    assert slot.consume_deep_ground(context, read_snapshot=source).state == "ELIGIBLE"
+    next_session = replace(session, online_session_id=5)
+    next_context = replace(context, scope=replace(context.scope, online_session_id=5))
+    with slot._lock:
+        slot._finish_online_session("stopped")
+        slot._begin("b" * 32, slot._target, 30, object(), None, None)
+    assert slot.consume_deep_ground(context, read_snapshot=source).state == "UNKNOWN"
+    with slot._lock:
+        slot._begin("c" * 32, slot._target, 30, object(), next_session, None)
+    assert slot.consume_deep_ground(context, read_snapshot=source).state == "UNKNOWN"
+    assert slot.consume_deep_ground(next_context, read_snapshot=source).state == "ELIGIBLE"
+
+
+def test_deep_slot_rejects_unconfirmed_substituted_and_same_id_terminal_reset(monkeypatch):
+    def check(mode):
         slot, session, context, source, _, _ = _deep_slot(monkeypatch)
+        _install_deep_slot_finish(monkeypatch, slot)
         assert slot.consume_deep_ground(context, read_snapshot=source).state == "ELIGIBLE"
-        next_session = replace(session, online_session_id=5)
-        next_context = replace(context, scope=replace(context.scope, online_session_id=5))
         with slot._lock:
-            slot._online_session = replace(session, state=terminal, closed_at_ns=43)
+            if mode == "substituted":
+                slot._online_session = replace(session)
+            if mode != "not_finished":
+                slot._finish_online_session("drain_unconfirmed" if mode == "unconfirmed" else "stopped")
+            next_session = session if mode == "same_id" else replace(session, online_session_id=5)
             slot._begin("b" * 32, slot._target, 30, object(), next_session, None)
-        assert slot.consume_deep_ground(context, read_snapshot=source).state == "UNKNOWN"
-        result = slot.consume_deep_ground(next_context, read_snapshot=source)
-        assert result.state == ("ELIGIBLE" if terminal == "STOPPED" else "UNKNOWN")
+        next_context = replace(context, scope=replace(context.scope, online_session_id=next_session.online_session_id))
+        assert slot.consume_deep_ground(next_context, read_snapshot=source).state == "UNKNOWN"
+
+    for mode in ("unconfirmed", "substituted", "same_id", "not_finished"):
+        check(mode)
