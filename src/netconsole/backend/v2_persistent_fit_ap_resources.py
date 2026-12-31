@@ -21,12 +21,20 @@ from netconsole.repositories.v2_integer_foundation import read_fit_ap_assignment
 from netconsole.repositories.v2_persistent_device_metadata import _record as read_device_metadata_record
 from netconsole.repositories.v2_persistent_device_replacement import read_device_replacement_ids
 from netconsole.repositories.v2_persistent_fit_ap_discovery import _serial_claimants
-from netconsole.repositories.v2_persistent_fit_ap_mac_periods import _read_matching_mac_periods
+from netconsole.repositories.v2_persistent_fit_ap_mac_periods import (
+    _read_matching_mac_periods, fit_ap_mac_period_schema_present,
+)
 from netconsole.repositories.v2_persistent_fit_ap_resources import (
     read_fit_ap_resource_current, read_fit_ap_resource_snapshot_event_page,
 )
 
 _NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _has_recorded_mac_identity(static, ap):
+    return fit_ap_mac_period_schema_present(static) and static.execute(
+        "SELECT 1 FROM fit_ap_mac_periods WHERE fit_ap_id=? LIMIT 1", (ap,),
+    ).fetchone() is not None
 
 
 def _read_replacement_observation(static, current, *, ap, ac, assignment_period):
@@ -185,6 +193,7 @@ def install_persistent_fit_ap_resources_route(
                 ac_name, ap_name, conflicting_ap = rows[0]
                 assignment_period = read_fit_ap_assignment_periods(static, (ap,)).get(ap, 0)
                 predecessor, _ = read_device_replacement_ids(static, ap)
+                recorded_mac_identity = _has_recorded_mac_identity(static, ap)
                 metadata = read_device_metadata_record(static, ap)
                 archive_serial = fit_ap_serial_identity_key(metadata.serial) if metadata is not None else ""
                 retired_peers = static.execute(
@@ -200,16 +209,18 @@ def install_persistent_fit_ap_resources_route(
                             and fit_ap_serial_identity_key(retired_metadata.serial) == archive_serial):
                             serial_claimed_by_retired_ap = True
                             break
-            current = exact_current(ac, address, include_assignment_periods=assignment_period > 0 or predecessor is not None)
+            current = exact_current(ac, address, include_assignment_periods=(
+                assignment_period > 0 or predecessor is not None or recorded_mac_identity))
             replacement_observation = None
             with closing(site._open("static")) as static:
                 static.execute("BEGIN").close()
                 current_ap = static.execute("SELECT r.ac_id,d.retired FROM fit_ap_ac r JOIN devices d ON d.device_id=r.fit_ap_id "
                                             "WHERE r.fit_ap_id=?", (ap,)).fetchone()
                 if (current_ap != (ac, 0) or read_fit_ap_assignment_periods(static, (ap,)).get(ap, 0) != assignment_period
-                        or read_device_replacement_ids(static, ap)[0] != predecessor):
+                        or read_device_replacement_ids(static, ap)[0] != predecessor
+                        or _has_recorded_mac_identity(static, ap) != recorded_mac_identity):
                     raise HTTPException(409, "FIT-AP controller assignment changed", headers=_NO_STORE)
-                if predecessor is not None and current["status"] == "observed":
+                if (predecessor is not None or recorded_mac_identity) and current["status"] == "observed":
                     replacement_observation = _read_replacement_observation(static, current, ap=ap, ac=ac,
                                                                            assignment_period=assignment_period)
         except HTTPException:

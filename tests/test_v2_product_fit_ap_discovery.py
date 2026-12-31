@@ -186,6 +186,41 @@ def test_discovered_ap_registration_is_exact_and_idempotent(discovered):
     assert _stores(f.site) == at_conflict
 
 
+def test_first_registered_fit_ap_detail_requires_its_verified_mac(discovered, monkeypatch):
+    f = discovered
+    _, initial = f.collect("b" * 32)
+    registered = f.register(initial)
+    assert registered.status_code == 200, registered.text
+    ap = int(registered.json()["device_id"])
+    scope = f.query | {"ac_id": str(f.ac_id), "address_id": str(f.address_id), "fit_ap_id": str(ap)}
+    path = _AC_RESOURCES + "/detail"
+    _, confirmed = f.collect("c" * 32)
+    normal = f.client.get(path, params=scope, headers=_HEADERS)
+    assert normal.status_code == 200 and normal.json()["status"] == "observed", normal.text
+    assert normal.json()["resource"]["ap_mac"].replace("-", "") == _AP_MAC
+    from netconsole.backend import v2_product_runtime_ac_resources as runtime_resources
+    before = _stores(f.site)
+    with monkeypatch.context() as fault:
+        # Missing read-side identity must not be repaired from a name or IP.
+        fault.setattr(runtime_resources, "read_capture_fit_ap_identity_periods", lambda *_: {})
+        missing = f.client.get(path, params=scope, headers=_HEADERS)
+    assert missing.status_code == 200 and missing.json()["status"] == "unknown", missing.text
+    assert missing.json()["resource"] is None and _stores(f.site) == before
+    f.outputs.update({key: value.replace("0011-2233-4455", "0011-2233-4466")
+                      for key, value in f.outputs.items()})
+    task, changed = f.collect("d" * 32)
+    assert changed["ap_name"] == confirmed["ap_name"] and changed["serial_number"] == confirmed["serial_number"]
+    with f.owner.hold_site() as (site, _, __):
+        original = read_collection_raw_evidence(site, task)
+    stored = _stores(f.site)
+    response = f.client.get(path, params=scope, headers=_HEADERS)
+    assert response.status_code == 200 and response.json()["status"] == "unknown", response.text
+    assert response.json()["resource"] is None
+    assert _stores(f.site) == stored
+    with f.owner.hold_site() as (site, _, __):
+        assert read_collection_raw_evidence(site, task) == original
+
+
 def test_discovered_ap_registration_rejects_address_collision(discovered):
     f = discovered
     with f.owner.metadata_writer().open(runtime=f.owner) as writer:
