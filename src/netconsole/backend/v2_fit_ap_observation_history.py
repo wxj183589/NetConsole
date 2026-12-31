@@ -5,6 +5,8 @@ the original resource ordinal contract are approved together.
 """
 from hashlib import sha256
 from io import BytesIO
+from itertools import islice
+from copy import deepcopy
 
 from openpyxl import load_workbook
 from netconsole.application.rail_transit.v2_persistent_ac_resources import verify_ac_resource_readback
@@ -13,8 +15,8 @@ from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import read_exact_persisted_task_raw_evidence
 
 
-def read_task_ap_observations(site, *, ac_id, fit_ap_id, task_id, session_id, receipt_sha256,
-                              subject_reader, observation_reader, after_ordinal=0, limit=100):
+def _freeze_task_ap_observations(site, *, ac_id, fit_ap_id, task_id, session_id, receipt_sha256,
+                                 subject_reader, observation_reader):
     """Consume original typed subjects supplied by B's exact History reader.
 
     subject_reader is required: no legacy/current fallback when the new binding
@@ -23,8 +25,7 @@ def read_task_ap_observations(site, *, ac_id, fit_ap_id, task_id, session_id, re
     """
     for identity in (ac_id, fit_ap_id, task_id, session_id):
         require_id(identity)
-    if (type(after_ordinal) is not int or after_ordinal < 0 or type(limit) is not int
-            or not 1 <= limit <= 100 or not isinstance(receipt_sha256, str)
+    if (not isinstance(receipt_sha256, str)
             or len(receipt_sha256) != 64 or any(c not in "0123456789abcdef" for c in receipt_sha256)):
         raise ValueError("exact bounded AP observation selection required")
     item, payload, _receipt = read_exact_persisted_task_raw_evidence(site, task_id, session_id, receipt_sha256)
@@ -34,13 +35,20 @@ def read_task_ap_observations(site, *, ac_id, fit_ap_id, task_id, session_id, re
             or item.device_id != ac_id or item.outcome != "OBSERVED"):
         raise ValueError("original AC execution does not match AP History scope")
     verify_ac_resource_readback(site, item, payload)
-    resources = observation_reader(item, payload)
-    subjects = tuple(subject_reader(site, task_id=task_id, session_id=session_id))
-    if len(subjects) > MAX_ROWS or len(resources) > MAX_ROWS:
+    # Bound consumption before materializing caller-provided iterators.
+    subjects = tuple(islice(subject_reader(site, task_id=task_id, session_id=session_id), MAX_ROWS + 1))
+    if len(subjects) > MAX_ROWS:
         raise ValueError("original AP observation count exceeds bound")
+    resource_items = tuple(islice(observation_reader(item, payload).items(), MAX_ROWS + 1))
+    if len(resource_items) > MAX_ROWS:
+        raise ValueError("original AP observation count exceeds bound")
+    resources = dict(resource_items)
     ordinals = set()
     rows = []
     for subject in subjects:
+        if (getattr(subject, "task_id", None), getattr(subject, "session_id", None),
+                getattr(subject, "raw_receipt_sha256", None)) != (task_id, session_id, receipt_sha256):
+            raise ValueError("AP subject original Task/Session/receipt differs")
         require_id(subject.fit_ap_id)
         if subject.entity_kind != "FIT_AP" or subject.ac_id != ac_id:
             raise ValueError("AP subject differs from original AC execution")
@@ -49,17 +57,36 @@ def read_task_ap_observations(site, *, ac_id, fit_ap_id, task_id, session_id, re
         if key in ordinals or key not in resources:
             raise ValueError("AP original resource ordinal conflicts or exceeds Raw")
         ordinals.add(key)
+        observation = resources[key]
+        if (observation.get("task_id"), observation.get("session_id"), observation.get("raw_receipt_sha256"),
+                observation.get("observation_kind"), observation.get("observation_ordinal")) != (
+                    task_id, session_id, receipt_sha256, *key):
+            raise ValueError("AP observation original binding differs")
         if subject.fit_ap_id == fit_ap_id:
             rows.append({"entity_kind": "FIT_AP", "fit_ap_id": encode_id(fit_ap_id), "ac_id": encode_id(ac_id),
-                         "task_id": encode_id(task_id), "session_id": encode_id(session_id),
+                         "task_id": encode_id(subject.task_id), "session_id": encode_id(subject.session_id),
                          "observation_kind": subject.observation_kind, "observation_ordinal": ordinal,
                          "observed_at_ns": str(item.observed_at_ns),
                          "source_id": encode_id(item.source_id), "generation_id": encode_id(item.generation_id),
                          "raw_receipt_sha256": receipt_sha256, "raw_sha256": sha256(payload).hexdigest(),
-                         "raw_locator": item.raw_locator, "resource": dict(resources[key])})
+                         "raw_locator": item.raw_locator, "resource": deepcopy(observation["resource"])})
     if len({row["observation_kind"] for row in rows}) > 1:
         raise ValueError("single-kind original Task slice required")
     rows.sort(key=lambda row: row["observation_ordinal"])
+    if not site.active():
+        raise PermissionError("AP History scope ended")
+    return rows
+
+
+def read_task_ap_observations(site, *, ac_id, fit_ap_id, task_id, session_id, receipt_sha256,
+                              subject_reader, observation_reader, after_ordinal=0, limit=100):
+    """Page one bounded frozen original Task selection; never use current AP state."""
+    if type(after_ordinal) is not int or after_ordinal < 0 or type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("exact bounded AP observation selection required")
+    rows = _freeze_task_ap_observations(
+        site, ac_id=ac_id, fit_ap_id=fit_ap_id, task_id=task_id, session_id=session_id,
+        receipt_sha256=receipt_sha256, subject_reader=subject_reader, observation_reader=observation_reader,
+    )
     if after_ordinal and after_ordinal not in {row["observation_ordinal"] for row in rows}:
         raise ValueError("AP observation cursor is outside original typed scope")
     remaining = [row for row in rows if row["observation_ordinal"] > after_ordinal]
@@ -75,20 +102,10 @@ def read_task_ap_observations(site, *, ac_id, fit_ap_id, task_id, session_id, re
 def export_task_ap_observations(site, *, ac_id, fit_ap_id, task_id, session_id, receipt_sha256,
                                 subject_reader, observation_reader):
     """Reuse the same selection and mature observation workbook; no Current reread."""
-    rows = []
-    after = 0
-    while True:
-        page = read_task_ap_observations(
-            site, ac_id=ac_id, fit_ap_id=fit_ap_id, task_id=task_id, session_id=session_id,
-            receipt_sha256=receipt_sha256, subject_reader=subject_reader,
-            observation_reader=observation_reader, after_ordinal=after,
-        )
-        rows.extend(page["items"])
-        if len(rows) > MAX_ROWS:
-            raise ValueError("AP original Task export exceeds 5000 rows")
-        if page["next_after_ordinal"] is None:
-            break
-        after = page["next_after_ordinal"]
+    rows = _freeze_task_ap_observations(
+        site, ac_id=ac_id, fit_ap_id=fit_ap_id, task_id=task_id, session_id=session_id,
+        receipt_sha256=receipt_sha256, subject_reader=subject_reader, observation_reader=observation_reader,
+    )
     if not rows:
         raise ValueError("no verified original AP observations to export")
     first = rows[0]

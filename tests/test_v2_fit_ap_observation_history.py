@@ -24,8 +24,12 @@ def original(monkeypatch):
                                 observation_kind="RESOURCE", observation_ordinal=index) for index in (1, 3)]
     subjects.append(SimpleNamespace(entity_kind="FIT_AP", fit_ap_id=2, ac_id=1,
                                     observation_kind="RESOURCE", observation_ordinal=2))
-    resources = {("RESOURCE", index): {"ap_name": f"AP-{index}", "ap_ip": f"192.0.2.{index}",
-                                       "serial_number": f"SN-{index}"} for index in (1, 2, 3)}
+    for subject in subjects:
+        subject.task_id, subject.session_id, subject.raw_receipt_sha256 = 11, 12, digest
+    resources = {("RESOURCE", index): {"task_id": 11, "session_id": 12, "raw_receipt_sha256": digest,
+                                       "observation_kind": "RESOURCE", "observation_ordinal": index,
+                                       "resource": {"ap_name": f"AP-{index}", "ap_ip": f"192.0.2.{index}",
+                                                    "serial_number": f"SN-{index}"}} for index in (1, 2, 3)}
     calls = []
 
     def read(_site, task, session, selected_digest):
@@ -116,3 +120,86 @@ def test_duplicate_subject_and_unknown_ordinary_same_number_never_fallback(origi
     assert page["items"] == [] and page["next_after_ordinal"] is None
     with pytest.raises(ValueError, match="no verified"):
         history.export_task_ap_observations(site, **selection)
+
+
+def test_subject_limit_stops_at_max_plus_one(original):
+    site, selection, subjects, *_ = original
+    consumed = []
+
+    def unbounded(*args, **kwargs):
+        for _ in range(history.MAX_ROWS + 37):
+            consumed.append(1)
+            yield subjects[0]
+
+    with pytest.raises(ValueError, match="count exceeds bound"):
+        history.read_task_ap_observations(site, **(selection | {"subject_reader": unbounded}))
+    assert len(consumed) == history.MAX_ROWS + 1
+
+
+def test_export_freezes_101_rows_from_one_reader_invocation(original):
+    site, selection, subjects, resources, *_ = original
+    subjects[:] = [deepcopy(subjects[0]) for _ in range(101)]
+    resources.clear()
+    for ordinal, subject in enumerate(subjects, 1):
+        subject.observation_ordinal = ordinal
+        resources[("RESOURCE", ordinal)] = {"task_id": 11, "session_id": 12,
+                                             "raw_receipt_sha256": selection["receipt_sha256"],
+                                             "observation_kind": "RESOURCE", "observation_ordinal": ordinal,
+                                             "resource": {"ap_name": f"original-{ordinal}"}}
+    calls = []
+
+    def changing(*args):
+        calls.append(1)
+        return {key: value | {"resource": {"ap_name": ("original" if len(calls) == 1 else "changed") + str(key[1])}}
+                for key, value in resources.items()}
+
+    output = history.export_task_ap_observations(site, **(selection | {"observation_reader": changing}))
+    book = load_workbook(BytesIO(output), read_only=True)
+    rows = list(book["AP原任务历史观察"].values)[1:]
+    assert len(rows) == 101 and all(row[0].startswith("original") for row in rows)
+    assert len(calls) == 1
+    book.close()
+
+
+@pytest.mark.parametrize("field,value", [("task_id", 999), ("session_id", 999),
+                                        ("raw_receipt_sha256", "b" * 64)])
+def test_subject_original_binding_cannot_be_overwritten_by_selection(original, field, value):
+    site, selection, subjects, *_ = original
+    setattr(subjects[0], field, value)
+    with pytest.raises(ValueError, match="subject original"):
+        history.read_task_ap_observations(site, **selection)
+
+
+@pytest.mark.parametrize("field", ["task_id", "session_id", "raw_receipt_sha256"])
+def test_missing_subject_proof_is_not_inferred(original, field):
+    site, selection, subjects, *_ = original
+    delattr(subjects[0], field)
+    with pytest.raises(ValueError, match="subject original"):
+        history.read_task_ap_observations(site, **selection)
+
+
+@pytest.mark.parametrize("field,value", [("task_id", 999), ("session_id", 999),
+                                        ("raw_receipt_sha256", "b" * 64),
+                                        ("observation_kind", "OTHER"), ("observation_ordinal", 2)])
+def test_original_observation_binding_mismatch_rejected(original, field, value):
+    site, selection, _, resources, *_ = original
+    resources[("RESOURCE", 1)][field] = value
+    with pytest.raises(ValueError, match="observation original"):
+        history.export_task_ap_observations(site, **selection)
+
+
+def test_resource_items_limit_stops_before_materializing_full_input(original):
+    site, selection, *_ = original
+    consumed = []
+
+    class Oversized:
+        def items(self):
+            for ordinal in range(history.MAX_ROWS + 37):
+                consumed.append(ordinal)
+                yield ("RESOURCE", ordinal + 1), {}
+
+    with pytest.raises(ValueError, match="count exceeds bound"):
+        history.read_task_ap_observations(
+            site, **(selection | {"observation_reader": lambda *args: Oversized()}),
+        )
+    assert len(consumed) == history.MAX_ROWS + 1
