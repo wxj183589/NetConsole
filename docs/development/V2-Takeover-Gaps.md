@@ -2,7 +2,7 @@
 
 ## 使用范围
 
-本报告核对 `nc-v2@dbcb9b9e7d0790c396010b409542d4677279a751` 的阶段交付。三项验收门分别见[统一采集引擎](V2-Collection-Engine-Acceptance.md)、[四库一致性](V2-Four-Store-Acceptance.md)及 [V1 运行隔离](V2-V1-Runtime-Isolation-Acceptance.md)。[CW 六项集成](V2-CW-Integration-Acceptance.md)已完成主线集成验证。历史提交 `2675084793fa101edc6e362ff9c4a68fa048a9cb` 调整通用 Backend 的 [设备任务计划 API](../../src/netconsole/backend/api/device_operations_router.py) 及 [UUID 请求和局点 JSON 存储](../../src/netconsole/services/device_task_service.py)。该 SHA 的 [设备任务回归](../../tests/test_device_task_center.py) 62 PASS。正式 Product 的任务创建仍由 [Ground 原生表单](../../apps/desktop_renderer/src/views/rail-transit/GroundNativeStartPlan.vue) 接入 [Persistent Catalog](../../src/netconsole/backend/v2_persistent_catalog.py)。初次盘点为 `c81b6adf53109bd6c37b2ec0a1c604ff6a0581f0`，C086/E097 核对 `67340cf6407aaedf848517aad34b8a9d3e2160f5`，F103/A100/B095 核对 `9600cd0aca37d743aeee77709f803bdefb8d2aff`。下文各次验收以原源码 SHA 计证。V1 参考为冻结的 `nc-v1@3c4c23fd2681a2058f00d69318fce51364ea2234`，`main` 同 SHA。V2 产品以[架构清单](../../config/architecture/product_architecture.json)、[版本源码](../../src/netconsole/core/version.py)、[功能注册](../../src/netconsole/core/feature_registry.py)和[路径解析](../../src/netconsole/core/paths.py)为准。历史测试结果按原提交理解，现场部署状态待核。
+本报告核对 `nc-v2@9061c2073ce35495bfafb871dd6677bc61cd5731` 的阶段交付。三项验收门分别见[统一采集引擎](V2-Collection-Engine-Acceptance.md)、[四库一致性](V2-Four-Store-Acceptance.md)及 [V1 运行隔离](V2-V1-Runtime-Isolation-Acceptance.md)。[CW 六项集成](V2-CW-Integration-Acceptance.md)已完成主线集成验证。历史提交 `2675084793fa101edc6e362ff9c4a68fa048a9cb` 调整通用 Backend 的 [设备任务计划 API](../../src/netconsole/backend/api/device_operations_router.py) 及 [UUID 请求和局点 JSON 存储](../../src/netconsole/services/device_task_service.py)。该 SHA 的 [设备任务回归](../../tests/test_device_task_center.py) 62 PASS。正式 Product 的任务创建仍由 [Ground 原生表单](../../apps/desktop_renderer/src/views/rail-transit/GroundNativeStartPlan.vue) 接入 [Persistent Catalog](../../src/netconsole/backend/v2_persistent_catalog.py)。初次盘点为 `c81b6adf53109bd6c37b2ec0a1c604ff6a0581f0`，C086/E097 核对 `67340cf6407aaedf848517aad34b8a9d3e2160f5`，F103/A100/B095 核对 `9600cd0aca37d743aeee77709f803bdefb8d2aff`。下文各次验收以原源码 SHA 计证。V1 参考为冻结的 `nc-v1@3c4c23fd2681a2058f00d69318fce51364ea2234`，`main` 同 SHA。V2 产品以[架构清单](../../config/architecture/product_architecture.json)、[版本源码](../../src/netconsole/core/version.py)、[功能注册](../../src/netconsole/core/feature_registry.py)和[路径解析](../../src/netconsole/core/paths.py)为准。历史测试结果按原提交理解，现场部署状态待核。
 
 ## P0 十源业务接管矩阵
 
@@ -45,9 +45,13 @@
 
 ### 本轮交付与待验证事项
 
+- **FIT-AP 退役后同址替换。** B206 来源 `0d6b86614`，主线 `9061c2073`。正式 AC 资源页二次确认唯一可核证的退役前任，从现有 AC 原始盘点核对新 MAC 和序列号，再分配独立设备及地址 ID。隔离四库验证新身份冷启后可采集、旧 Task/Session、Raw 和 History 可继续回读。活动冲突、过期或错误证据、多个退役前任均拒绝。连续同址换机和该变更的轻量包同步仍待接管。主线 Python **128 PASS、1 个子进程辅助项 SKIP**，Renderer **97 PASS**，类型、Ruff、影响检查和差异检查通过。证据 `B206`、`ROG-B206-integration`。真实 Electron GUI 和现场设备待验。[正式登记路由](../../src/netconsole/backend/v2_persistent_fit_ap_discovery.py) · [隔离回归](../../tests/test_v2_product_fit_ap_discovery.py)
+
 - **Windows Backend 局点交接。** H 在 `5fdc74ca0` 隔离运行 **1 PASS**，实测旧 TCP 监听、已接入对端和 UDP 监听在正常退出后释放，新局点保持 Task/History 隔离，原 TCP/UDP 报文与 Task、Session、Facts、History 和 Raw 收据一致。真实 Electron 切站和 T18 保持待验。[Gate A](V2-Collection-Engine-Acceptance.md)
 
 - **TEST 终态回执隔离。** J009 `2df9c346a` 已进入正式主线，原回执路由与账本读取器独立导入，主线 **137 PASS、9 个既有 POSIX SKIP**。合成 Syslog 旧接收依赖、POSIX 完整回放与当前同源正式制品仍待验。[Gate C](V2-V1-Runtime-Isolation-Acceptance.md)
+
+- **Quick Ping 已导入历史的只读边界。** G041 来源 `0fe50ca00`，主线 `2c5cbcecf`。隔离的 History 导入表全部缺席时保持 HTTP 200 完整空结果，表集合残缺时返回 503，完整集合保持原查询。主线 **71 PASS**，包含 Windows 隔离 CONTROL、真实本机 fping 三探针、授权历史冷读和四库文件快照保全。完整存储检查复验仍为 **38 条诊断、0 豁免**。证据 `ROG-G041-integration`。[只读实现](../../src/netconsole/application/rail_transit/v2_imported_quick_ping_history.py) · [正式路由回归](../../tests/test_v2_persistent_catalog.py)
 
 - **同一 Static 基线的 FIT-AP 改派轻量包。** B205 `dbcb9b9e7` 仅沿原生归属见证追加改派，正式文件预览显示原 AC 与后继 AC。设备、管理地址及身份档案保持原样。准备中的光衰任务阻止提交。隔离回归验证单段及 A→B→A、事务失败四库保全、其他 AP 的开放 MAC 证据、配对重复导入与冷启后的新旧 Raw。主线 Python 173 PASS、1 个基线可复现失败，Electron 68 PASS、13 个既有平台项 SKIP，类型检查通过。局点或基线不同继续拒绝。异构基础资料安全合并、退役后同地址物理替换和正式双机 GUI 待验。证据 `ROG-B205-integration`。[正式选文件与原证据回归](../../tests/test_v2_static_catalog_selected.py)
 
