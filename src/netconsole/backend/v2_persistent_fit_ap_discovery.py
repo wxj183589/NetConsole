@@ -256,7 +256,7 @@ def _change_fit_ap_address(runtime, selection):
                 lambda current_site, **options: change_management_address(
                     current_site, fit_ap_id, **arguments, verified_fit_ap_observation=True, **options,
                 ),
-                management_address_periods=True,
+                management_address_periods=True, fit_ap_address_change=True,
             )
     with runtime.hold_site() as (current_site, _, __):
         successor = _read_fit_ap_address_successor(current_site, fit_ap_id, **arguments)

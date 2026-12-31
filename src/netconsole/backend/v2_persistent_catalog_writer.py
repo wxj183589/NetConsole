@@ -14,7 +14,8 @@ from threading import RLock
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
 from netconsole.application.rail_transit.v2_static_catalog_upgrade import _static_snapshot
 from netconsole.backend.v2_product_static_publication import (
-    DEVICE_REPLACEMENT, FIT_AP_MAC_PERIOD, MANAGEMENT_ADDRESS_ROLE_SWAP, PendingStaticPublication, catalog_successor_bytes,
+    DEVICE_REPLACEMENT, FIT_AP_ADDRESS_CHANGE, FIT_AP_MAC_PERIOD, MANAGEMENT_ADDRESS_ROLE_SWAP,
+    PendingStaticPublication, catalog_successor_bytes,
     require_no_pending_publication,
 )
 from netconsole.core.v2_integer_identity import decode_id, require_id
@@ -386,7 +387,7 @@ class PersistentCatalogWriteSession:
         device_replacement=False, recover_replacement=False, fit_ap_segment_periods=False, management_address_periods=False,
         fit_ap_point_metadata=False, vehicle_operating_scope=False, device_organization_periods=False,
         fit_ap_controller_history=False, fit_ap_mac_periods=False, management_address_role_swaps=False,
-        fit_ap_discovery_replacement=False,
+        fit_ap_discovery_replacement=False, fit_ap_address_change=False,
     ):
         """Run one DB transaction and publish its generation under one native gate."""
         if (not callable(operation) or any(type(flag) is not bool for flag in (
@@ -396,12 +397,14 @@ class PersistentCatalogWriteSession:
                 fit_ap_segment_periods,
                 management_address_periods, fit_ap_point_metadata, vehicle_operating_scope, device_organization_periods,
                 fit_ap_controller_history, fit_ap_mac_periods, management_address_role_swaps,
-                fit_ap_discovery_replacement,
+                fit_ap_discovery_replacement, fit_ap_address_change,
         ))
                 or (unattended_ac_plan or unattended_switch_plan or unattended_dedicated_plan
                     or unattended_plan_generation or unattended_radio_plan) and not unattended_plan
                 or recover_replacement and not device_replacement or fit_ap_mac_periods and device_replacement
                 or fit_ap_discovery_replacement and not (fit_ap_controller_history and fit_ap_mac_periods and device_metadata)
+                or fit_ap_address_change and (not management_address_periods or device_replacement
+                                              or fit_ap_mac_periods or management_address_role_swaps)
                 or management_address_role_swaps and (device_replacement or fit_ap_mac_periods or management_address_periods)):
             raise TypeError("persistent Catalog mutation requires a callable and exact metadata intent")
         with self._lock:
@@ -477,11 +480,12 @@ class PersistentCatalogWriteSession:
                 controller_history_approved = False
                 mac_periods_approved = False
                 publication_options = {}
-                if recover_replacement or fit_ap_mac_periods or management_address_role_swaps:
+                if recover_replacement or fit_ap_mac_periods or management_address_role_swaps or fit_ap_address_change:
                     from netconsole.backend.v2_product_static_publication import stage_pending_publication
 
                     operation_kind = (DEVICE_REPLACEMENT if recover_replacement else FIT_AP_MAC_PERIOD
-                                      if fit_ap_mac_periods else MANAGEMENT_ADDRESS_ROLE_SWAP)
+                                      if fit_ap_mac_periods else FIT_AP_ADDRESS_CHANGE
+                                      if fit_ap_address_change else MANAGEMENT_ADDRESS_ROLE_SWAP)
 
                     def before_commit(snapshot):
                         self._verify_dependent_namespace()
@@ -545,7 +549,7 @@ class PersistentCatalogWriteSession:
                         self._backup_before_device_metadata(marker_raw, receipt_raw, extension=extension)
                         address_period_schema_approved = not address_periods_before
                         address_generation_schema_approved = not address_generations_before
-                        result = operation(self.site, allow_period_schema=True)
+                        result = operation(self.site, allow_period_schema=True, **publication_options)
                     except ManagementAddressRoleSwapSchemaRequired:
                         if not management_address_role_swaps or address_role_swaps_before:
                             raise
