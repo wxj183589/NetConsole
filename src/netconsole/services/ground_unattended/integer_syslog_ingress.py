@@ -728,14 +728,18 @@ class IntegerSyslogIngress:
     def _listener_unavailable_reason(cls, listeners: BoundSyslogListeners) -> str:
         return cls._partial_listener_reason(listeners) or "INTEGER_SYSLOG_LISTENER_UNAVAILABLE"
 
-    @staticmethod
-    def _close_listeners(listeners: BoundSyslogListeners) -> tuple[Thread, ...]:
+    def _close_listeners(self, listeners: BoundSyslogListeners) -> tuple[Thread, ...]:
         handler_threads: tuple[Thread, ...] = ()
         try:
             if listeners.tcp is not None:
                 # Native server fences dispatch while snapshotting started
                 # handlers and interrupting client reads, without joining.
                 handler_threads = listeners.tcp.close_for_ingress()
+                # Retain ownership before clearing the TCP listener or closing
+                # UDP: either later operation may fail before this tuple reaches
+                # stop(). A retry must still join every acquired handler.
+                with self._lock:
+                    self._workers.extend(thread for thread in handler_threads if thread not in self._workers)
                 listeners.tcp = None
         finally:
             listeners.close()

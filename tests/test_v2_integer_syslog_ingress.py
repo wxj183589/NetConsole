@@ -956,6 +956,52 @@ def test_accept_stop_race_never_starts_untracked_handler(monkeypatch):
         ingress.stop()
 
 
+def test_stop_retains_tcp_handlers_when_udp_close_interrupts_drain():
+    """No real sockets: exercise the exact close/retry ownership window."""
+    entered, release = Event(), Event()
+
+    def pending_persist():
+        entered.set()
+        release.wait(5)
+
+    handler = Thread(target=pending_persist, name="synthetic-syslog-persist", daemon=True)
+
+    class Tcp:
+        def close_for_ingress(self):
+            return (handler,)
+
+    class Udp:
+        attempts = 0
+
+        def close(self):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise OSError("synthetic UDP close failure")
+
+    ingress = IntegerSyslogIngress(site_id=SITE_ID, run_id=RUN_ID, durable=None, publish=lambda *_: None)
+    ingress._listeners = listener_binding.BoundSyslogListeners(tcp=Tcp(), udp=Udp())
+    handler.start()
+    assert entered.wait(1)
+    try:
+        with pytest.raises(OSError, match="UDP close"):
+            ingress.stop(timeout=0)
+        assert handler.is_alive()
+        assert ingress._listeners.tcp is None
+        assert not ingress.stop(timeout=0)
+        assert ingress.loss_snapshot()["failure_code"] == "DRAIN_UNCONFIRMED"
+        release.set()
+        handler.join(2)
+        assert not handler.is_alive()
+        assert ingress.stop(timeout=1)
+        assert ingress._workers == []
+        assert ingress.loss_snapshot().get("failure_code") is None
+        assert ingress.stop(timeout=0)
+    finally:
+        release.set()
+        handler.join(2)
+        ingress.stop(timeout=1)
+
+
 def test_native_udp_truncation_never_publishes_prefix_or_stops_tcp(monkeypatch):
     from netconsole.services.ground_unattended import integer_syslog_ingress as module
     # Real IPv4 max payload remains 65535 in production. Force a small receive
