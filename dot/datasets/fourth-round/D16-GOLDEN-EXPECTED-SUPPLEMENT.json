@@ -1,0 +1,972 @@
+{
+  "schema_version": 1,
+  "previous_manifest_sha256": "0e0f03eb8fc09631ef592e8e585dbdc79210234d64990c9e2cbf642125b45cfc",
+  "prior_parser_baseline": "9d2b3510358de1e63dd688dca97a763170a42bbb",
+  "D13_status": "WAIT_ROG_EXACT_FIX_SHA; no repair verification performed",
+  "counts": {
+    "G0_specialized_exact_fields_pass": 14,
+    "G0_header_known_fail": 14,
+    "G1_source_projection_pass": 6
+  },
+  "G0": 14,
+  "G1": 6,
+  "G2": 0,
+  "samples_immutable": true,
+  "datasets": [
+    {
+      "dataset_id": "G0-WMESH-09-device-01",
+      "grade": "G0",
+      "sample_path": "../third-round/samples/G0-WMESH-09-device-01.syslog",
+      "sha256": "06b71e9737db32f9de4e06190e208660bff4d272fa3c5ca9e9145f6d82402102",
+      "source_record_ref": "f020b5607f804bc9575909d8e148e623d6eff6a4cc3a6b0c8c840f0acb9b5c84",
+      "source_db_sha256": "587734afa489296af416ce35193f2444a7ea4d617c3479e715b31f7befb746e8",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "expected": {
+        "radio_body_exact_fields": {
+          "state": "PARSED",
+          "family": "WMESH",
+          "event_type": "MESH_LINKUP",
+          "reported_rssi": 37,
+          "previous_reported_rssi": null,
+          "physical_state": null,
+          "reason_code": null,
+          "switch_reason_code": null,
+          "old_active_link_missing": null,
+          "reported_peer_quantity": null,
+          "reported_link_quantity": null,
+          "reported_peer_radio_mode": 2
+        },
+        "header": {
+          "reported_hostname_equals": "DOT-HOST",
+          "reported_time_text_contains_year": "2026",
+          "reported_time_text_represents": "Dec 21 17:18:50 2026",
+          "device_time_with_offset": null
+        },
+        "raw_payload_sha256_equals": "06b71e9737db32f9de4e06190e208660bff4d272fa3c5ca9e9145f6d82402102"
+      },
+      "observed_prior_baseline": {
+        "radio_body_exact_fields": "PASS",
+        "header_hostname_equals": false,
+        "header_year_present": false,
+        "device_time_with_offset_is_null": true
+      },
+      "not_asserted": [
+        "exact textual normalization of header whitespace",
+        "actual device timezone",
+        "cross-record identity arithmetic",
+        "production persistence",
+        "parser repair status"
+      ]
+    },
+    {
+      "dataset_id": "G0-WMESH-09-device-02",
+      "grade": "G0",
+      "sample_path": "../third-round/samples/G0-WMESH-09-device-02.syslog",
+      "sha256": "443436e192e37e3b08e93f331877da4f33e444b1e15592b5e1a392ac3b54a485",
+      "source_record_ref": "378e797ea765fb1776aaeb21f9645a2b6ffa84dd94c885db0a47191e065dfba3",
+      "source_db_sha256": "587734afa489296af416ce35193f2444a7ea4d617c3479e715b31f7befb746e8",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "expected": {
+        "radio_body_exact_fields": {
+          "state": "PARSED",
+          "family": "WMESH",
+          "event_type": "MESH_LINKDOWN",
+          "reported_rssi": 31,
+          "previous_reported_rssi": null,
+          "physical_state": null,
+          "reason_code": "UNKNOWN",
+          "switch_reason_code": null,
+          "old_active_link_missing": null,
+          "reported_peer_quantity": null,
+          "reported_link_quantity": null,
+          "reported_peer_radio_mode": null
+        },
+        "header": {
+          "reported_hostname_equals": "DOT-HOST",
+          "reported_time_text_contains_year": "2026",
+          "reported_time_text_represents": "Dec 21 17:18:50 2026",
+          "device_time_with_offset": null
+        },
+        "raw_payload_sha256_equals": "443436e192e37e3b08e93f331877da4f33e444b1e15592b5e1a392ac3b54a485"
+      },
+      "observed_prior_baseline": {
+        "radio_body_exact_fields": "PASS",
+        "header_hostname_equals": false,
+        "header_year_present": false,
+        "device_time_with_offset_is_null": true
+      },
+      "not_asserted": [
+        "exact textual normalization of header whitespace",
+        "actual device timezone",
+        "cross-record identity arithmetic",
+        "production persistence",
+        "parser repair status"
+      ]
+    },
+    {
+      "dataset_id": "G0-WMESH-09-negative_gt30-03",
+      "grade": "G0",
+      "sample_path": "../third-round/samples/G0-WMESH-09-negative_gt30-03.syslog",
+      "sha256": "b1f74b35255a2a13890b7a64e042a0b3dfa231b7156fb52ca1a72f248ea1e28b",
+      "source_record_ref": "6487fd4375e16f46238a0b0a7e190fd168ca8c64086a8cb1938d70a2b4a53fed",
+      "source_db_sha256": "587734afa489296af416ce35193f2444a7ea4d617c3479e715b31f7befb746e8",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "expected": {
+        "radio_body_exact_fields": {
+          "state": "PARSED",
+          "family": "WMESH",
+          "event_type": "MESH_LINKDOWN",
+          "reported_rssi": 26,
+          "previous_reported_rssi": null,
+          "physical_state": null,
+          "reason_code": "UNKNOWN",
+          "switch_reason_code": null,
+          "old_active_link_missing": null,
+          "reported_peer_quantity": null,
+          "reported_link_quantity": null,
+          "reported_peer_radio_mode": null
+        },
+        "header": {
+          "reported_hostname_equals": "DOT-HOST",
+          "reported_time_text_contains_year": "2026",
+          "reported_time_text_represents": "Dec 21 15:18:29 2026",
+          "device_time_with_offset": null
+        },
+        "raw_payload_sha256_equals": "b1f74b35255a2a13890b7a64e042a0b3dfa231b7156fb52ca1a72f248ea1e28b"
+      },
+      "observed_prior_baseline": {
+        "radio_body_exact_fields": "PASS",
+        "header_hostname_equals": false,
+        "header_year_present": false,
+        "device_time_with_offset_is_null": true
+      },
+      "not_asserted": [
+        "exact textual normalization of header whitespace",
+        "actual device timezone",
+        "cross-record identity arithmetic",
+        "production persistence",
+        "parser repair status"
+      ]
+    },
+    {
+      "dataset_id": "G0-WMESH-09-negative_gt30-04",
+      "grade": "G0",
+      "sample_path": "../third-round/samples/G0-WMESH-09-negative_gt30-04.syslog",
+      "sha256": "500e0184e198098a2345d704a1711e47b3985053b880bf12484b0ec9c27b6bf5",
+      "source_record_ref": "49fe732138a7d7db71a8b5013d848f297bbeec80b8014eb949a3b56ff6db548f",
+      "source_db_sha256": "587734afa489296af416ce35193f2444a7ea4d617c3479e715b31f7befb746e8",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "expected": {
+        "radio_body_exact_fields": {
+          "state": "PARSED",
+          "family": "WMESH",
+          "event_type": "MESH_LINKUP",
+          "reported_rssi": 26,
+          "previous_reported_rssi": null,
+          "physical_state": null,
+          "reason_code": null,
+          "switch_reason_code": null,
+          "old_active_link_missing": null,
+          "reported_peer_quantity": null,
+          "reported_link_quantity": null,
+          "reported_peer_radio_mode": 2
+        },
+        "header": {
+          "reported_hostname_equals": "DOT-HOST",
+          "reported_time_text_contains_year": "2026",
+          "reported_time_text_represents": "Dec 21 15:18:34 2026",
+          "device_time_with_offset": null
+        },
+        "raw_payload_sha256_equals": "500e0184e198098a2345d704a1711e47b3985053b880bf12484b0ec9c27b6bf5"
+      },
+      "observed_prior_baseline": {
+        "radio_body_exact_fields": "PASS",
+        "header_hostname_equals": false,
+        "header_year_present": false,
+        "device_time_with_offset_is_null": true
+      },
+      "not_asserted": [
+        "exact textual normalization of header whitespace",
+        "actual device timezone",
+        "cross-record identity arithmetic",
+        "production persistence",
+        "parser repair status"
+      ]
+    },
+    {
+      "dataset_id": "G0-WMESH-09-receive_near-05",
+      "grade": "G0",
+      "sample_path": "../third-round/samples/G0-WMESH-09-receive_near-05.syslog",
+      "sha256": "12d03df19f69c33af64c265b7971190b36e1132f2f3fb19657fb72c7677a02e6",
+      "source_record_ref": "60481b7cd50a3d597352acdd22e988b7a8e6ae5dfdace6db2180f3355a20fc26",
+      "source_db_sha256": "587734afa489296af416ce35193f2444a7ea4d617c3479e715b31f7befb746e8",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "expected": {
+        "radio_body_exact_fields": {
+          "state": "PARSED",
+          "family": "WMESH",
+          "event_type": "MESH_LINKUP",
+          "reported_rssi": 26,
+          "previous_reported_rssi": null,
+          "physical_state": null,
+          "reason_code": null,
+          "switch_reason_code": null,
+          "old_active_link_missing": null,
+          "reported_peer_quantity": null,
+          "reported_link_quantity": null,
+          "reported_peer_radio_mode": 2
+        },
+        "header": {
+          "reported_hostname_equals": "DOT-HOST",
+          "reported_time_text_contains_year": "2026",
+          "reported_time_text_represents": "Dec 21 15:48:34 2026",
+          "device_time_with_offset": null
+        },
+        "raw_payload_sha256_equals": "12d03df19f69c33af64c265b7971190b36e1132f2f3fb19657fb72c7677a02e6"
+      },
+      "observed_prior_baseline": {
+        "radio_body_exact_fields": "PASS",
+        "header_hostname_equals": false,
+        "header_year_present": false,
+        "device_time_with_offset_is_null": true
+      },
+      "not_asserted": [
+        "exact textual normalization of header whitespace",
+        "actual device timezone",
+        "cross-record identity arithmetic",
+        "production persistence",
+        "parser repair status"
+      ]
+    },
+    {
+      "dataset_id": "G0-WMESH-09-receive_near-06",
+      "grade": "G0",
+      "sample_path": "../third-round/samples/G0-WMESH-09-receive_near-06.syslog",
+      "sha256": "c3ae5ccfd30a416ea77c9a2397d8d127399d1d07280d2af87f129747ac083329",
+      "source_record_ref": "b96118106d8e2f2303dd18c350e04d6db5025235f78931eebe0f1f30678822b6",
+      "source_db_sha256": "587734afa489296af416ce35193f2444a7ea4d617c3479e715b31f7befb746e8",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "expected": {
+        "radio_body_exact_fields": {
+          "state": "PARSED",
+          "family": "WMESH",
+          "event_type": "MESH_LINKDOWN",
+          "reported_rssi": 27,
+          "previous_reported_rssi": null,
+          "physical_state": null,
+          "reason_code": "UNKNOWN",
+          "switch_reason_code": null,
+          "old_active_link_missing": null,
+          "reported_peer_quantity": null,
+          "reported_link_quantity": null,
+          "reported_peer_radio_mode": null
+        },
+        "header": {
+          "reported_hostname_equals": "DOT-HOST",
+          "reported_time_text_contains_year": "2026",
+          "reported_time_text_represents": "Dec 21 15:56:37 2026",
+          "device_time_with_offset": null
+        },
+        "raw_payload_sha256_equals": "c3ae5ccfd30a416ea77c9a2397d8d127399d1d07280d2af87f129747ac083329"
+      },
+      "observed_prior_baseline": {
+        "radio_body_exact_fields": "PASS",
+        "header_hostname_equals": false,
+        "header_year_present": false,
+        "device_time_with_offset_is_null": true
+      },
+      "not_asserted": [
+        "exact textual normalization of header whitespace",
+        "actual device timezone",
+        "cross-record identity arithmetic",
+        "production persistence",
+        "parser repair status"
+      ]
+    },
+    {
+      "dataset_id": "G1-FITAP-09-ADDR-01",
+      "grade": "G1",
+      "sample_path": "../third-round/samples/G1-FITAP-09-ADDR-01.json",
+      "sha256": "1384a2002355b0ffc9d3f0ffc86064495cb39c555ee32ca74153312e1d4b81a6",
+      "source_record_ref": "51ecbce52307695fa67e9e5e5b7f6c6fd55ec7b4839ec4df05836662043399de",
+      "source_db_sha256": "162bfffb74099677aba0040deba197d8d8473cf70a68c5d179b9cc9e9788188b",
+      "unknown_fields": [
+        "lease validity",
+        "previous AC if not explicit",
+        "replacement/retirement"
+      ],
+      "limitations": "G1 projection, no official imported V2 IDs; do not turn observed change into inferred lease interval or replacement",
+      "expected": {
+        "source_observation": {
+          "same_mac": true,
+          "same_serial": true,
+          "same_ac": true,
+          "address_changed": true
+        },
+        "v2_future_assertions": {
+          "same_integer_device_id": true,
+          "old_address_history_preserved": true,
+          "no_new_device_for_address_only": true
+        },
+        "lease_start_end": "UNKNOWN",
+        "retirement_or_physical_replacement": "UNKNOWN"
+      },
+      "observed_prior_baseline": {
+        "source_projection_match": "PASS",
+        "source_state_sha256_match": "PASS",
+        "V2_product": "NOT_RUN"
+      },
+      "not_asserted": [
+        "DHCP allocation method",
+        "actual integer number",
+        "historical address validity interval",
+        "production Current/History"
+      ]
+    },
+    {
+      "dataset_id": "G1-FITAP-09-ADDR-02",
+      "grade": "G1",
+      "sample_path": "../third-round/samples/G1-FITAP-09-ADDR-02.json",
+      "sha256": "b6694ec9c8bdbd71f13453bc43102130677f36317ff12d4dc0e86fc6a2da8732",
+      "source_record_ref": "82fd7573898f6c9ac06f22bc62b7ebb702ed62b10e8049f7268dbb419bedfc13",
+      "source_db_sha256": "162bfffb74099677aba0040deba197d8d8473cf70a68c5d179b9cc9e9788188b",
+      "unknown_fields": [
+        "lease validity",
+        "previous AC if not explicit",
+        "replacement/retirement"
+      ],
+      "limitations": "G1 projection, no official imported V2 IDs; do not turn observed change into inferred lease interval or replacement",
+      "expected": {
+        "source_observation": {
+          "same_mac": true,
+          "same_serial": true,
+          "same_ac": true,
+          "address_changed": true
+        },
+        "v2_future_assertions": {
+          "same_integer_device_id": true,
+          "old_address_history_preserved": true,
+          "no_new_device_for_address_only": true
+        },
+        "lease_start_end": "UNKNOWN",
+        "retirement_or_physical_replacement": "UNKNOWN"
+      },
+      "observed_prior_baseline": {
+        "source_projection_match": "PASS",
+        "source_state_sha256_match": "PASS",
+        "V2_product": "NOT_RUN"
+      },
+      "not_asserted": [
+        "DHCP allocation method",
+        "actual integer number",
+        "historical address validity interval",
+        "production Current/History"
+      ]
+    },
+    {
+      "dataset_id": "G1-FITAP-09-ADDR-03",
+      "grade": "G1",
+      "sample_path": "../third-round/samples/G1-FITAP-09-ADDR-03.json",
+      "sha256": "46ca172ceedbe2a3d02102ef38fe73c518c51e7d873dffe53b54e444086a5def",
+      "source_record_ref": "c2b6015ca9ad5f83837216c6048589f25ef97a7d711a2d7dfa214f2722874aa1",
+      "source_db_sha256": "162bfffb74099677aba0040deba197d8d8473cf70a68c5d179b9cc9e9788188b",
+      "unknown_fields": [
+        "lease validity",
+        "previous AC if not explicit",
+        "replacement/retirement"
+      ],
+      "limitations": "G1 projection, no official imported V2 IDs; do not turn observed change into inferred lease interval or replacement",
+      "expected": {
+        "source_observation": {
+          "same_mac": true,
+          "same_serial": true,
+          "same_ac": true,
+          "address_changed": true
+        },
+        "v2_future_assertions": {
+          "same_integer_device_id": true,
+          "old_address_history_preserved": true,
+          "no_new_device_for_address_only": true
+        },
+        "lease_start_end": "UNKNOWN",
+        "retirement_or_physical_replacement": "UNKNOWN"
+      },
+      "observed_prior_baseline": {
+        "source_projection_match": "PASS",
+        "source_state_sha256_match": "PASS",
+        "V2_product": "NOT_RUN"
+      },
+      "not_asserted": [
+        "DHCP allocation method",
+        "actual integer number",
+        "historical address validity interval",
+        "production Current/History"
+      ]
+    },
+    {
+      "dataset_id": "G0-WMESH-10-positive_gt30-10",
+      "grade": "G0",
+      "sample_path": "../third-round/samples/G0-WMESH-10-positive_gt30-10.syslog",
+      "sha256": "06e471b654abcb5feb49dfcaa0943b4200c9f4181aace1dc04d6c0866d5ebb48",
+      "source_record_ref": "e3f437945efc4cf333d9d217f3a4e35c87629a82e2d6ccf54de5fa9f1c4dcd9a",
+      "source_db_sha256": "5a5404b2563c3602062893b2baea49e12d4d4e28fbaae81ada7223829154cb93",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "expected": {
+        "radio_body_exact_fields": {
+          "state": "PARSED",
+          "family": "WMESH",
+          "event_type": "MESH_LINKDOWN",
+          "reported_rssi": 19,
+          "previous_reported_rssi": null,
+          "physical_state": null,
+          "reason_code": "WEAK_RSSI_LOCAL",
+          "switch_reason_code": null,
+          "old_active_link_missing": null,
+          "reported_peer_quantity": null,
+          "reported_link_quantity": null,
+          "reported_peer_radio_mode": null
+        },
+        "header": {
+          "reported_hostname_equals": "DOT-HOST",
+          "reported_time_text_contains_year": "2026",
+          "reported_time_text_represents": "Dec 17 17:34:45 2026",
+          "device_time_with_offset": null
+        },
+        "raw_payload_sha256_equals": "06e471b654abcb5feb49dfcaa0943b4200c9f4181aace1dc04d6c0866d5ebb48"
+      },
+      "observed_prior_baseline": {
+        "radio_body_exact_fields": "PASS",
+        "header_hostname_equals": false,
+        "header_year_present": false,
+        "device_time_with_offset_is_null": true
+      },
+      "not_asserted": [
+        "exact textual normalization of header whitespace",
+        "actual device timezone",
+        "cross-record identity arithmetic",
+        "production persistence",
+        "parser repair status"
+      ]
+    },
+    {
+      "dataset_id": "G0-WMESH-10-positive_gt30-11",
+      "grade": "G0",
+      "sample_path": "../third-round/samples/G0-WMESH-10-positive_gt30-11.syslog",
+      "sha256": "cd1ebec4a2ce507d8a65e7a6ee5d42e34acf3e426bb5675317a907f33059f0e9",
+      "source_record_ref": "39af51294c4e802f2e60c4605fe0cca2c8cb07d0f16b3bb3db99ca009d1ba7c7",
+      "source_db_sha256": "5a5404b2563c3602062893b2baea49e12d4d4e28fbaae81ada7223829154cb93",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "expected": {
+        "radio_body_exact_fields": {
+          "state": "PARSED",
+          "family": "WMESH",
+          "event_type": "MESH_LINKUP",
+          "reported_rssi": 24,
+          "previous_reported_rssi": null,
+          "physical_state": null,
+          "reason_code": null,
+          "switch_reason_code": null,
+          "old_active_link_missing": null,
+          "reported_peer_quantity": null,
+          "reported_link_quantity": null,
+          "reported_peer_radio_mode": 3
+        },
+        "header": {
+          "reported_hostname_equals": "DOT-HOST",
+          "reported_time_text_contains_year": "2026",
+          "reported_time_text_represents": "Dec 17 17:34:45 2026",
+          "device_time_with_offset": null
+        },
+        "raw_payload_sha256_equals": "cd1ebec4a2ce507d8a65e7a6ee5d42e34acf3e426bb5675317a907f33059f0e9"
+      },
+      "observed_prior_baseline": {
+        "radio_body_exact_fields": "PASS",
+        "header_hostname_equals": false,
+        "header_year_present": false,
+        "device_time_with_offset_is_null": true
+      },
+      "not_asserted": [
+        "exact textual normalization of header whitespace",
+        "actual device timezone",
+        "cross-record identity arithmetic",
+        "production persistence",
+        "parser repair status"
+      ]
+    },
+    {
+      "dataset_id": "G0-WMESH-10-receive_near-12",
+      "grade": "G0",
+      "sample_path": "../third-round/samples/G0-WMESH-10-receive_near-12.syslog",
+      "sha256": "59f8575a16b3bafec245993d1ab020d3ff30d465ef8ad83923bea3c7cb3955c2",
+      "source_record_ref": "a6e2d7a03e07048a23139eb568dd474da8aa1b4091fa5dd223d70ff0a12e53d8",
+      "source_db_sha256": "5a5404b2563c3602062893b2baea49e12d4d4e28fbaae81ada7223829154cb93",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "expected": {
+        "radio_body_exact_fields": {
+          "state": "PARSED",
+          "family": "WMESH",
+          "event_type": "MESH_LINKUP",
+          "reported_rssi": 18,
+          "previous_reported_rssi": null,
+          "physical_state": null,
+          "reason_code": null,
+          "switch_reason_code": null,
+          "old_active_link_missing": null,
+          "reported_peer_quantity": null,
+          "reported_link_quantity": null,
+          "reported_peer_radio_mode": 2
+        },
+        "header": {
+          "reported_hostname_equals": "DOT-HOST",
+          "reported_time_text_contains_year": "2026",
+          "reported_time_text_represents": "Dec 17 17:56:21 2026",
+          "device_time_with_offset": null
+        },
+        "raw_payload_sha256_equals": "59f8575a16b3bafec245993d1ab020d3ff30d465ef8ad83923bea3c7cb3955c2"
+      },
+      "observed_prior_baseline": {
+        "radio_body_exact_fields": "PASS",
+        "header_hostname_equals": false,
+        "header_year_present": false,
+        "device_time_with_offset_is_null": true
+      },
+      "not_asserted": [
+        "exact textual normalization of header whitespace",
+        "actual device timezone",
+        "cross-record identity arithmetic",
+        "production persistence",
+        "parser repair status"
+      ]
+    },
+    {
+      "dataset_id": "G0-WMESH-10-receive_near-13",
+      "grade": "G0",
+      "sample_path": "../third-round/samples/G0-WMESH-10-receive_near-13.syslog",
+      "sha256": "32b54a6d0b1341110024e0f4d53cb7450f1ad242a3ca7f2b257064f53b2e4e95",
+      "source_record_ref": "5d39d97a8a6dbc9f15e5c59053a43d081372fe67790d7ddd8dad634ee46d76e9",
+      "source_db_sha256": "5a5404b2563c3602062893b2baea49e12d4d4e28fbaae81ada7223829154cb93",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "expected": {
+        "radio_body_exact_fields": {
+          "state": "PARSED",
+          "family": "WMESH",
+          "event_type": "MESH_ACTIVELINK_SWITCH",
+          "reported_rssi": 21,
+          "previous_reported_rssi": 14,
+          "physical_state": null,
+          "reason_code": null,
+          "switch_reason_code": 4,
+          "old_active_link_missing": false,
+          "reported_peer_quantity": 7,
+          "reported_link_quantity": 3,
+          "reported_peer_radio_mode": null
+        },
+        "header": {
+          "reported_hostname_equals": "DOT-HOST",
+          "reported_time_text_contains_year": "2026",
+          "reported_time_text_represents": "Dec 17 17:57:04 2026",
+          "device_time_with_offset": null
+        },
+        "raw_payload_sha256_equals": "32b54a6d0b1341110024e0f4d53cb7450f1ad242a3ca7f2b257064f53b2e4e95"
+      },
+      "observed_prior_baseline": {
+        "radio_body_exact_fields": "PASS",
+        "header_hostname_equals": false,
+        "header_year_present": false,
+        "device_time_with_offset_is_null": true
+      },
+      "not_asserted": [
+        "exact textual normalization of header whitespace",
+        "actual device timezone",
+        "cross-record identity arithmetic",
+        "production persistence",
+        "parser repair status"
+      ]
+    },
+    {
+      "dataset_id": "G0-WMESH-10-negative_gt30-14",
+      "grade": "G0",
+      "sample_path": "../third-round/samples/G0-WMESH-10-negative_gt30-14.syslog",
+      "sha256": "3f5ffc8cbbb8ccf92591fb6fd5128429f07faed133eb324043c1f6009a6dcfd2",
+      "source_record_ref": "cadc3f6689e82e2ef65684a9576bcef2642244568deb7a7b6601acd4ccb6a14c",
+      "source_db_sha256": "5a5404b2563c3602062893b2baea49e12d4d4e28fbaae81ada7223829154cb93",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "expected": {
+        "radio_body_exact_fields": {
+          "state": "PARSED",
+          "family": "WMESH",
+          "event_type": "MESH_LINKUP",
+          "reported_rssi": 18,
+          "previous_reported_rssi": null,
+          "physical_state": null,
+          "reason_code": null,
+          "switch_reason_code": null,
+          "old_active_link_missing": null,
+          "reported_peer_quantity": null,
+          "reported_link_quantity": null,
+          "reported_peer_radio_mode": 2
+        },
+        "header": {
+          "reported_hostname_equals": "DOT-HOST",
+          "reported_time_text_contains_year": "2026",
+          "reported_time_text_represents": "Dec 17 19:08:36 2026",
+          "device_time_with_offset": null
+        },
+        "raw_payload_sha256_equals": "3f5ffc8cbbb8ccf92591fb6fd5128429f07faed133eb324043c1f6009a6dcfd2"
+      },
+      "observed_prior_baseline": {
+        "radio_body_exact_fields": "PASS",
+        "header_hostname_equals": false,
+        "header_year_present": false,
+        "device_time_with_offset_is_null": true
+      },
+      "not_asserted": [
+        "exact textual normalization of header whitespace",
+        "actual device timezone",
+        "cross-record identity arithmetic",
+        "production persistence",
+        "parser repair status"
+      ]
+    },
+    {
+      "dataset_id": "G0-WMESH-10-negative_gt30-15",
+      "grade": "G0",
+      "sample_path": "../third-round/samples/G0-WMESH-10-negative_gt30-15.syslog",
+      "sha256": "4b882bb9e238922d3a41b2daeb2043860ee344cf43fb5b2cfe038b2e46ee4b01",
+      "source_record_ref": "af68b1987887e57fefa91f6333f360496e0a5e833d511a5556e307bad49b9bfc",
+      "source_db_sha256": "5a5404b2563c3602062893b2baea49e12d4d4e28fbaae81ada7223829154cb93",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "expected": {
+        "radio_body_exact_fields": {
+          "state": "PARSED",
+          "family": "WMESH",
+          "event_type": "MESH_LINKUP",
+          "reported_rssi": 19,
+          "previous_reported_rssi": null,
+          "physical_state": null,
+          "reason_code": null,
+          "switch_reason_code": null,
+          "old_active_link_missing": null,
+          "reported_peer_quantity": null,
+          "reported_link_quantity": null,
+          "reported_peer_radio_mode": 2
+        },
+        "header": {
+          "reported_hostname_equals": "DOT-HOST",
+          "reported_time_text_contains_year": "2026",
+          "reported_time_text_represents": "Dec 17 19:08:40 2026",
+          "device_time_with_offset": null
+        },
+        "raw_payload_sha256_equals": "4b882bb9e238922d3a41b2daeb2043860ee344cf43fb5b2cfe038b2e46ee4b01"
+      },
+      "observed_prior_baseline": {
+        "radio_body_exact_fields": "PASS",
+        "header_hostname_equals": false,
+        "header_year_present": false,
+        "device_time_with_offset_is_null": true
+      },
+      "not_asserted": [
+        "exact textual normalization of header whitespace",
+        "actual device timezone",
+        "cross-record identity arithmetic",
+        "production persistence",
+        "parser repair status"
+      ]
+    },
+    {
+      "dataset_id": "G0-WMESH-10-device-16",
+      "grade": "G0",
+      "sample_path": "../third-round/samples/G0-WMESH-10-device-16.syslog",
+      "sha256": "0ea10995f3610d3db0852420caa3b6f90f70eb0f2cfa169d3ed1b6dccf71c995",
+      "source_record_ref": "8bdc2bd36288d8cc2caf798ece21966e2630b49765a92fd890b1b0280dcb76e7",
+      "source_db_sha256": "5a5404b2563c3602062893b2baea49e12d4d4e28fbaae81ada7223829154cb93",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "expected": {
+        "radio_body_exact_fields": {
+          "state": "PARSED",
+          "family": "WMESH",
+          "event_type": "MESH_LINKUP",
+          "reported_rssi": 17,
+          "previous_reported_rssi": null,
+          "physical_state": null,
+          "reason_code": null,
+          "switch_reason_code": null,
+          "old_active_link_missing": null,
+          "reported_peer_quantity": null,
+          "reported_link_quantity": null,
+          "reported_peer_radio_mode": 2
+        },
+        "header": {
+          "reported_hostname_equals": "DOT-HOST",
+          "reported_time_text_contains_year": "2026",
+          "reported_time_text_represents": "Dec 17 19:17:35 2026",
+          "device_time_with_offset": null
+        },
+        "raw_payload_sha256_equals": "0ea10995f3610d3db0852420caa3b6f90f70eb0f2cfa169d3ed1b6dccf71c995"
+      },
+      "observed_prior_baseline": {
+        "radio_body_exact_fields": "PASS",
+        "header_hostname_equals": false,
+        "header_year_present": false,
+        "device_time_with_offset_is_null": true
+      },
+      "not_asserted": [
+        "exact textual normalization of header whitespace",
+        "actual device timezone",
+        "cross-record identity arithmetic",
+        "production persistence",
+        "parser repair status"
+      ]
+    },
+    {
+      "dataset_id": "G0-WMESH-10-device-17",
+      "grade": "G0",
+      "sample_path": "../third-round/samples/G0-WMESH-10-device-17.syslog",
+      "sha256": "c9b58fa7fea7a02ec44f52e85e41c886e914bf73fa197c529e057269b2bc98b3",
+      "source_record_ref": "201acb071bd2e4f804945db48c33fa862197a1892aa63fb8018fbea6bf4a153e",
+      "source_db_sha256": "5a5404b2563c3602062893b2baea49e12d4d4e28fbaae81ada7223829154cb93",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "expected": {
+        "radio_body_exact_fields": {
+          "state": "PARSED",
+          "family": "WMESH",
+          "event_type": "MESH_LINKDOWN",
+          "reported_rssi": 15,
+          "previous_reported_rssi": null,
+          "physical_state": null,
+          "reason_code": "UNKNOWN",
+          "switch_reason_code": null,
+          "old_active_link_missing": null,
+          "reported_peer_quantity": null,
+          "reported_link_quantity": null,
+          "reported_peer_radio_mode": null
+        },
+        "header": {
+          "reported_hostname_equals": "DOT-HOST",
+          "reported_time_text_contains_year": "2026",
+          "reported_time_text_represents": "Dec 17 18:58:37 2026",
+          "device_time_with_offset": null
+        },
+        "raw_payload_sha256_equals": "c9b58fa7fea7a02ec44f52e85e41c886e914bf73fa197c529e057269b2bc98b3"
+      },
+      "observed_prior_baseline": {
+        "radio_body_exact_fields": "PASS",
+        "header_hostname_equals": false,
+        "header_year_present": false,
+        "device_time_with_offset_is_null": true
+      },
+      "not_asserted": [
+        "exact textual normalization of header whitespace",
+        "actual device timezone",
+        "cross-record identity arithmetic",
+        "production persistence",
+        "parser repair status"
+      ]
+    },
+    {
+      "dataset_id": "G1-FITAP-10-ADDR-01",
+      "grade": "G1",
+      "sample_path": "../third-round/samples/G1-FITAP-10-ADDR-01.json",
+      "sha256": "5c2d2acc8478eee5b9b945947c35da4bc4d5b23c99ad8a982a338a321a7d0aa8",
+      "source_record_ref": "3533e3f87baa4e1763397ddd9e4d10c70c6976d0fdec65b0af8d3a82408d5abe",
+      "source_db_sha256": "70dbc9680db9cfcae492b51cd3949a45bb58b77d40ccbe537041c7d95b5dfe2f",
+      "unknown_fields": [
+        "lease validity",
+        "previous AC if not explicit",
+        "replacement/retirement"
+      ],
+      "limitations": "G1 projection, no official imported V2 IDs; do not turn observed change into inferred lease interval or replacement",
+      "expected": {
+        "source_observation": {
+          "same_mac": true,
+          "same_serial": true,
+          "same_ac": true,
+          "address_changed": true
+        },
+        "v2_future_assertions": {
+          "same_integer_device_id": true,
+          "old_address_history_preserved": true,
+          "no_new_device_for_address_only": true
+        },
+        "lease_start_end": "UNKNOWN",
+        "retirement_or_physical_replacement": "UNKNOWN"
+      },
+      "observed_prior_baseline": {
+        "source_projection_match": "PASS",
+        "source_state_sha256_match": "PASS",
+        "V2_product": "NOT_RUN"
+      },
+      "not_asserted": [
+        "DHCP allocation method",
+        "actual integer number",
+        "historical address validity interval",
+        "production Current/History"
+      ]
+    },
+    {
+      "dataset_id": "G1-FITAP-10-ADDR-02",
+      "grade": "G1",
+      "sample_path": "../third-round/samples/G1-FITAP-10-ADDR-02.json",
+      "sha256": "56fa8befaac6a5ec53b90dcb86b4ca73f69004f71c01d3d91638d3f739f1cef0",
+      "source_record_ref": "49b0912b29ccd5a15c59ee701bfc1bc9cc0516f0a8fc563c8d1e435bb51a950a",
+      "source_db_sha256": "70dbc9680db9cfcae492b51cd3949a45bb58b77d40ccbe537041c7d95b5dfe2f",
+      "unknown_fields": [
+        "lease validity",
+        "previous AC if not explicit",
+        "replacement/retirement"
+      ],
+      "limitations": "G1 projection, no official imported V2 IDs; do not turn observed change into inferred lease interval or replacement",
+      "expected": {
+        "source_observation": {
+          "same_mac": true,
+          "same_serial": true,
+          "same_ac": true,
+          "address_changed": true
+        },
+        "v2_future_assertions": {
+          "same_integer_device_id": true,
+          "old_address_history_preserved": true,
+          "no_new_device_for_address_only": true
+        },
+        "lease_start_end": "UNKNOWN",
+        "retirement_or_physical_replacement": "UNKNOWN"
+      },
+      "observed_prior_baseline": {
+        "source_projection_match": "PASS",
+        "source_state_sha256_match": "PASS",
+        "V2_product": "NOT_RUN"
+      },
+      "not_asserted": [
+        "DHCP allocation method",
+        "actual integer number",
+        "historical address validity interval",
+        "production Current/History"
+      ]
+    },
+    {
+      "dataset_id": "G1-FITAP-10-ADDR-03",
+      "grade": "G1",
+      "sample_path": "../third-round/samples/G1-FITAP-10-ADDR-03.json",
+      "sha256": "4911e59304271e4f512606a27349b71cdad038272d31d64823e16e1db2c2adf3",
+      "source_record_ref": "19003e84481cabb735502d28b1116f5af373434d4c2e07ec08f641a5db17d9f9",
+      "source_db_sha256": "70dbc9680db9cfcae492b51cd3949a45bb58b77d40ccbe537041c7d95b5dfe2f",
+      "unknown_fields": [
+        "lease validity",
+        "previous AC if not explicit",
+        "replacement/retirement"
+      ],
+      "limitations": "G1 projection, no official imported V2 IDs; do not turn observed change into inferred lease interval or replacement",
+      "expected": {
+        "source_observation": {
+          "same_mac": true,
+          "same_serial": true,
+          "same_ac": true,
+          "address_changed": true
+        },
+        "v2_future_assertions": {
+          "same_integer_device_id": true,
+          "old_address_history_preserved": true,
+          "no_new_device_for_address_only": true
+        },
+        "lease_start_end": "UNKNOWN",
+        "retirement_or_physical_replacement": "UNKNOWN"
+      },
+      "observed_prior_baseline": {
+        "source_projection_match": "PASS",
+        "source_state_sha256_match": "PASS",
+        "V2_product": "NOT_RUN"
+      },
+      "not_asserted": [
+        "DHCP allocation method",
+        "actual integer number",
+        "historical address validity interval",
+        "production Current/History"
+      ]
+    }
+  ],
+  "additional_relationship_candidates_grade": "UNGRADED; D14/D15 unknown event-time identity and lease evidence must not become Golden truth"
+}

@@ -1,0 +1,533 @@
+{
+  "classification": {
+    "E09-archive": {
+      "device_db_sha256": "162bfffb74099677aba0040deba197d8d8473cf70a68c5d179b9cc9e9788188b",
+      "online_db_sha256": "df419d7a07d3d2735312f4401b6f2e6220dd860daf7a3892347c10f4d7c65d43",
+      "online_reason_cross_tab": [
+        {
+          "stored_status": "unresolved",
+          "stored_reason": "exact_alias_not_found",
+          "peer_current_alias": "NO_CURRENT_ALIAS",
+          "local_current_alias": "MULTIPLE_CURRENT_ALIASES",
+          "historical_peer_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "rows": 22
+        },
+        {
+          "stored_status": "unresolved",
+          "stored_reason": "exact_alias_not_found",
+          "peer_current_alias": "NO_CURRENT_ALIAS",
+          "local_current_alias": "NO_CURRENT_ALIAS",
+          "historical_peer_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "rows": 38
+        },
+        {
+          "stored_status": "unresolved",
+          "stored_reason": "exact_alias_not_found",
+          "peer_current_alias": "NO_CURRENT_ALIAS",
+          "local_current_alias": "ONE_CURRENT_ALIAS",
+          "historical_peer_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "rows": 32182
+        }
+      ],
+      "online_examples": [
+        {
+          "record_ref": "360bd4d81958cc2c59f03fe09b3ac9d3c02c254cbcbb2aabe39950f248d22d5f",
+          "snapshot_ref": "58c64a18320588b1d8f253dc684547f4d823a922b9c9c4fc7f6d0422793a99fb",
+          "source_db_sha256": "df419d7a07d3d2735312f4401b6f2e6220dd860daf7a3892347c10f4d7c65d43",
+          "stored_status": "unresolved",
+          "stored_reason": "exact_alias_not_found",
+          "peer_alias_cardinality": 0,
+          "local_alias_cardinality": 1,
+          "peer_historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "matched_ap_mac_present": false,
+          "matched_radio_present": false,
+          "expected_relationship": "UNKNOWN"
+        },
+        {
+          "record_ref": "ca8c04abd2f07454297b98cf3c19ebde7e90f7142ce9d059bb3c429e5c2a7370",
+          "snapshot_ref": "517b1f77877a709e74ed47c438e433f2731dfc5b5c747e029d890e7b480842aa",
+          "source_db_sha256": "df419d7a07d3d2735312f4401b6f2e6220dd860daf7a3892347c10f4d7c65d43",
+          "stored_status": "unresolved",
+          "stored_reason": "exact_alias_not_found",
+          "peer_alias_cardinality": 0,
+          "local_alias_cardinality": 2,
+          "peer_historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "matched_ap_mac_present": false,
+          "matched_radio_present": false,
+          "expected_relationship": "UNKNOWN"
+        },
+        {
+          "record_ref": "b69db7e750f73a6848bac3386ba477b0ac42f5458b9260f8913b0f0d92745e77",
+          "snapshot_ref": "1b8819aa067232ab8df2163cdd7ec177076074ad306605309be350f0915f77b1",
+          "source_db_sha256": "df419d7a07d3d2735312f4401b6f2e6220dd860daf7a3892347c10f4d7c65d43",
+          "stored_status": "unresolved",
+          "stored_reason": "exact_alias_not_found",
+          "peer_alias_cardinality": 0,
+          "local_alias_cardinality": 0,
+          "peer_historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "matched_ap_mac_present": false,
+          "matched_radio_present": false,
+          "expected_relationship": "UNKNOWN"
+        }
+      ],
+      "snapshot_index_status": {
+        "not_checked": 1350
+      },
+      "offline_cross_tab": [
+        {
+          "stored_status": "ambiguous",
+          "stored_reason": "duplicate_exact_alias",
+          "current_alias": "MULTIPLE_CURRENT_ALIASES",
+          "historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "rows": 1349
+        },
+        {
+          "stored_status": "matched",
+          "stored_reason": "switch_station_missing",
+          "current_alias": "ONE_CURRENT_ALIAS",
+          "historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "rows": 77918
+        },
+        {
+          "stored_status": "unresolved",
+          "stored_reason": "exact_alias_not_found",
+          "current_alias": "NO_CURRENT_ALIAS",
+          "historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "rows": 3015
+        }
+      ],
+      "offline_examples": [
+        {
+          "record_ref": "cfbd11709d9c2826ea57f047e170865072418137cd7894f4b6a043bd53916cd6",
+          "source_db_sha256": "8983e518911f77d4716e5a7eeb44c804b80866354a602c8914fe41a3074a5f47",
+          "source_ref": "41ce17b491fc8dd1abd29481a32c05f7091e24398f26059282179ae1c008a54c",
+          "source_line_number": 53623,
+          "raw_offset_start": 3369329,
+          "stored_status": "matched",
+          "stored_reason": "switch_station_missing",
+          "current_alias_cardinality": 1,
+          "historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "matched_ap_mac_present": true,
+          "matched_radio_present": true,
+          "expected_relationship": "UNKNOWN unless separately event-time proven"
+        },
+        {
+          "record_ref": "c729d742ffbc5aa5abeaea7122b5c275bad2d28a4d2574c9c3a50a251f60cdb3",
+          "source_db_sha256": "3c00c106836530add8bd01092e39148fa8d633c90a21375d674891ce4ddf9a33",
+          "source_ref": "195527caa2431b6f55df0f3d709a008dd723a09df7008931b8163b7c5055b297",
+          "source_line_number": 14710,
+          "raw_offset_start": 1601084,
+          "stored_status": "unresolved",
+          "stored_reason": "exact_alias_not_found",
+          "current_alias_cardinality": 0,
+          "historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "matched_ap_mac_present": false,
+          "matched_radio_present": false,
+          "expected_relationship": "UNKNOWN unless separately event-time proven"
+        },
+        {
+          "record_ref": "4a7453d3d9ac63dba25f6432cca1158bd460b7d680e9f92e532dcaa81fc06c4e",
+          "source_db_sha256": "3c00c106836530add8bd01092e39148fa8d633c90a21375d674891ce4ddf9a33",
+          "source_ref": "195527caa2431b6f55df0f3d709a008dd723a09df7008931b8163b7c5055b297",
+          "source_line_number": 51072,
+          "raw_offset_start": 5530711,
+          "stored_status": "ambiguous",
+          "stored_reason": "duplicate_exact_alias",
+          "current_alias_cardinality": 2,
+          "historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "matched_ap_mac_present": false,
+          "matched_radio_present": false,
+          "expected_relationship": "UNKNOWN unless separately event-time proven"
+        }
+      ],
+      "offline_db_checks": [
+        {
+          "sha256": "8983e518911f77d4716e5a7eeb44c804b80866354a602c8914fe41a3074a5f47",
+          "rows": 419
+        },
+        {
+          "sha256": "3c00c106836530add8bd01092e39148fa8d633c90a21375d674891ce4ddf9a33",
+          "rows": 37015
+        },
+        {
+          "sha256": "4b4cbd09eb9c41e5685247ba882bf8b321e3f7d0acd055c62626d3a20f7a4cbd",
+          "rows": 4861
+        },
+        {
+          "sha256": "18e853be22a3c0ee46b274def1a4ba31a4dee7d0d075242e89f4d0cc09867ef1",
+          "rows": 1201
+        },
+        {
+          "sha256": "08746ee7562bf3bf73bae060e5ca8e2b141ddc1a003ed69a5625396c61ab2810",
+          "rows": 38786
+        }
+      ],
+      "historical_radio_mac_groups": 625,
+      "limitations": "Current alias snapshot not a historical validity interval. Historical radio match compares exact stored observation timestamp only; absence is not proof of no real AP. No name/IP fallback."
+    },
+    "E10-archive": {
+      "device_db_sha256": "70dbc9680db9cfcae492b51cd3949a45bb58b77d40ccbe537041c7d95b5dfe2f",
+      "online_db_sha256": "26fc0b3d596c6564595eef4e4c96fa264522305aa8aeadff53d4ef9010a5d3f7",
+      "online_reason_cross_tab": [
+        {
+          "stored_status": "unresolved",
+          "stored_reason": "exact_alias_not_found",
+          "peer_current_alias": "NO_CURRENT_ALIAS",
+          "local_current_alias": "ONE_CURRENT_ALIAS",
+          "historical_peer_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "rows": 109501
+        }
+      ],
+      "online_examples": [
+        {
+          "record_ref": "15b6d2addcb9421fb4323ee4daa34046e7adb21b762ea019575dc858bf59aefb",
+          "snapshot_ref": "03393e3c4ee568c2f1ea8c6d40460cad2d1af6da496b00303699b7ea56063c4e",
+          "source_db_sha256": "26fc0b3d596c6564595eef4e4c96fa264522305aa8aeadff53d4ef9010a5d3f7",
+          "stored_status": "unresolved",
+          "stored_reason": "exact_alias_not_found",
+          "peer_alias_cardinality": 0,
+          "local_alias_cardinality": 1,
+          "peer_historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "matched_ap_mac_present": false,
+          "matched_radio_present": false,
+          "expected_relationship": "UNKNOWN"
+        }
+      ],
+      "snapshot_index_status": {
+        "not_checked": 263
+      },
+      "offline_cross_tab": [
+        {
+          "stored_status": "matched",
+          "stored_reason": "station_topology_missing",
+          "current_alias": "ONE_CURRENT_ALIAS",
+          "historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "rows": 69
+        },
+        {
+          "stored_status": "matched",
+          "stored_reason": "switch_station_missing",
+          "current_alias": "ONE_CURRENT_ALIAS",
+          "historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "rows": 839643
+        },
+        {
+          "stored_status": "unresolved",
+          "stored_reason": "BLANK_OR_OTHER",
+          "current_alias": "ONE_CURRENT_ALIAS",
+          "historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "rows": 244343
+        }
+      ],
+      "offline_examples": [
+        {
+          "record_ref": "00b9123c7ea2a886249f6c8975752b57ac95d30583a7a56fb013dd6036c9b282",
+          "source_db_sha256": "75c84123640ed4885a57413c0968ddb2ce3f84e3a9ff97d0bdf33f149cbf819b",
+          "source_ref": "5a81e5631ebf299dddf339c05fede9435e078b74d2caf8b45d71dbfeb021a930",
+          "source_line_number": 4,
+          "raw_offset_start": 345,
+          "stored_status": "matched",
+          "stored_reason": "switch_station_missing",
+          "current_alias_cardinality": 1,
+          "historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "matched_ap_mac_present": true,
+          "matched_radio_present": true,
+          "expected_relationship": "UNKNOWN unless separately event-time proven"
+        },
+        {
+          "record_ref": "fd54f0f14ad6bda4826e58681f0820323e11ecaf5d8ecaae963e0a69b3afcad5",
+          "source_db_sha256": "5bd8898c3f702c27115d9937a6d578d40a6f2e82c5500239115ab8f304730e67",
+          "source_ref": "ef7c6e67cd6703b27a5d4fd6f1c32352feafc8b473785a19b8ca4e0dcf5c3aeb",
+          "source_line_number": 132862,
+          "raw_offset_start": 14628957,
+          "stored_status": "matched",
+          "stored_reason": "station_topology_missing",
+          "current_alias_cardinality": 1,
+          "historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "matched_ap_mac_present": true,
+          "matched_radio_present": true,
+          "expected_relationship": "UNKNOWN unless separately event-time proven"
+        },
+        {
+          "record_ref": "d0ca776655943fcaa6936614b763dfb719c6496d4b7baf1c8e48ba4fd070cec9",
+          "source_db_sha256": "bca980294bf4b564ca6c142147da9c8c1d520689049537c56a0ea8774e35d3a0",
+          "source_ref": "9cca8ae31ca839bb2b9bfc63442e15327b515ad49e7f386ce6d82bace26388f7",
+          "source_line_number": 4,
+          "raw_offset_start": 345,
+          "stored_status": "unresolved",
+          "stored_reason": "BLANK_OR_OTHER",
+          "current_alias_cardinality": 1,
+          "historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "matched_ap_mac_present": false,
+          "matched_radio_present": false,
+          "expected_relationship": "UNKNOWN unless separately event-time proven"
+        }
+      ],
+      "offline_db_checks": [
+        {
+          "sha256": "75c84123640ed4885a57413c0968ddb2ce3f84e3a9ff97d0bdf33f149cbf819b",
+          "rows": 115407
+        },
+        {
+          "sha256": "c65406b63b0cfc0ece634c88035a55037746928c0b8e332c35cad5f768db7be3",
+          "rows": 114414
+        },
+        {
+          "sha256": "1c8b9ceebadffcb8269fb031e62eafe3b45d49e0d533e62503d476929b946868",
+          "rows": 1556
+        },
+        {
+          "sha256": "5bd8898c3f702c27115d9937a6d578d40a6f2e82c5500239115ab8f304730e67",
+          "rows": 112289
+        },
+        {
+          "sha256": "673665d7537df09432ea04e1988b970857e45374c889e7ac6ab656bd019d0cf6",
+          "rows": 37289
+        },
+        {
+          "sha256": "56fa344be5adf1711ed48741e363e89d02bbbb5db26018000a0d80011f0a5138",
+          "rows": 85067
+        },
+        {
+          "sha256": "20898d3ee699315d96db8cea939c1d932fae71b4140cc6a89223faaaeabe1f97",
+          "rows": 113310
+        },
+        {
+          "sha256": "3c2893bd92e44232d146311d2fd5e3c78c96551c0c61b1f4216713ffdce79774",
+          "rows": 112221
+        },
+        {
+          "sha256": "cfdc5c74eb6943378c24e486aae00c7c04d010e6d970e2d6c8d38697a4611928",
+          "rows": 26508
+        },
+        {
+          "sha256": "f6b1b569b41105a32870a7f89e39f5c93353f6d959afbb0ef1c2492c200e2c43",
+          "rows": 1307
+        },
+        {
+          "sha256": "bca980294bf4b564ca6c142147da9c8c1d520689049537c56a0ea8774e35d3a0",
+          "rows": 111359
+        },
+        {
+          "sha256": "34d2e1ff49d8f1c72a69589d6c0313c65826e02b2624c5b17f2ffc14f4fd86f2",
+          "rows": 37480
+        },
+        {
+          "sha256": "2f54cd6688d08e30ecaf4fac1b591c6e3e9e314a6f98501e392ebef2d14cb077",
+          "rows": 21231
+        },
+        {
+          "sha256": "5027ce7f98bc676d4e1f4e2f6bf47976c55387628cde67524bd2815e504cb76a",
+          "rows": 0
+        },
+        {
+          "sha256": "ae2652f331b9bfefb64c2a22cd737353656de892c96f28381225d393250d7cd6",
+          "rows": 7207
+        },
+        {
+          "sha256": "ff7d4f0c5a8d106dce551030878d152f7e64c3cc8d3c78fbbce885dd2c97dabf",
+          "rows": 57722
+        },
+        {
+          "sha256": "fe952cbe455edad7da95294d4b2f1b473b91052bce61e2f217621ee1e0d7b9f1",
+          "rows": 8286
+        },
+        {
+          "sha256": "43af81a083d68a4b56a82fedba33dc541658bde9a0d6d3be25f1fdcaedfbad5d",
+          "rows": 9649
+        },
+        {
+          "sha256": "3fc7ffff0b3ce1f5d08fe9d2f74441a4af0e23c7d36084b4e4854857de94fb8f",
+          "rows": 111753
+        }
+      ],
+      "historical_radio_mac_groups": 2654,
+      "limitations": "Current alias snapshot not a historical validity interval. Historical radio match compares exact stored observation timestamp only; absence is not proof of no real AP. No name/IP fallback."
+    }
+  },
+  "offline_reason_detail": {
+    "E09-archive": {
+      "coverage": [
+        {
+          "stored_status": "ambiguous",
+          "reason_presence": "PRESENT",
+          "rows": 1349,
+          "site_present": 0,
+          "section_present": 0,
+          "radio_present": 0,
+          "line_and_offset_present": 1349
+        },
+        {
+          "stored_status": "matched",
+          "reason_presence": "PRESENT",
+          "rows": 77918,
+          "site_present": 0,
+          "section_present": 0,
+          "radio_present": 77918,
+          "line_and_offset_present": 77918
+        },
+        {
+          "stored_status": "unresolved",
+          "reason_presence": "PRESENT",
+          "rows": 3015,
+          "site_present": 0,
+          "section_present": 0,
+          "radio_present": 0,
+          "line_and_offset_present": 3015
+        }
+      ],
+      "source_examples": [
+        {
+          "record_ref": "cfbd11709d9c2826ea57f047e170865072418137cd7894f4b6a043bd53916cd6",
+          "source_db_sha256": "8983e518911f77d4716e5a7eeb44c804b80866354a602c8914fe41a3074a5f47",
+          "source_ref": "41ce17b491fc8dd1abd29481a32c05f7091e24398f26059282179ae1c008a54c",
+          "source_line_number": 53623,
+          "raw_offset_start": 3369329,
+          "stored_status": "matched",
+          "stored_reason": "switch_station_missing",
+          "current_alias_cardinality": 1,
+          "historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "matched_ap_mac_present": true,
+          "matched_radio_present": true,
+          "expected_relationship": "UNKNOWN unless separately event-time proven",
+          "reason_presence": "PRESENT",
+          "source_hashes": {
+            "sha256": "c453269e4737c27af13c0b9decd87395bd41a94d49d72d8ab27b99c5195513f3",
+            "raw_sha256": "c453269e4737c27af13c0b9decd87395bd41a94d49d72d8ab27b99c5195513f3",
+            "content_sha256": "4449c74ec35ae240575e80a6f17aa4394423eae224bcd64688b65e4923f96720",
+            "archive_sha256": null
+          }
+        },
+        {
+          "record_ref": "c729d742ffbc5aa5abeaea7122b5c275bad2d28a4d2574c9c3a50a251f60cdb3",
+          "source_db_sha256": "3c00c106836530add8bd01092e39148fa8d633c90a21375d674891ce4ddf9a33",
+          "source_ref": "195527caa2431b6f55df0f3d709a008dd723a09df7008931b8163b7c5055b297",
+          "source_line_number": 14710,
+          "raw_offset_start": 1601084,
+          "stored_status": "unresolved",
+          "stored_reason": "exact_alias_not_found",
+          "current_alias_cardinality": 0,
+          "historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "matched_ap_mac_present": false,
+          "matched_radio_present": false,
+          "expected_relationship": "UNKNOWN unless separately event-time proven",
+          "reason_presence": "PRESENT",
+          "source_hashes": {
+            "sha256": "4800d02ec0d961d866057730551ea53b7659338eab0c608a45bf16163cd814ef",
+            "raw_sha256": "4800d02ec0d961d866057730551ea53b7659338eab0c608a45bf16163cd814ef",
+            "content_sha256": "28d1dc0afdb5b9756f31df225751b8ce1b1dffec049ce1769c18c8c63555fe2c",
+            "archive_sha256": null
+          }
+        },
+        {
+          "record_ref": "4a7453d3d9ac63dba25f6432cca1158bd460b7d680e9f92e532dcaa81fc06c4e",
+          "source_db_sha256": "3c00c106836530add8bd01092e39148fa8d633c90a21375d674891ce4ddf9a33",
+          "source_ref": "195527caa2431b6f55df0f3d709a008dd723a09df7008931b8163b7c5055b297",
+          "source_line_number": 51072,
+          "raw_offset_start": 5530711,
+          "stored_status": "ambiguous",
+          "stored_reason": "duplicate_exact_alias",
+          "current_alias_cardinality": 2,
+          "historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "matched_ap_mac_present": false,
+          "matched_radio_present": false,
+          "expected_relationship": "UNKNOWN unless separately event-time proven",
+          "reason_presence": "PRESENT",
+          "source_hashes": {
+            "sha256": "4800d02ec0d961d866057730551ea53b7659338eab0c608a45bf16163cd814ef",
+            "raw_sha256": "4800d02ec0d961d866057730551ea53b7659338eab0c608a45bf16163cd814ef",
+            "content_sha256": "28d1dc0afdb5b9756f31df225751b8ce1b1dffec049ce1769c18c8c63555fe2c",
+            "archive_sha256": null
+          }
+        }
+      ]
+    },
+    "E10-archive": {
+      "coverage": [
+        {
+          "stored_status": "matched",
+          "reason_presence": "PRESENT",
+          "rows": 839712,
+          "site_present": 0,
+          "section_present": 0,
+          "radio_present": 839712,
+          "line_and_offset_present": 839712
+        },
+        {
+          "stored_status": "unresolved",
+          "reason_presence": "EMPTY",
+          "rows": 244343,
+          "site_present": 0,
+          "section_present": 0,
+          "radio_present": 0,
+          "line_and_offset_present": 244343
+        }
+      ],
+      "source_examples": [
+        {
+          "record_ref": "00b9123c7ea2a886249f6c8975752b57ac95d30583a7a56fb013dd6036c9b282",
+          "source_db_sha256": "75c84123640ed4885a57413c0968ddb2ce3f84e3a9ff97d0bdf33f149cbf819b",
+          "source_ref": "5a81e5631ebf299dddf339c05fede9435e078b74d2caf8b45d71dbfeb021a930",
+          "source_line_number": 4,
+          "raw_offset_start": 345,
+          "stored_status": "matched",
+          "stored_reason": "switch_station_missing",
+          "current_alias_cardinality": 1,
+          "historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "matched_ap_mac_present": true,
+          "matched_radio_present": true,
+          "expected_relationship": "UNKNOWN unless separately event-time proven",
+          "reason_presence": "PRESENT",
+          "source_hashes": {
+            "sha256": "def185f8983b98bc0f32ef39302a21df28602c2cf5daaa951cbb4fd76dc76377",
+            "raw_sha256": "def185f8983b98bc0f32ef39302a21df28602c2cf5daaa951cbb4fd76dc76377",
+            "content_sha256": "8e2efa6bbc6b5f697faa88198f64420ed154116e2da92f8c4ad3e9811ca4ccb7",
+            "archive_sha256": null
+          }
+        },
+        {
+          "record_ref": "fd54f0f14ad6bda4826e58681f0820323e11ecaf5d8ecaae963e0a69b3afcad5",
+          "source_db_sha256": "5bd8898c3f702c27115d9937a6d578d40a6f2e82c5500239115ab8f304730e67",
+          "source_ref": "ef7c6e67cd6703b27a5d4fd6f1c32352feafc8b473785a19b8ca4e0dcf5c3aeb",
+          "source_line_number": 132862,
+          "raw_offset_start": 14628957,
+          "stored_status": "matched",
+          "stored_reason": "station_topology_missing",
+          "current_alias_cardinality": 1,
+          "historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "matched_ap_mac_present": true,
+          "matched_radio_present": true,
+          "expected_relationship": "UNKNOWN unless separately event-time proven",
+          "reason_presence": "PRESENT",
+          "source_hashes": {
+            "sha256": "947c69628434e85291c498900870fa32b02ff8f57f3e67e72ff5fc54dbf64f50",
+            "raw_sha256": "947c69628434e85291c498900870fa32b02ff8f57f3e67e72ff5fc54dbf64f50",
+            "content_sha256": "82b07650faaf28f9d9192aa3304f94cdb6ebd9f984bebfd6c4bfb3fbb13c466c",
+            "archive_sha256": null
+          }
+        },
+        {
+          "record_ref": "d0ca776655943fcaa6936614b763dfb719c6496d4b7baf1c8e48ba4fd070cec9",
+          "source_db_sha256": "bca980294bf4b564ca6c142147da9c8c1d520689049537c56a0ea8774e35d3a0",
+          "source_ref": "9cca8ae31ca839bb2b9bfc63442e15327b515ad49e7f386ce6d82bace26388f7",
+          "source_line_number": 4,
+          "raw_offset_start": 345,
+          "stored_status": "unresolved",
+          "stored_reason": "BLANK_OR_OTHER",
+          "current_alias_cardinality": 1,
+          "historical_radio_observation": "NO_HISTORIC_RADIO_OBSERVATION",
+          "matched_ap_mac_present": false,
+          "matched_radio_present": false,
+          "expected_relationship": "UNKNOWN unless separately event-time proven",
+          "reason_presence": "EMPTY",
+          "source_hashes": {
+            "sha256": "10bb7b2baa6a5d2b76edb29df4aa80d85c68898b2cccd33c56fc4753e8353f93",
+            "raw_sha256": "10bb7b2baa6a5d2b76edb29df4aa80d85c68898b2cccd33c56fc4753e8353f93",
+            "content_sha256": "4776f15e1ac36823e2f081c039f2dc5139885eda95d9d1a34c8498e59c626558",
+            "archive_sha256": null
+          }
+        }
+      ]
+    }
+  }
+}

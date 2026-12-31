@@ -1,0 +1,364 @@
+{
+  "archive": {
+    "E09-archive": {
+      "source_db_sha256": "162bfffb74099677aba0040deba197d8d8473cf70a68c5d179b9cc9e9788188b",
+      "counts": {
+        "paired_address_moves": 97,
+        "same_mac_and_serial_moves": 97,
+        "explicit_same_ac_moves": 97,
+        "explicit_dhcp_lease_field_moves": 0
+      },
+      "historic_reuse_groups": 95,
+      "reuse_time_class": {
+        "multiple_mac_only_when_including_undated_previous_state": 95,
+        "ac_apid_slots_with_multiple_mac_serial_uuid": 0,
+        "uuid_with_multiple_mac": 0,
+        "uuid_with_multiple_serial": 0
+      },
+      "ordered_evidence": [],
+      "dhcp_assignment": "UNKNOWN: no lease or DHCP transaction fields in paired states",
+      "physical_replacement": "UNKNOWN: slot/apid is not proof of physical location or retirement/commissioning",
+      "multi_mac_serial_uuid_pair_groups": 95,
+      "undated_reuse_examples": [
+        {
+          "ip_group_ref": "c31e5f0df3b622fbb6576107220ca76c12c647ca0512d771c9585f145c506c34",
+          "same_ip": true,
+          "distinct_recorded_mac_serial_uuid": true,
+          "identity_a": {
+            "identity_alias": "IDENTITY-A",
+            "state_kind": "PREVIOUS",
+            "record_ref": "51ecbce52307695fa67e9e5e5b7f6c6fd55ec7b4839ec4df05836662043399de",
+            "state_sha256": "07fec17241166cce6db0f6fb3e55d7e70c9f404b3f19b64beffad41d8d5048ab",
+            "state_observation_time": "UNKNOWN"
+          },
+          "identity_b": {
+            "identity_alias": "IDENTITY-B",
+            "state_kind": "CURRENT",
+            "record_ref": "15bc682296ccabe15a5e8c1d2bf51605dc9a1b54ff2e698023c54bdefee8cc92",
+            "state_sha256": "5f320a5e5d3cc5d0da810699bfc5a51a42936a170856a0ea67e6e441dd98467b",
+            "state_observation_time": "2026-12-17T16:50:24"
+          },
+          "current_or_concurrent_occupancy": "UNKNOWN",
+          "lease_start_end": "UNKNOWN",
+          "true_physical_replacement": "UNKNOWN",
+          "expected": "Do not coalesce by IP; ordered lease or replacement not established."
+        },
+        {
+          "ip_group_ref": "aea8e083aaa5bf764463a5517969933965ad56a8247c570713909ec530fa381d",
+          "same_ip": true,
+          "distinct_recorded_mac_serial_uuid": true,
+          "identity_a": {
+            "identity_alias": "IDENTITY-A",
+            "state_kind": "CURRENT",
+            "record_ref": "51ecbce52307695fa67e9e5e5b7f6c6fd55ec7b4839ec4df05836662043399de",
+            "state_sha256": "7a8998a140a0c6fbd6c01a1302fc42239fc68534d041f1a8452dee888cc729a5",
+            "state_observation_time": "2026-12-17T16:50:24"
+          },
+          "identity_b": {
+            "identity_alias": "IDENTITY-B",
+            "state_kind": "PREVIOUS",
+            "record_ref": "fbbbc6121e29ed1da4e4765679876f0daa77f5bbb5fcc5622784072a0666eafd",
+            "state_sha256": "02281297a1d96785033dc8afbb1b101337efe53b2381a0d5414655a9b9872678",
+            "state_observation_time": "UNKNOWN"
+          },
+          "current_or_concurrent_occupancy": "UNKNOWN",
+          "lease_start_end": "UNKNOWN",
+          "true_physical_replacement": "UNKNOWN",
+          "expected": "Do not coalesce by IP; ordered lease or replacement not established."
+        },
+        {
+          "ip_group_ref": "ed39bb3763c3b7355f49a4d21cd168c888ebaa2de026f05f155e64cd3c27a3e0",
+          "same_ip": true,
+          "distinct_recorded_mac_serial_uuid": true,
+          "identity_a": {
+            "identity_alias": "IDENTITY-A",
+            "state_kind": "PREVIOUS",
+            "record_ref": "82fd7573898f6c9ac06f22bc62b7ebb702ed62b10e8049f7268dbb419bedfc13",
+            "state_sha256": "d101e73de99170827ff67173a2b4b74430fb4bc7ea15fefc6cc282e9268cacc1",
+            "state_observation_time": "UNKNOWN"
+          },
+          "identity_b": {
+            "identity_alias": "IDENTITY-B",
+            "state_kind": "CURRENT",
+            "record_ref": "0943a42fb87423fa715174f5327f5a03804dc988efbf5c5256588ad4b4f222e0",
+            "state_sha256": "e5781312304ba58e2ec5b19c996697efe0c654df584958758fbc24a9b4099d11",
+            "state_observation_time": "2026-12-17T16:50:24"
+          },
+          "current_or_concurrent_occupancy": "UNKNOWN",
+          "lease_start_end": "UNKNOWN",
+          "true_physical_replacement": "UNKNOWN",
+          "expected": "Do not coalesce by IP; ordered lease or replacement not established."
+        },
+        {
+          "ip_group_ref": "6b8d454fe9f3e5424f0c7dc182fc2f5bc76031f3fbf77eb373156bab22288dbc",
+          "same_ip": true,
+          "distinct_recorded_mac_serial_uuid": true,
+          "identity_a": {
+            "identity_alias": "IDENTITY-A",
+            "state_kind": "CURRENT",
+            "record_ref": "82fd7573898f6c9ac06f22bc62b7ebb702ed62b10e8049f7268dbb419bedfc13",
+            "state_sha256": "1ff24c2f0d1e426a2324c52bd01de033b90c07cc1bc8dede4c8ba69f29b21b93",
+            "state_observation_time": "2026-12-17T16:50:24"
+          },
+          "identity_b": {
+            "identity_alias": "IDENTITY-B",
+            "state_kind": "PREVIOUS",
+            "record_ref": "4d502724b79767a58ea7a5bc0707c7bb76dfca6f092bc9fa6c0d6dbb503f1513",
+            "state_sha256": "50efcf728bd897da9c16cf3041c33bfbdf3b2aeb5a35ab98a23d2b907bf5b60e",
+            "state_observation_time": "UNKNOWN"
+          },
+          "current_or_concurrent_occupancy": "UNKNOWN",
+          "lease_start_end": "UNKNOWN",
+          "true_physical_replacement": "UNKNOWN",
+          "expected": "Do not coalesce by IP; ordered lease or replacement not established."
+        },
+        {
+          "ip_group_ref": "62f16c0ef72cef87f1369128e39c88cade5f3f627426cc451b2ac25455698ca1",
+          "same_ip": true,
+          "distinct_recorded_mac_serial_uuid": true,
+          "identity_a": {
+            "identity_alias": "IDENTITY-A",
+            "state_kind": "PREVIOUS",
+            "record_ref": "c2b6015ca9ad5f83837216c6048589f25ef97a7d711a2d7dfa214f2722874aa1",
+            "state_sha256": "a906ff0b368e878574ab68ec8a8642684d60cbed4afde9748d8a1b8fcd0e62d1",
+            "state_observation_time": "UNKNOWN"
+          },
+          "identity_b": {
+            "identity_alias": "IDENTITY-B",
+            "state_kind": "CURRENT",
+            "record_ref": "66b5c1c088f07130f62b0bb4d391a45a0eb80ee3170e9f9dd6f3de4173cae959",
+            "state_sha256": "968778f44e8df619b7136769cd178ab1cc319a8cb4ee8e65cb9101e662fd026f",
+            "state_observation_time": "2026-12-17T16:50:24"
+          },
+          "current_or_concurrent_occupancy": "UNKNOWN",
+          "lease_start_end": "UNKNOWN",
+          "true_physical_replacement": "UNKNOWN",
+          "expected": "Do not coalesce by IP; ordered lease or replacement not established."
+        },
+        {
+          "ip_group_ref": "65871fcdfa8703cab51ac5af61c33719aa3c10f061aca035ffd5c9b7168f805f",
+          "same_ip": true,
+          "distinct_recorded_mac_serial_uuid": true,
+          "identity_a": {
+            "identity_alias": "IDENTITY-A",
+            "state_kind": "CURRENT",
+            "record_ref": "c2b6015ca9ad5f83837216c6048589f25ef97a7d711a2d7dfa214f2722874aa1",
+            "state_sha256": "b30790c72a179bf0b45a8b83a4a8c5480a37db8cd0c6030191dcd457bf178070",
+            "state_observation_time": "2026-12-17T16:50:24"
+          },
+          "identity_b": {
+            "identity_alias": "IDENTITY-B",
+            "state_kind": "PREVIOUS",
+            "record_ref": "186f51d7efaeef9cc070332bbe24f84771325ef7756302bcb9f6189bc71e2205",
+            "state_sha256": "2eb30b2fdc1bfcf4e4ff9cfab8bf7abed17bab35e31f200d6ad33b6428aec592",
+            "state_observation_time": "UNKNOWN"
+          },
+          "current_or_concurrent_occupancy": "UNKNOWN",
+          "lease_start_end": "UNKNOWN",
+          "true_physical_replacement": "UNKNOWN",
+          "expected": "Do not coalesce by IP; ordered lease or replacement not established."
+        }
+      ]
+    },
+    "E10-archive": {
+      "source_db_sha256": "70dbc9680db9cfcae492b51cd3949a45bb58b77d40ccbe537041c7d95b5dfe2f",
+      "counts": {
+        "paired_address_moves": 639,
+        "same_mac_and_serial_moves": 639,
+        "explicit_same_ac_moves": 639,
+        "explicit_dhcp_lease_field_moves": 0
+      },
+      "historic_reuse_groups": 621,
+      "reuse_time_class": {
+        "multiple_mac_only_when_including_undated_previous_state": 621,
+        "ac_apid_slots_with_multiple_mac_serial_uuid": 0,
+        "uuid_with_multiple_mac": 0,
+        "uuid_with_multiple_serial": 0
+      },
+      "ordered_evidence": [],
+      "dhcp_assignment": "UNKNOWN: no lease or DHCP transaction fields in paired states",
+      "physical_replacement": "UNKNOWN: slot/apid is not proof of physical location or retirement/commissioning",
+      "multi_mac_serial_uuid_pair_groups": 621,
+      "undated_reuse_examples": [
+        {
+          "ip_group_ref": "640fd60b31df2c3dfb6eb3f12eac270d3da64df7f7242e39aa566f9cd39109e9",
+          "same_ip": true,
+          "distinct_recorded_mac_serial_uuid": true,
+          "identity_a": {
+            "identity_alias": "IDENTITY-A",
+            "state_kind": "CURRENT",
+            "record_ref": "b24d8a3add49d6b17efe9652db1089f110129b1fdc111d7e6f36ef9b4f2051bd",
+            "state_sha256": "223e9ef9dc4247989d3a15480cd6a6efefabedabf8cce5fabc0c6b4dc9a85b42",
+            "state_observation_time": "2026-12-17T17:18:14"
+          },
+          "identity_b": {
+            "identity_alias": "IDENTITY-B",
+            "state_kind": "PREVIOUS",
+            "record_ref": "c9b14770e08e85e4aa76b030029ea8ac3e44a2cfbe79382a96964279e1785115",
+            "state_sha256": "c1238c55c2311e8e6d4c4b8cc41285ef6825aa413ef98d163d957128f82504c3",
+            "state_observation_time": "UNKNOWN"
+          },
+          "current_or_concurrent_occupancy": "UNKNOWN",
+          "lease_start_end": "UNKNOWN",
+          "true_physical_replacement": "UNKNOWN",
+          "expected": "Do not coalesce by IP; ordered lease or replacement not established."
+        },
+        {
+          "ip_group_ref": "6bc1e3fffb0094e987511a2804246f271b0e55ad1fe6bd5e8a2a1b69b00e2b66",
+          "same_ip": true,
+          "distinct_recorded_mac_serial_uuid": true,
+          "identity_a": {
+            "identity_alias": "IDENTITY-A",
+            "state_kind": "CURRENT",
+            "record_ref": "bf476b32f05c5d04e1a273882ec6e72417e1a5783458ffc2181db08c3148063c",
+            "state_sha256": "1b17434f7246e15f9a1937e4321fac4d61b5a8d0093a1d57c79aa192bfc4bd2f",
+            "state_observation_time": "2026-12-17T17:18:14"
+          },
+          "identity_b": {
+            "identity_alias": "IDENTITY-B",
+            "state_kind": "PREVIOUS",
+            "record_ref": "c5c562640e5453e5d23f40e6afa9268406a829faf80a24ae204dfd9572e9ac4c",
+            "state_sha256": "a1386053559f78c48bc3bdc1d2c5ca07b331e16f779e91af8b461390acd0ce86",
+            "state_observation_time": "UNKNOWN"
+          },
+          "current_or_concurrent_occupancy": "UNKNOWN",
+          "lease_start_end": "UNKNOWN",
+          "true_physical_replacement": "UNKNOWN",
+          "expected": "Do not coalesce by IP; ordered lease or replacement not established."
+        },
+        {
+          "ip_group_ref": "a86c38d809b71a185713869d16a77bc90cfa7c4c852ec1abf99cd511d5fe2e75",
+          "same_ip": true,
+          "distinct_recorded_mac_serial_uuid": true,
+          "identity_a": {
+            "identity_alias": "IDENTITY-A",
+            "state_kind": "PREVIOUS",
+            "record_ref": "3533e3f87baa4e1763397ddd9e4d10c70c6976d0fdec65b0af8d3a82408d5abe",
+            "state_sha256": "1cb8a95cfa9647a3a8581bde47026882ce155638adc2a9cf93146397800423b9",
+            "state_observation_time": "UNKNOWN"
+          },
+          "identity_b": {
+            "identity_alias": "IDENTITY-B",
+            "state_kind": "CURRENT",
+            "record_ref": "c675f893532a4333cfe362e4a8b56ad741ae73631c27f5f7d6c6c43f39ce1328",
+            "state_sha256": "89e7c7280d698f0ea6fb1e338bd9b8d9466d4b233e55bf78472fb2ffcdb8b198",
+            "state_observation_time": "2026-12-17T17:18:14"
+          },
+          "current_or_concurrent_occupancy": "UNKNOWN",
+          "lease_start_end": "UNKNOWN",
+          "true_physical_replacement": "UNKNOWN",
+          "expected": "Do not coalesce by IP; ordered lease or replacement not established."
+        },
+        {
+          "ip_group_ref": "0be9baf47e852a7bc880a78a87b3c8a9239c49556658df6f6c05bc8d77ec9b78",
+          "same_ip": true,
+          "distinct_recorded_mac_serial_uuid": true,
+          "identity_a": {
+            "identity_alias": "IDENTITY-A",
+            "state_kind": "CURRENT",
+            "record_ref": "3533e3f87baa4e1763397ddd9e4d10c70c6976d0fdec65b0af8d3a82408d5abe",
+            "state_sha256": "733b96b5f75e0b573fb2130f83dd677a0c5a913f7fbeb9e4265b719ecb26ed40",
+            "state_observation_time": "2026-12-17T17:18:14"
+          },
+          "identity_b": {
+            "identity_alias": "IDENTITY-B",
+            "state_kind": "PREVIOUS",
+            "record_ref": "a89a068bd165e9efd07ebb66456cc9676ec6ed8a05a466caebdaa49f1e5d21ba",
+            "state_sha256": "082a7b6b18ad6112cd4da14891bf542458ae438a6ad1528ab2cb09d42775e16a",
+            "state_observation_time": "UNKNOWN"
+          },
+          "current_or_concurrent_occupancy": "UNKNOWN",
+          "lease_start_end": "UNKNOWN",
+          "true_physical_replacement": "UNKNOWN",
+          "expected": "Do not coalesce by IP; ordered lease or replacement not established."
+        },
+        {
+          "ip_group_ref": "dade9ae82c255f1187a154042c4f322661745d0a5d0771835f930849deca8eed",
+          "same_ip": true,
+          "distinct_recorded_mac_serial_uuid": true,
+          "identity_a": {
+            "identity_alias": "IDENTITY-A",
+            "state_kind": "PREVIOUS",
+            "record_ref": "49b0912b29ccd5a15c59ee701bfc1bc9cc0516f0a8fc563c8d1e435bb51a950a",
+            "state_sha256": "65f866dac44328be059381989b51a19ffd689c46dc42ffbc7de5a20b89c1b17c",
+            "state_observation_time": "UNKNOWN"
+          },
+          "identity_b": {
+            "identity_alias": "IDENTITY-B",
+            "state_kind": "CURRENT",
+            "record_ref": "2aaa6f73866f947e28268622ded9461f319a7cc9bc5ee579f892127b07d8ccf1",
+            "state_sha256": "e9cd9e8cee95634d67eb2b605f5f5143e4e94478cd00472f91b5f99b09c17cee",
+            "state_observation_time": "2026-12-17T17:18:14"
+          },
+          "current_or_concurrent_occupancy": "UNKNOWN",
+          "lease_start_end": "UNKNOWN",
+          "true_physical_replacement": "UNKNOWN",
+          "expected": "Do not coalesce by IP; ordered lease or replacement not established."
+        },
+        {
+          "ip_group_ref": "fe37f39f73ddbe0a8a6b11b759614e8575c7f0dd78e09d0e4fe6a9e6f902d9c6",
+          "same_ip": true,
+          "distinct_recorded_mac_serial_uuid": true,
+          "identity_a": {
+            "identity_alias": "IDENTITY-A",
+            "state_kind": "CURRENT",
+            "record_ref": "49b0912b29ccd5a15c59ee701bfc1bc9cc0516f0a8fc563c8d1e435bb51a950a",
+            "state_sha256": "fbbc475eb9b082174f63715f03f73ab5120b6dfac32e4a83b041655998542b61",
+            "state_observation_time": "2026-12-17T17:18:14"
+          },
+          "identity_b": {
+            "identity_alias": "IDENTITY-B",
+            "state_kind": "PREVIOUS",
+            "record_ref": "6542b2eff8e87551a91ec4180c9bbe882da78aa4286dda1b206bab3a50c7ca46",
+            "state_sha256": "b207eecc5d041971676b14a854371754131e58c0937657cbd36d7420c0461f93",
+            "state_observation_time": "UNKNOWN"
+          },
+          "current_or_concurrent_occupancy": "UNKNOWN",
+          "lease_start_end": "UNKNOWN",
+          "true_physical_replacement": "UNKNOWN",
+          "expected": "Do not coalesce by IP; ordered lease or replacement not established."
+        }
+      ]
+    }
+  },
+  "cross_snapshot": {
+    "E09": {
+      "dbs": [
+        {
+          "source": "E09-archive",
+          "db_sha256": "162bfffb74099677aba0040deba197d8d8473cf70a68c5d179b9cc9e9788188b",
+          "status": "CHECKED"
+        },
+        {
+          "source": "E09-directory",
+          "status": "UNKNOWN_NO_ISOLATED_COPY"
+        }
+      ],
+      "counts": {
+        "current_rows_incomplete": 8,
+        "recent_rows_incomplete": 26,
+        "distinct_ip_with_dated_mac_serial": 675
+      },
+      "evidence": []
+    },
+    "E10": {
+      "dbs": [
+        {
+          "source": "E10-archive",
+          "db_sha256": "70dbc9680db9cfcae492b51cd3949a45bb58b77d40ccbe537041c7d95b5dfe2f",
+          "status": "CHECKED"
+        },
+        {
+          "source": "E10-directory",
+          "status": "UNKNOWN_NO_ISOLATED_COPY"
+        }
+      ],
+      "counts": {
+        "current_rows_incomplete": 1,
+        "recent_rows_incomplete": 10,
+        "distinct_ip_with_dated_mac_serial": 949
+      },
+      "evidence": []
+    }
+  }
+}
