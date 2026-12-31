@@ -75,7 +75,8 @@ class IntegerPersistentBootstrapResult:
 class IntegerPersistentBootstrapOperator:
     """Construct exactly one fresh persistent site after explicit native admission."""
 
-    def __init__(self, root: Path, pin: IntegerPersistentBootstrapPin, static_snapshot: bytes) -> None:
+    def __init__(self, root: Path, pin: IntegerPersistentBootstrapPin, static_snapshot: bytes, *,
+                 split_fit_ap: bool = False) -> None:
         if not isinstance(root, Path) or type(pin) is not IntegerPersistentBootstrapPin:
             raise ValueError("an explicit persistent root and independent bootstrap pin are required")
         if type(static_snapshot) is not bytes:
@@ -83,6 +84,7 @@ class IntegerPersistentBootstrapOperator:
         self._root = root
         self._pin = pin
         self._static_snapshot = static_snapshot
+        self._split_fit_ap = split_fit_ap
         self._used = False
 
     def construct(self) -> IntegerPersistentBootstrapResult:
@@ -93,12 +95,24 @@ class IntegerPersistentBootstrapOperator:
         site_id = self._pin.site_id_int
         if hashlib.sha256(self._static_snapshot).hexdigest() != self._pin.static_snapshot_sha256:
             raise ValueError("Static snapshot does not match the independently approved digest")
-        snapshot = preflight_static_snapshot(self._static_snapshot, expected_site_id=site_id)
+        split = self._split_fit_ap
+        version = foundation._SCHEMA_VERSION
+        if split:
+            from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_SITE_VERSION, split_fit_ap_static_schema
+
+            version = FIT_AP_SPLIT_SITE_VERSION
+            with closing(sqlite3.connect(":memory:")) as db, db:
+                db.execute("PRAGMA foreign_keys=ON")
+                db.executescript(split_fit_ap_static_schema(foundation._STORES["static"]))
+                foundation._import_fit_ap_split_snapshot(db, site_id, self._static_snapshot)
+            snapshot = None
+        else:
+            snapshot = preflight_static_snapshot(self._static_snapshot, expected_site_id=site_id)
         with _open_persistent_root(self._root, self._pin) as admission:
             root = admission.canonical_root
             root_marker = root / PERSISTENT_MARKER_NAME
             target = root / str(site_id)
-            marker_bytes = _marker_bytes(self._pin, state="INCOMPLETE")
+            marker_bytes = _marker_bytes(self._pin, state="INCOMPLETE", site_schema=version)
             _require_fresh_root(root, root_marker, target)
             with ExitStack() as marker_held:
                 marker_handle = None
@@ -114,17 +128,23 @@ class IntegerPersistentBootstrapOperator:
                     foundation._build_integer_site(
                         stage, site_id, snapshot=snapshot, include_formal_quick_ping=True, include_formal_syslog=True,
                         include_formal_heartbeat=True, include_formal_ac_mesh=True, include_formal_mr_mesh=True, include_formal_mr_radio_statistics=True,
+                        split_fit_ap_static=split,
                     )
+                    if split:
+                        with closing(sqlite3.connect((stage / "static.sqlite3").as_uri() + "?mode=rw", uri=True)) as db, db:
+                            db.execute("PRAGMA foreign_keys=ON")
+                            foundation._import_fit_ap_split_snapshot(db, site_id, self._static_snapshot)
                     stage_id, guard_id = _provision_fresh_collector_guard(admission, stage)
                     _verify_built_site(
                         stage, site_id, require_formal_quick_ping=True, require_formal_syslog=True,
                         require_formal_heartbeat=True, require_formal_ac_mesh=True, require_formal_mr_mesh=True, require_formal_mr_radio_statistics=True,
-                        require_collector_guard=True,
+                        require_collector_guard=True, site_schema=version,
                     )
                     _verify_staging_directory(admission, stage)
                     _rename_no_replace(stage, target)
-                    _verify_published_site(admission, target, site_id, stage_id=stage_id, guard_id=guard_id)
-                    ready_bytes = _marker_bytes(self._pin, state="READY")
+                    _verify_published_site(admission, target, site_id, stage_id=stage_id, guard_id=guard_id,
+                                           site_schema=version)
+                    ready_bytes = _marker_bytes(self._pin, state="READY", site_schema=version)
                     _write_marker_handle(marker_handle, ready_bytes)
                     # Windows sharing is symmetric: close the exclusive writer before reopening read-only.
                     marker_held.close()
@@ -137,7 +157,7 @@ class IntegerPersistentBootstrapOperator:
                         marker=root_marker,
                         root_volume_id=admission.volume_id,
                         root_file_id=admission.file_id,
-                        site_schema=foundation._SCHEMA_VERSION,
+                        site_schema=version,
                         static_snapshot_sha256=self._pin.static_snapshot_sha256,
                         ready_marker_sha256=ready_marker_sha256,
                         collector_guard_file_id=guard_id,
@@ -472,6 +492,7 @@ def _create_empty_collector_guard(admission: HeldPrivateWindowsDirectory, folder
 
 def _verify_published_site(
     admission: HeldPrivateWindowsDirectory, folder: Path, site_id: int, *, stage_id: str, guard_id: str,
+    site_schema: int = foundation._SCHEMA_VERSION,
 ) -> None:
     safe_path(folder)
     handle, identity = admission.api.open_checked(
@@ -493,11 +514,11 @@ def _verify_published_site(
     _verify_built_site(
         folder, site_id, require_formal_quick_ping=True, require_formal_syslog=True,
         require_formal_heartbeat=True, require_formal_ac_mesh=True, require_formal_mr_mesh=True,
-        require_collector_guard=True,
+        require_collector_guard=True, site_schema=site_schema,
     )
 
 
-def _marker_bytes(pin: IntegerPersistentBootstrapPin, *, state: str) -> bytes:
+def _marker_bytes(pin: IntegerPersistentBootstrapPin, *, state: str, site_schema: int = foundation._SCHEMA_VERSION) -> bytes:
     if state not in {"INCOMPLETE", "READY"}:
         raise ValueError("invalid persistent V2 marker state")
     payload = {
@@ -508,7 +529,7 @@ def _marker_bytes(pin: IntegerPersistentBootstrapPin, *, state: str) -> bytes:
         "root_volume_id": pin.root_volume_id,
         "root_file_id": pin.root_file_id,
         "site_id": pin.site_id,
-        "site_schema": foundation._SCHEMA_VERSION,
+        "site_schema": site_schema,
         "static_snapshot_sha256": pin.static_snapshot_sha256,
     }
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -582,14 +603,22 @@ def _verify_built_site(
     folder: Path, site_id: int, *, require_formal_quick_ping: bool = False, require_formal_syslog: bool = False,
     require_formal_heartbeat: bool = False, require_formal_ac_mesh: bool = False,
     require_formal_mr_mesh: bool = False, require_formal_mr_radio_statistics: bool = False,
-    require_collector_guard: bool = False,
+    require_collector_guard: bool = False, site_schema: int = foundation._SCHEMA_VERSION,
 ) -> None:
     _verify_foundation_inventory(folder, require_collector_guard=require_collector_guard)
     for domain in foundation._STORES:
         path = folder / f"{domain}.sqlite3"
         safe_path(path)
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
-            _verify_foundation_store(connection, site_id, domain, version=foundation._SCHEMA_VERSION)
+            _verify_foundation_store(connection, site_id, domain, version=site_schema)
+            if site_schema != foundation._SCHEMA_VERSION:
+                from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_SITE_VERSION
+
+                if site_schema != FIT_AP_SPLIT_SITE_VERSION or connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise ValueError("split foundation references or schema rejected")
+                # This version's Product session does not install collectors.
+                # Legacy collector-specific capability checks do not qualify it.
+                continue
             if require_formal_quick_ping and domain in foundation._FORMAL_QUICK_PING_SCHEMA:
                 foundation._verify_formal_quick_ping_schema(connection, domain)
             if require_formal_syslog and domain in foundation._FORMAL_SYSLOG_SCHEMA:
