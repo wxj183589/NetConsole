@@ -3076,10 +3076,25 @@ def _create_fit_ap_subjects_schema(db: sqlite3.Connection, domain: str) -> None:
 
 def initialize_fit_ap_split_test_site(root: Path, site_id: int) -> Path:
     """Build a fresh isolated site for Static/typed-store integration only."""
+    from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import (
+        _verify_foundation_inventory, _verify_foundation_store,
+    )
+    from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_STATIC_VERSION
+
     site_id = require_id(site_id)
-    folder = _scoped(root) / str(site_id)
+    root = _scoped(root)
+    if any(root.iterdir()):
+        raise FileExistsError("FIT-AP split requires an empty isolated TEST root")
+    folder = root / str(site_id)
     folder.mkdir()
     _build_integer_site(folder, site_id, include_heartbeat_test_history=True, split_fit_ap_static=True)
+    _verify_foundation_inventory(folder)
+    for domain in _STORES:
+        version = FIT_AP_SPLIT_STATIC_VERSION if domain == "static" else _SCHEMA_VERSION
+        with closing(sqlite3.connect((folder / f"{domain}.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+            _verify_foundation_store(db, site_id, domain, version=version)
+            if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise ValueError("FIT-AP split has inconsistent foundation references")
     return folder
 
 
