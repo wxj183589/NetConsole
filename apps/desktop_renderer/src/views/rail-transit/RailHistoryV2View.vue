@@ -482,7 +482,7 @@ async function loadSessions(): Promise<void> {
     } else if (activeTab.value === 'ground' && sourceMode.value === 'business') {
       const runs = await listGroundQuickPing(100, { signal })
       if (!signal.aborted) quickRuns.value = runs.items.filter((run) => run.site_id === siteId)
-    } else if (activeTab.value === 'mesh' && sourceMode.value === 'business') {
+    } else if (import.meta.env.MODE !== 'v2-product' && activeTab.value === 'mesh' && sourceMode.value === 'business') {
       const sessions = await listMeshAnalysisSessions({ site_id: siteId, page: 1, page_size: meshSessionPageSize }, signal)
       if (!signal.aborted) {
         meshSessions.value = sessions.items.filter((session) => session.site_id === siteId)
@@ -503,6 +503,7 @@ async function loadSessions(): Promise<void> {
 }
 
 async function loadMoreMeshSessions(): Promise<void> {
+  if (import.meta.env.MODE === 'v2-product' || nativeProduct.value) return
   const siteId = activeSiteContext.value?.siteId
   if (
     !siteId

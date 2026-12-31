@@ -453,7 +453,10 @@ export function createHistoryV2Adapter(domain: HistoryV2Domain, sourceMode: Hist
   if (domain === 'ground' && sourceMode === 'fleet') return fleetPingHistoryAdapter
   if (domain === 'ground' && sourceMode === 'business') return quickPingHistoryAdapter
   if (domain === 'ground' && sourceMode === 'imported-v1') return importedV1QuickPingHistoryAdapter
-  if (domain === 'mesh' && sourceMode === 'business') return meshSessionHistoryAdapter
+  if (domain === 'mesh' && sourceMode === 'business') {
+    if (import.meta.env.MODE !== 'v2-product') return meshSessionHistoryAdapter
+    throw new Error('NetConsole V2 产品使用原生 MESH 历史回放')
+  }
   if (domain === 'ground' && sourceMode === 'archive') return new ArchiveGroundDataAdapter()
   if (domain === 'mesh' && sourceMode === 'archive') return new ArchiveMeshDataAdapter()
   if (domain === 'ground') return new GroundDataAdapter()

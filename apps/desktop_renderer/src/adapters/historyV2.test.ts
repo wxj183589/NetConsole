@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   mergeHistoryV2LiveEvents,
   mergeHistoryV2LivePoints,
@@ -7,12 +7,26 @@ import {
   LatestHistoryV2Request,
   MeshDataAdapter,
   clearHistoryV2Cache,
+  createHistoryV2Adapter,
   defaultHistoryV2Query,
   historyV2ResolutionForViewport,
   resolveHistoryV2MetricId,
 } from './historyV2'
 
 describe('history V2 read-only adapters', () => {
+  it('keeps the old MESH business source exclusive to the ordinary build', () => {
+    const ordinaryAdapter = createHistoryV2Adapter('mesh', 'business')
+    expect(ordinaryAdapter.domain).toBe('mesh')
+
+    vi.stubEnv('MODE', 'v2-product')
+    try {
+      expect(() => createHistoryV2Adapter('mesh', 'business')).toThrow('原生 MESH 历史回放')
+      expect(createHistoryV2Adapter('ground', 'imported-v1').domain).toBe('ground')
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it('merges repeated, late and backfilled live samples without losing metric identities', () => {
     const point = (timestamp: string, metric: string, value: number) => ({
       timestamp, metric, value, unit: 'ms', source_id: 'online-mr.session.a',
