@@ -267,16 +267,23 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
         [item] = page["items"]
         assert item["sequence"] == 1 and item["source_ip"] == "192.0.2.9" and item["device_id"] == 1
         assert "raw_sha256" not in item and "receipt_sha256" not in item
-        assert "WMESH/" not in item["message"]
+        assert item["message"] is None or "WMESH/" not in item["message"]
         assert item["device_time_with_offset"] is None  # never infer the source timezone
-        assert item["reported_time_text"] == "Jul 26 05:25:35 2026"
+        assert item["reported_time_text"] == (
+            None if pre_year_facts and header_shape == "old-app-limit" else
+            "Jul 26 05:25:35" if pre_year_facts else "Jul 26 05:25:35 2026"
+        )
         assert item["received_ns"] == "1000000001" and item["address_id"] == 1
-        assert item["radio_event"]["state"] == "PARSED"
-        assert item["radio_event"]["event_type"] == "MESH_LINKUP"
-        assert item["radio_event"]["reported_rssi"] == 25
-        assert item["radio_event"]["reported_peer_radio_mode"] == 3
-        assert item["radio_event"]["reported_peer_quantity"] is None
-        assert item["radio_event"]["peer_mac"] == "0200-0000-0001"
+        if pre_year_facts and header_shape == "old-app-limit":
+            assert item["radio_event"]["state"] == "RAW_ONLY"
+            assert item["message"] is None
+        else:
+            assert item["radio_event"]["state"] == "PARSED"
+            assert item["radio_event"]["event_type"] == "MESH_LINKUP"
+            assert item["radio_event"]["reported_rssi"] == 25
+            assert item["radio_event"]["reported_peer_radio_mode"] == 3
+            assert item["radio_event"]["reported_peer_quantity"] is None
+            assert item["radio_event"]["peer_mac"] == "0200-0000-0001"
         second = client.get(_PATH, headers=_HEADERS, params={**params, "after_sequence": "1"}).json()
         assert not second["has_more"] and second["next_cursor"] is None and second["items"][0]["sequence"] == 2
         assert second["items"][0]["parse_state"] == "UNINTERPRETED"

@@ -292,7 +292,8 @@ def publish_closed_syslog_history_group(approvals: tuple[TrustedPersistentSyslog
             verify_capture_static=lambda: _capture_static_matches(site, capture_sha256),
             reporter_sequences=reporter_sequences,
         )
-        return tuple(_published(row, group_events) for row, group_events in zip(rows, events, strict=True))
+        return tuple(_published(row, _radio_events(row, verified))
+                     for row, (_base, verified) in zip(rows, groups, strict=True))
 
 
 def publish_closed_syslog_history(approval: TrustedPersistentSyslogHistory) -> tuple[PublishedSyslogFact, ...]:

@@ -234,6 +234,14 @@ class SyslogTcpHandler(socketserver.StreamRequestHandler):
         return frame.rstrip(b"\r\n")
 
 
+def _h3c_year_header(message):
+    """Recognize the evidenced extension before any public field clipping."""
+    return re.fullmatch(
+        r"([A-Z][a-z]{2}\s+\d{1,2}\s+\d\d:\d\d:\d\d)\s+([0-9]{4})\s+([^\s:]+)\s+"
+        r"(%%[0-9]{2}[A-Z][A-Z0-9_]*/[0-7]/[A-Z][A-Z0-9_]*):\s+(\S.*)", message,
+    )
+
+
 def parse_syslog_record(payload: bytes, *, _pre_h3c_year=False) -> dict[str, object]:
     data = payload.rstrip(b"\x00\r\n")[:2048]
     raw = data.decode("utf-8", errors="replace")
@@ -256,14 +264,11 @@ def parse_syslog_record(payload: bytes, *, _pre_h3c_year=False) -> dict[str, obj
             timestamp, hostname, body = rfc3164.groups()
             # A bare four-digit token is also a valid RFC3164 hostname.
             # Extend only the evidenced H3C header, not arbitrary year-like text.
-            h3c = re.fullmatch(
-                r"([0-9]{4})\s+([^\s:]+)\s+(%%[0-9]{2}[A-Z][A-Z0-9_]*/[0-7]/[A-Z][A-Z0-9_]*):\s+(\S.*)",
-                hostname + " " + body,
-            )
+            h3c = _h3c_year_header(message)
             if _pre_h3c_year:
                 h3c = None
             if h3c:
-                year, hostname, app_name, body = h3c.groups()
+                timestamp, year, hostname, app_name, body = h3c.groups()
                 timestamp += " " + year
             if h3c is None and ":" in body:
                 app_name, body = (part.strip() for part in body.split(":", 1))

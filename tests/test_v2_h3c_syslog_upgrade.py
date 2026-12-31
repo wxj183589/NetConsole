@@ -14,7 +14,8 @@ from test_v2_persistent_syslog_raw_run import _env, _fixture, _native_id
 
 
 @pytest.mark.parametrize("fault", [None, "time", "message", "size", "raw", "receipt", "new-write"])
-@pytest.mark.parametrize("shape", ["plain", "trailing", "app-127", "app-128", "message-1499", "message-1500"])
+@pytest.mark.parametrize("shape", ["plain", "trailing", "app-127", "app-128", "message-1499", "message-1500",
+                                  "time-60", "time-61", "time-62", "time-63"])
 def test_closed_h3c_pre_year_facts_upgrade_cold_read(monkeypatch, tmp_path, fault, shape):
     approval, api, run, _ = _fixture(monkeypatch, tmp_path, with_history=True)
     payload = (b"<189>Dec 21 17:18:50 2026 DOT-HOST %%10WMESH/5/MESH_LINKUP: "
@@ -29,6 +30,8 @@ def test_closed_h3c_pre_year_facts_upgrade_cold_read(monkeypatch, tmp_path, faul
         payload = b"<189>Dec 21 17:18:50 2026 " + host + b" " + tag + b": ready"
     elif shape.startswith("message-"):
         payload = b"<189>Dec 21 17:18:50 2026 DOT-HOST %%10WMESH/5/MESH_LINKUP: " + b"x" * int(shape.split("-")[1])
+    elif shape.startswith("time-"):
+        payload = payload.replace(b"Dec 21", b"Dec" + b" " * (int(shape.split("-")[1]) - 14) + b"21")
     with rolling.open_persistent_syslog_raw_run(approval) as writer:
         writer.admit(site_id=12, run_id=21)
         batch = writer.persist_batch((_env(1, payload),))
@@ -49,9 +52,14 @@ def test_closed_h3c_pre_year_facts_upgrade_cold_read(monkeypatch, tmp_path, faul
             old.setattr(parser, "parse_syslog_record", namespace["parse_syslog_record"])
         published = history.publish_closed_syslog_history(permit)
     expected = parser._verified_parser_projection(payload)
-    assert published[0].reported_time_text == (
-        expected[-2] if fault == "new-write" else None if shape in {"app-128", "message-1500"} else "Dec 21 17:18:50"
-    )
+    if fault == "new-write":
+        assert published[0].reported_time_text == expected[-2]
+    elif shape in {"app-128", "message-1500"}:
+        assert published[0].reported_time_text is None
+    elif shape.startswith("time-"):
+        assert len(published[0].reported_time_text) == int(shape.split("-")[1])
+    else:
+        assert published[0].reported_time_text == "Dec 21 17:18:50"
     if fault in {"time", "message", "size"}:
         field, value = {"time": ("reported_time_text", "Dec 21 17:18:51"),
                         "message": ("message", "forged"), "size": ("raw_size", len(payload) + 1)}[fault]
@@ -66,9 +74,9 @@ def test_closed_h3c_pre_year_facts_upgrade_cold_read(monkeypatch, tmp_path, faul
             history.read_closed_syslog_history(permit)
     else:
         rows = history.read_closed_syslog_history(permit)
-        assert rows[0].reported_time_text == expected[-2]
+        assert rows[0].reported_time_text == published[0].reported_time_text
         assert rows[0].device_time_with_offset is None
-        assert rows[0].message == expected[3]
+        assert rows[0].message == published[0].message
         assert (rows[0].device_id, rows[0].address_id, rows[0].mapping_state) == (
             published[0].device_id, published[0].address_id, published[0].mapping_state,
         )

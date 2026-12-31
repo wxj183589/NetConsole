@@ -4,7 +4,7 @@ import re
 from datetime import datetime
 from hashlib import sha256
 
-from netconsole.services.local_network_services.protocols import parse_syslog_record
+from netconsole.services.local_network_services.protocols import _h3c_year_header, parse_syslog_record
 
 PARSER = "ground.syslog.event.v1"
 _PARSER_LIMIT = 2048  # Product parser's source byte limit; decline silent truncation.
@@ -47,13 +47,11 @@ def matches_verified_syslog_fact(stored: tuple, projected: tuple, *, verified_pa
     if stored == projected:
         return True
     if verified_payload is not None and len(stored) == len(projected) and len(projected) in (21, 22):
-        parsed = parse_syslog_record(verified_payload)
-        stamp = parsed["timestamp"]
+        literal = verified_payload.rstrip(b"\x00\r\n").decode("utf-8", errors="strict")
+        header = _h3c_year_header(_PRI.sub(b"", literal.encode(), count=1).decode())
         # Prove the *entire* old row, including length, digest, parser/mapping
         # and absent timezone. Never accept a suffix-only timestamp heuristic.
-        if (parsed["format"] == "rfc3164"
-                and re.fullmatch(r"%%[0-9]{2}[A-Z][A-Z0-9_]*/[0-7]/[A-Z][A-Z0-9_]*", parsed["app_name"])
-                and stamp is not None and re.fullmatch(r"[A-Z][a-z]{2}\s+\d{1,2}\s+\d\d:\d\d:\d\d [0-9]{4}", stamp)
+        if (header is not None
                 and projected[9:11] == (len(verified_payload), sha256(verified_payload).hexdigest())
                 and projected[-9:-3] == _verified_parser_projection(verified_payload)
                 and (len(projected) != 22 or projected[12] == PARSER)):
@@ -65,6 +63,15 @@ def matches_verified_syslog_fact(stored: tuple, projected: tuple, *, verified_pa
         and reported_device_time_with_offset(projected[-5]) is None
         and _parse_device_time(projected[-5], strict_offset=False) == stored[-4]
     )
+
+
+def historical_syslog_fact(stored, projected, *, verified_payload=None):
+    """Keep H3C stored parsing/filter semantics; retain prior RFC5424 correction."""
+    if (stored != projected and verified_payload is not None
+            and matches_verified_syslog_fact(stored, projected, verified_payload=verified_payload)
+            and projected[-8] != "rfc5424"):
+        return stored
+    return projected
 
 
 def _verified_parser_projection(payload, *, pre_year=False):
