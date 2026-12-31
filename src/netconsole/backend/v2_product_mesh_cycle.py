@@ -1,13 +1,13 @@
 """Periodic Mesh-Link and radio-scoped MR observations over native finite owners."""
 from contextlib import ExitStack
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 from ipaddress import ip_address
 import json
 import re
 from secrets import token_hex
 from sqlite3 import DatabaseError
 from threading import Event, RLock, Thread
-from time import monotonic, sleep, time_ns
+from time import monotonic, monotonic_ns, sleep, time_ns
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
@@ -21,7 +21,7 @@ from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialSt
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_ac_mesh_runtime_origins import require_resident_ac_mesh_terminal
 from netconsole.repositories.v2_online_mr_sessions import (
-    confirm_online_mr_round, create_online_mr_group, create_online_mr_session, finish_online_mr_session,
+    OnlineMrSession, confirm_online_mr_round, create_online_mr_group, create_online_mr_session, finish_online_mr_session,
     list_online_mr_session_history, read_online_mr_group, read_online_mr_resident_cycle, read_online_mr_session,
 )
 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
@@ -94,6 +94,7 @@ class ProductMeshCycle:
         self._parked_proof_failed=False
         self._failure_reason=None
         self._online_session=None
+        self._deep_ground_cursor = None
         self._pending_pre_dispatch=None
         self._pending_online_finish=None
         self._online_finish_busy = False
@@ -138,7 +139,89 @@ class ProductMeshCycle:
             raise PermissionError("native cycle saved credential unavailable")
         return status["scope_key"]
 
+    def consume_deep_ground(self, context, *, read_snapshot):
+        """Uninstalled Core boundary; no default source or dispatch authority.
+
+        Call outside the slot lock. The injected source must independently
+        read scope and bounded native observations using the same clock.
+        """
+        from netconsole.application.rail_transit.v2_deep_mr_eligibility import (
+            DeepMrQualification,
+            DeepMrQualificationState,
+        )
+        from netconsole.application.rail_transit.v2_deep_mr_ground_evidence import (
+            DeepMrGroundReadContext,
+            read_deep_mr_ground_eligibility,
+        )
+
+        unknown = DeepMrQualification(DeepMrQualificationState.UNKNOWN)
+        if read_snapshot is None or type(context) is not DeepMrGroundReadContext or context.last_consumed_sequence != 0:
+            return unknown
+        with self._lock:
+            session, stop, generation = self._online_session, self._stop, self._cycle_id
+            cursor = self._deep_ground_cursor
+            if not self._deep_ground_live(context.scope):
+                return unknown
+            if cursor is not None:
+                current, _ = cursor
+                context = replace(context, last_consumed_sequence=current.last_consumed_sequence)
+                if current != context:
+                    return unknown
+        read_time = -1 if cursor is None else cursor[1]
+
+        def clock():
+            nonlocal read_time
+            now = monotonic_ns()
+            if now < read_time:
+                raise ValueError("Deep MR clock regressed")
+            read_time = now
+            return now
+
+        result = read_deep_mr_ground_eligibility(context, read_snapshot=read_snapshot, monotonic_ns=clock)
+        if result.state is not DeepMrQualificationState.ELIGIBLE:
+            return unknown
+        with self._lock:
+            if (self._online_session is not session or self._stop is not stop or self._cycle_id != generation
+                    or self._deep_ground_cursor is not cursor or not self._deep_ground_live(context.scope)):
+                return unknown
+            now = monotonic_ns()
+            if not read_time <= now < result.expires_ns:
+                return unknown
+            self._deep_ground_cursor = replace(context, last_consumed_sequence=result.evidence.sequence), now
+            return result
+
+    def _deep_ground_live(self, scope):
+        session = self._online_session
+        target = self._target
+        return (
+            self.coordinator.operation == "MR_MESH_LINK" and self._active and self._running()
+            and type(session) is OnlineMrSession and session.state == "RUNNING" and session.closed_at_ns is None
+            and type(target) is MeshCycleTarget
+            and (scope.site_id, scope.launch_id, scope.online_session_id) == (
+                self.site.site_id, self.runtime.launch_id, session.online_session_id,
+            )
+            and (session.site_id, session.launch_id) == (scope.site_id, scope.launch_id)
+            and (scope.target.device_id, scope.target.address_id, scope.target.role, scope.target.address) == (
+                session.device_id, session.address_id, session.role, session.address,
+            )
+            and (target.device_id, target.address_id, target.role, target.address) == (
+                str(session.device_id), str(session.address_id), session.role, session.address,
+            )
+        )
+
     def _begin(self,cycle_id,target,period,token,online_session,group_stop):
+        if self._deep_ground_cursor is not None:
+            scope = self._deep_ground_cursor[0].scope
+            previous = self._online_session
+            if (type(previous) is OnlineMrSession and type(online_session) is OnlineMrSession
+                    and (previous.site_id, previous.launch_id, previous.online_session_id) == (
+                        scope.site_id, scope.launch_id, scope.online_session_id,
+                    )
+                    and previous.state in {"STOPPED", "PARTIAL", "FAILED", "ROUND_LIMIT"}
+                    and previous.closed_at_ns is not None and online_session.state == "RUNNING"
+                    and (online_session.site_id, online_session.launch_id) == (scope.site_id, scope.launch_id)
+                    and online_session.online_session_id > scope.online_session_id):
+                self._deep_ground_cursor = None
         self._online_session=online_session
         self._pending_online_finish=None
         self._online_finish_busy = False

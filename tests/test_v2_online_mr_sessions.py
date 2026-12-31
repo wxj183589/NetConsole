@@ -476,3 +476,121 @@ def test_restart_reconciles_earlier_pre_dispatch_cancellations_only_with_exact_h
     runtime = _Runtime(site)
     assert recover_prior_mr_mesh_pre_dispatch_tasks(runtime) == ((1, 0) if history_matches else (0, 1))
     assert read_online_mr_session(site, session.online_session_id)[1][0].confirmed is history_matches
+
+
+def _deep_slot(monkeypatch):
+    from netconsole.application.rail_transit.v2_deep_mr_eligibility import (
+        DeepMrGroundObservation,
+        DeepMrGroundScope,
+    )
+    from netconsole.application.rail_transit.v2_deep_mr_ground_evidence import (
+        DeepMrGroundReadContext,
+        DeepMrGroundSnapshot,
+    )
+    from netconsole.backend import v2_product_mesh_cycle as mesh
+    from netconsole.repositories.v2_online_mr_sessions import OnlineMrSession
+    from netconsole.repositories.v2_product_runtime_targets import (
+        RuntimeCollectionTarget,
+    )
+
+    closed = Event()
+    runtime = SimpleNamespace(launch_id=_LAUNCH)
+    site = SimpleNamespace(site_id=12, active=lambda: not closed.is_set())
+    slot = mesh.ProductMeshCycle(SimpleNamespace(_admission=runtime, operation="MR_MESH_LINK"), None, site)
+    target = mesh.MeshCycleTarget("17", "21", "BACKUP", "192.0.2.10")
+    session = OnlineMrSession(12, 4, _LAUNCH, 17, 21, "BACKUP", target.address, 30, "RUNNING", 1, None)
+    scope = DeepMrGroundScope(12, _LAUNCH, 4, 8, 9,
+                              RuntimeCollectionTarget(17, 21, 7, 11, 5, "BACKUP", target.address, "mr"), 10)
+    context = DeepMrGroundReadContext(scope, 0, 5, 12, 10, 30)
+    clock = SimpleNamespace(now=42)
+    monkeypatch.setattr(mesh, "monotonic_ns", lambda: clock.now)
+    with slot._lock:
+        slot._begin("a" * 32, target, 30, object(), session, None)
+
+    def snapshot(scope, *, limit):
+        assert limit == 6
+        rows = tuple(DeepMrGroundObservation(scope, seq * 10, seq, ts, True, True, ap)
+                     for seq, ts, ap in ((1, 0, 10), (2, 10, 10), (3, 20, 10), (4, 30, 11), (5, 40, 11)))
+        return DeepMrGroundSnapshot(scope, clock.now, 5, True, rows)
+
+    return slot, session, context, snapshot, closed, clock
+
+
+def test_deep_slot_one_cursor_across_work_units_and_no_rebinding(monkeypatch):
+    slot, _, context, source, _, _ = _deep_slot(monkeypatch)
+    assert slot.consume_deep_ground(context, read_snapshot=None).state == "UNKNOWN"
+    assert slot.consume_deep_ground(context, read_snapshot=source).state == "ELIGIBLE"
+    assert slot.consume_deep_ground(context, read_snapshot=source).state == "UNKNOWN"
+    rebound = replace(context, scope=replace(context.scope, assignment_id=11))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("rebind reached observation source")
+
+    assert slot.consume_deep_ground(rebound, read_snapshot=unexpected).state == "UNKNOWN"
+
+
+def _check_deep_slot_cancel(monkeypatch, kind):
+    from concurrent.futures import ThreadPoolExecutor
+
+    slot, _, context, source, closed, clock = _deep_slot(monkeypatch)
+    captured, proceed = Event(), Event()
+
+    def read(scope, *, limit):
+        snapshot = source(scope, limit=limit)
+        captured.set()
+        assert proceed.wait(5)
+        return snapshot
+
+    def invalidate():
+        with slot._lock:
+            if kind == "stop":
+                slot._stop.set()
+            elif kind == "lease":
+                closed.set()
+            else:
+                clock.now = 52
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempt = pool.submit(slot.consume_deep_ground, context, read_snapshot=read)
+        try:
+            assert captured.wait(5)
+            pool.submit(invalidate).result(timeout=5)
+        finally:
+            proceed.set()
+        assert attempt.result(timeout=5).state == "UNKNOWN"
+
+
+def test_deep_slot_rechecks_stop_lease_and_ttl_after_unlocked_read(monkeypatch):
+    for kind in ("stop", "lease", "ttl"):
+        _check_deep_slot_cancel(monkeypatch, kind)
+
+
+def test_deep_slot_checks_floor_under_lock_after_two_unlocked_reads(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    slot, _, context, source, _, _ = _deep_slot(monkeypatch)
+    both_reading = Barrier(2)
+
+    def read(scope, *, limit):
+        snapshot = source(scope, limit=limit)
+        both_reading.wait(timeout=5)
+        return snapshot
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        work = [pool.submit(slot.consume_deep_ground, context, read_snapshot=read) for _ in range(2)]
+        assert sorted(str(item.result(timeout=5).state) for item in work) == ["ELIGIBLE", "UNKNOWN"]
+
+
+def test_deep_slot_new_session_after_confirmed_terminal_gets_fresh_cursor(monkeypatch):
+    for terminal in ("STOPPED", "DRAIN_UNCONFIRMED"):
+        slot, session, context, source, _, _ = _deep_slot(monkeypatch)
+        assert slot.consume_deep_ground(context, read_snapshot=source).state == "ELIGIBLE"
+        next_session = replace(session, online_session_id=5)
+        next_context = replace(context, scope=replace(context.scope, online_session_id=5))
+        with slot._lock:
+            slot._online_session = replace(session, state=terminal, closed_at_ns=43)
+            slot._begin("b" * 32, slot._target, 30, object(), next_session, None)
+        assert slot.consume_deep_ground(context, read_snapshot=source).state == "UNKNOWN"
+        result = slot.consume_deep_ground(next_context, read_snapshot=source)
+        assert result.state == ("ELIGIBLE" if terminal == "STOPPED" else "UNKNOWN")
