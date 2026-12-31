@@ -15,6 +15,7 @@ from netconsole.core.v2_integer_identity import SourceDeviceKey
 from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_fit_ap_optical import _publish_verified_fit_ap_optical
+from netconsole.repositories.v2_persistent_management_address import MANAGEMENT_ADDRESS_PERIODS_DDL
 from netconsole.repositories.v2_persistent_switch_lldp import _publish_verified_switch_lldp
 from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_business
 from test_v2_integer_foundation import isolated  # noqa: F401
@@ -1575,12 +1576,17 @@ def test_whole_station_selection_previews_all_exact_targets_no_collection(invent
     fallback = site.register_device("Only primary", kind="fit_ap", org_id=station)
     site.enroll_fit_ap(fallback, ac)
     site.register_management_address(fallback, "PRIMARY", "198.51.100.1")
-    good = site.register_management_address(ap, "BACKUP", "192.0.2.23")
+    original = site.register_management_address(ap, "BACKUP", "192.0.2.23")
+    good = site.register_management_address(ap, "BACKUP", "192.0.2.24")
     ambiguous = site.register_device("Ambiguous", kind="fit_ap", org_id=subgroup)
     site.enroll_fit_ap(ambiguous, ac)
     site.register_management_address(ambiguous, "BACKUP", "198.51.100.2")
     site.register_management_address(ambiguous, "BACKUP", "198.51.100.3")
     with closing(site._open("static", writable=True)) as db, db:
+        db.execute(MANAGEMENT_ADDRESS_PERIODS_DDL)
+        db.execute("INSERT INTO management_address_periods(address_id,closed_at_ns,successor_address_id) VALUES (?,?,?)",
+                   (original, 100, good))
+        db.execute("INSERT INTO management_address_periods(address_id,opened_at_ns) VALUES (?,?)", (good, 100))
         db.executemany("INSERT INTO devices(name,kind,org_id) VALUES(?,'fit_ap',?)", ((f"Bulk {i}", subgroup) for i in range(45)))
     before = {p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
     app = FastAPI()
@@ -1599,6 +1605,7 @@ def test_whole_station_selection_previews_all_exact_targets_no_collection(invent
         rows = {int(row["device_id"]): row for row in result["items"]}
         assert missing not in rows
         assert rows[ap]["state"] == "ready" and int(rows[ap]["address_id"]) == good
+        assert rows[ap]["address"] == "192.0.2.24"
         assert rows[fallback]["state"] == "missing_address" and rows[fallback]["address"] is None
         assert rows[ambiguous]["state"] == "ambiguous_address" and rows[ambiguous]["address_id"] is None
         partial = client.get(path, params=query | {"include_descendants":"0"}, headers=headers).json()

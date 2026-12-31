@@ -1194,20 +1194,21 @@ def read_trackside_ap_selection(site, *, role: str, station_id: int | None = Non
         org = static.execute("SELECT kind,name FROM organizations WHERE org_id=?", (selected,)).fetchone()
         if org is None or (station_id is not None and org[0] not in ("station", "depot", "parking_yard")):
             raise LookupError("selected AP organization not enrolled")
+        active_address = active_management_address_filter(static)
         rows = static.execute(
-            """WITH RECURSIVE selected_orgs(org_id) AS (
+            f"""WITH RECURSIVE selected_orgs(org_id) AS (
                    SELECT org_id FROM organizations WHERE org_id=?
                    UNION SELECT child.org_id FROM organizations child
                      JOIN selected_orgs parent ON child.parent_org_id=parent.org_id WHERE ?=1
                )
                SELECT ap.device_id, ap.name, direct.name, ac.device_id,
-                      count(addr.address_id), min(addr.address_id), min(addr.address)
+                      count(a.address_id), min(a.address_id), min(a.address)
                FROM devices ap
                JOIN selected_orgs scope ON scope.org_id=ap.org_id
                JOIN organizations direct ON direct.org_id=ap.org_id
                LEFT JOIN fit_ap_ac rel ON ap.device_id=rel.fit_ap_id
                LEFT JOIN devices ac ON ac.device_id=rel.ac_id AND ac.kind='ac' AND ac.retired=0
-               LEFT JOIN management_addresses addr ON addr.device_id=ap.device_id AND addr.role=?
+               LEFT JOIN management_addresses a ON a.device_id=ap.device_id AND a.role=?{active_address}
                WHERE ap.kind='fit_ap' AND ap.retired=0
                   AND (? IS NULL OR instr(lower(ap.name),lower(?))>0)
                GROUP BY ap.device_id ORDER BY ap.device_id LIMIT 5001""",
