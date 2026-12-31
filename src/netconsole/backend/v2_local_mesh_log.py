@@ -14,6 +14,7 @@ from tempfile import SpooledTemporaryFile
 from threading import Event, Lock, Timer
 from time import monotonic
 from typing import BinaryIO
+from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from starlette.requests import ClientDisconnect
@@ -48,6 +49,19 @@ class _MeshReport:
     expires_at: float
 
 
+@dataclass(frozen=True)
+class _MeshRetryAttempt:
+    identity: dict
+    attempt_id: str
+    interrupted: Event
+    worker: Future
+
+    def matches(self, item):
+        return (str(self.identity["task_id"]), str(self.identity["session_id"]),
+                self.identity["origin_launch_id"], self.identity["raw_sha256"]) == (
+                    item["task_id"], item["session_id"], item["origin_launch_id"], item["raw_sha256"])
+
+
 class _ReportDownload(StreamingResponse):
     def __init__(self, *args, release: Callable[[], None], **kwargs):
         super().__init__(*args, **kwargs)
@@ -67,6 +81,7 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str, *, run
     report_lock = Lock()
     stopping = Event()
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-local-mesh")
+    retry_attempt: _MeshRetryAttempt | None = None
 
     def require_open() -> None:
         if stopping.is_set() or not site.active():
@@ -350,6 +365,12 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str, *, run
             }
         except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
             raise HTTPException(503, "MESH history could not be verified", headers=_HEADERS) from None
+        with report_lock:
+            attempt = retry_attempt
+            if attempt is not None and not attempt.worker.done() and not attempt.interrupted.is_set():
+                for item in result["items"]:
+                    if item["state"] == "RAW_READY" and attempt.matches(item):
+                        item["stop_attempt_id"] = attempt.attempt_id
         return {"site_id": site_id, "launch_id": launch_id, "available": history is not None, **result}
 
     @app.get(LOCAL_MESH_INSPECT_PATH + "/history/{task_id}")
@@ -396,8 +417,10 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str, *, run
             return _ReportDownload(chunks(), release=stream_cleanup.close, media_type=mime,
                                    headers={**_HEADERS, "Content-Length": str(size), "X-Content-SHA256": digest})
 
-    def history_raw_identity(request, site_id, requested_launch_id, task_id, session_id, origin_launch_id, raw_sha256):
-        require_history_scope(request, site_id, requested_launch_id, ("session_id", "origin_launch_id", "raw_sha256"))
+    def history_raw_identity(request, site_id, requested_launch_id, task_id, session_id, origin_launch_id, raw_sha256,
+                             *, optional=()):
+        require_history_scope(request, site_id, requested_launch_id,
+                              ("session_id", "origin_launch_id", "raw_sha256", *optional))
         if (any(re.fullmatch(r"[1-9][0-9]{0,18}", value) is None or int(value) > SQLITE_MAX_ID
                 for value in (task_id, session_id)) or re.fullmatch(r"[a-f0-9]{32}", origin_launch_id) is None
                 or _SHA256.fullmatch(raw_sha256) is None):
@@ -419,9 +442,29 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str, *, run
         return download_persisted(read, unavailable="MESH original log is unavailable",
                                   unverified="MESH original log could not be verified")
 
+    @app.post(LOCAL_MESH_INSPECT_PATH + "/history/{task_id}/stop", status_code=202)
+    def stop_retry(request: Request, response: Response, task_id: str, site_id: str, requested_launch_id: str,
+                   session_id: str, origin_launch_id: str, raw_sha256: str, attempt_id: str):
+        identity = history_raw_identity(request, site_id, requested_launch_id, task_id, session_id, origin_launch_id,
+                                        raw_sha256, optional=("attempt_id",))
+        if (not re.fullmatch(r"[a-f0-9]{32}", attempt_id)
+                or request.headers.get("content-length") not in (None, "0") or "transfer-encoding" in request.headers):
+            raise HTTPException(400, "invalid MESH retry stop scope", headers=_HEADERS)
+        with report_lock:
+            require_open()
+            attempt = retry_attempt
+            if (attempt is None or attempt.identity != identity or attempt.attempt_id != attempt_id
+                    or attempt.worker.done()):
+                raise HTTPException(409, "exact MESH retry is not running", headers=_HEADERS)
+            attempt.interrupted.set()
+        response.headers.update(_HEADERS)
+        return {"site_id": site_id, "launch_id": launch_id, "task_id": task_id, "session_id": session_id,
+                "attempt_id": attempt_id, "status": "STOP_REQUESTED"}
+
     @app.post(LOCAL_MESH_INSPECT_PATH + "/history/{task_id}/retry")
     async def retry_history(request: Request, response: Response, task_id: str, site_id: str, requested_launch_id: str,
                             session_id: str, origin_launch_id: str, raw_sha256: str):
+        nonlocal retry_attempt
         identity = history_raw_identity(request, site_id, requested_launch_id, task_id, session_id,
                                         origin_launch_id, raw_sha256)
         if history is None:
@@ -439,9 +482,13 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str, *, run
 
         try:
             async with asyncio.timeout(_ANALYSIS_TIMEOUT_SECONDS):
-                worker = submit(history.retry_sealed, **identity, check_active=check_active)
+                with report_lock:
+                    require_open()
+                    worker = executor.submit(history.retry_sealed, **identity, check_active=check_active)
+                    retry_attempt = _MeshRetryAttempt(identity, uuid4().hex, interrupted, worker)
                 result = await wait_for_analysis(request, worker, interrupted)
-            check_active()
+            # A stop racing the final transaction does not undo a completed report.
+            require_open()
             if result is None:
                 raise HTTPException(404, "MESH analysis is unavailable for retry", headers=_HEADERS)
             response.headers.update(_HEADERS)
@@ -451,11 +498,17 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str, *, run
         except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError, zlib.error):
             raise HTTPException(503, "MESH analysis could not be verified or completed", headers=_HEADERS) from None
         finally:
+            def release_retry(_=None):
+                nonlocal retry_attempt
+                with report_lock:
+                    retry_attempt = None
+                    active.release()
+
             if worker is not None and not worker.done():
                 interrupted.set()
-                worker.add_done_callback(lambda _: active.release())
+                worker.add_done_callback(release_retry)
             else:
-                active.release()
+                release_retry()
 
     @app.get(LOCAL_MESH_INSPECT_PATH + "/reports/{report_id}")
     def download_report(request: Request, report_id: str, site_id: str, requested_launch_id: str):

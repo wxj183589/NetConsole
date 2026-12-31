@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   history: vi.fn(),
   replay: vi.fn(),
   retry: vi.fn(),
+  stop: vi.fn(),
   download: vi.fn(),
   runtime: { hostType: 'electron', apiBaseUrl: 'http://127.0.0.1:39041', integerPersistentReadOnly: { siteId: '41', launchId: 'a'.repeat(32) } },
 }))
@@ -17,6 +18,7 @@ vi.mock('../../api/v2LocalMeshLog', async importOriginal => ({
   ...await importOriginal<typeof import('../../api/v2LocalMeshLog')>(),
   inspectLocalMeshLog: mocks.inspect, analyzeLocalMeshLog: mocks.analyze, MAX_LOCAL_MESH_BYTES: 100 * 1024 * 1024,
   localMeshHistory: mocks.history, replayLocalMeshHistory: mocks.replay, retryLocalMeshHistory: mocks.retry,
+  stopLocalMeshHistory: mocks.stop,
 }))
 vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: () => mocks.runtime, downloadBackendResource: mocks.download }))
 
@@ -53,12 +55,40 @@ describe('V2 local MR log preview', () => {
     mocks.history.mockReset()
     mocks.replay.mockReset()
     mocks.retry.mockReset()
+    mocks.stop.mockReset()
     mocks.download.mockReset()
     mocks.runtime.apiBaseUrl = 'http://127.0.0.1:39041'
     mocks.runtime.integerPersistentReadOnly = { siteId: '41', launchId: 'a'.repeat(32) }
     setActiveSiteContext({ site_id: '41' })
   })
   afterEach(() => vi.unstubAllGlobals())
+
+  it('requests stop for only the live retry from the task panel and waits for history confirmation', async () => {
+    setActiveSiteContext({ site_id: '41', revision: 'a'.repeat(32) })
+    const running = { task_id: '11', session_id: '12', origin_launch_id: 'd'.repeat(32), source_name: 'mr.log',
+      state: 'RAW_READY', raw_sha256: 'a'.repeat(64), stop_attempt_id: 'e'.repeat(32) }
+    const notStoppable = { ...running, task_id: '13', source_name: 'other.log', stop_attempt_id: undefined }
+    const terminal = { ...running, state: 'RAW_ONLY', failure_code: 'INTERRUPTED', stop_attempt_id: undefined }
+    mocks.history.mockResolvedValueOnce({ available: true, items: [running, notStoppable], next_before_task: null })
+      .mockResolvedValueOnce({ available: true, items: [terminal], next_before_task: null })
+    mocks.stop.mockResolvedValue(undefined)
+    const wrapper = mount(V2LocalMeshLogView, { props: { historyOnly: true } })
+    const refresh = wrapper.get('[data-testid="mesh-analysis-history"]')
+    await refresh.trigger('click')
+    await flushPromises()
+    const buttons = wrapper.findAll('tbody button').filter(button => button.text() === '停止此任务')
+    expect(buttons).toHaveLength(1)
+    await buttons[0].trigger('click')
+    await flushPromises()
+    expect(mocks.stop).toHaveBeenCalledExactlyOnceWith(mocks.runtime.integerPersistentReadOnly, running, expect.any(AbortSignal))
+    expect(wrapper.text()).toContain('已请求停止，等待任务退出')
+    await refresh.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('分析中断，已保留原始日志')
+    expect(wrapper.text()).not.toContain('停止此任务')
+    expect(wrapper.text()).toContain('使用已封存日志重新分析')
+    wrapper.unmount()
+  })
 
   it('does not read on chooser cancel and displays a readable preview without making observations', async () => {
     const wrapper = mount(V2LocalMeshLogView)

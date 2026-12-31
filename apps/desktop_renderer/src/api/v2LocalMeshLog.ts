@@ -166,6 +166,7 @@ export interface LocalMeshHistoryItem {
   report_id: string | null
   failure_code?: 'INTERRUPTED' | 'PARSE_FAILED' | 'REPORT_FAILED' | 'RAW_UNCONFIRMED' | null
   state: 'STAGING_RAW' | 'RAW_READY' | 'COMPLETED' | 'RAW_ONLY' | 'CANCELLED' | 'UNCONFIRMED'
+  stop_attempt_id?: string
 }
 
 export interface LocalMeshHistoryPage {
@@ -191,6 +192,7 @@ export async function localMeshHistory(scope: MeshScope, signal: AbortSignal, be
       || (item.input_format !== 'text' && item.input_format !== 'gzip')
       || !Number.isSafeInteger(item.raw_size) || item.raw_size < 1 || item.raw_size > MAX_LOCAL_MESH_BYTES
       || !['STAGING_RAW', 'RAW_READY', 'COMPLETED', 'RAW_ONLY', 'CANCELLED', 'UNCONFIRMED'].includes(item.state)
+      || (item.stop_attempt_id !== undefined && !canStopLocalMeshHistory(item))
       || !(item.state === 'COMPLETED' ? item.report_id && reportId.test(item.report_id) : item.report_id === null))
     || (result.next_before_task !== null && (!validTask(result.next_before_task)
       || result.next_before_task !== result.items.at(-1)?.task_id))) throw invalidResult()
@@ -215,6 +217,27 @@ export async function replayLocalMeshHistory(scope: MeshScope, item: LocalMeshHi
 
 export function canRetryLocalMeshHistory(item: LocalMeshHistoryItem): boolean {
   return item.state === 'RAW_ONLY' && (item.failure_code === 'INTERRUPTED' || item.failure_code === 'REPORT_FAILED')
+}
+
+export function canStopLocalMeshHistory(item: LocalMeshHistoryItem): item is LocalMeshHistoryItem & { stop_attempt_id: string } {
+  return item.state === 'RAW_READY' && typeof item.stop_attempt_id === 'string' && reportId.test(item.stop_attempt_id)
+}
+
+export async function stopLocalMeshHistory(scope: MeshScope, item: LocalMeshHistoryItem, signal: AbortSignal): Promise<void> {
+  if (!canStopLocalMeshHistory(item) || !validTask(item.task_id) || !validTask(item.session_id)
+    || !reportId.test(item.origin_launch_id) || !sha256.test(item.raw_sha256)) throw invalidResult()
+  const query = scopeQuery(scope)
+  query.set('session_id', item.session_id)
+  query.set('origin_launch_id', item.origin_launch_id)
+  query.set('raw_sha256', item.raw_sha256)
+  query.set('attempt_id', item.stop_attempt_id)
+  const result = await apiRequest<Record<string, unknown>>(
+    meshPath + '/history/' + item.task_id + '/stop?' + query, { method: 'POST', signal, redirect: 'error' },
+  )
+  signal.throwIfAborted()
+  if (result?.site_id !== scope.siteId || result.launch_id !== scope.launchId || result.task_id !== item.task_id
+    || result.session_id !== item.session_id || result.attempt_id !== item.stop_attempt_id
+    || result.status !== 'STOP_REQUESTED') throw invalidResult()
 }
 
 export async function retryLocalMeshHistory(scope: MeshScope, item: LocalMeshHistoryItem, signal: AbortSignal): Promise<LocalMeshAnalysisResult> {
