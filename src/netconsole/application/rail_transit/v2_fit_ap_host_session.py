@@ -248,6 +248,8 @@ def _establish_target_ssh(address, port, stop, params, connector, relay):
     watcher = None
     try:
         endpoint = (address, port) if relay is None else (relay.jump.host, relay.jump.port)
+        if stop.is_set():
+            raise InterruptedError("FIT-AP SSH setup cancelled")
         owned = socket.create_connection(endpoint, timeout=params["conn_timeout"])
         if relay is not None:
             owned = SiteSshRelayTransport(owned)
