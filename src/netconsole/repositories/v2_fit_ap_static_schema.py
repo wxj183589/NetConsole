@@ -1,5 +1,7 @@
 """Static schema components for newly built sites with independent FIT-AP identities."""
 
+from netconsole.core.v2_integer_identity import require_id
+
 # Kept separate until the other stores and Product snapshot consumers use the
 # typed target contract. The legacy reader must not open this Static schema.
 FIT_AP_SPLIT_STATIC_VERSION = 4
@@ -71,3 +73,12 @@ def split_fit_ap_static_schema(schema: str) -> str:
     return (schema.replace(mixed_kinds, ordinary_kinds)
             .replace(legacy_assignment, FIT_AP_DEVICES_DDL)
             .replace(legacy_segment, legacy_segment.replace("devices(device_id)", "fit_ap_devices(fit_ap_id)")))
+
+
+def read_fit_ap_static_assignment(db, *, fit_ap_id: int, ac_id: int) -> tuple[int, int, str, bool] | None:
+    """Read the exact AP in the caller's already-bound Static site transaction."""
+    row = db.execute(
+        "SELECT fit_ap_id, ac_id, name, retired FROM fit_ap_devices WHERE fit_ap_id=? AND ac_id=?",
+        (require_id(fit_ap_id), require_id(ac_id)),
+    ).fetchone()
+    return (row[0], row[1], row[2], bool(row[3])) if row is not None else None
