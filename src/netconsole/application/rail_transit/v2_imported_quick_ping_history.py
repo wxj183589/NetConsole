@@ -255,15 +255,18 @@ def read_imported_quick_ping_history(
     current_addresses: dict[int, tuple[int, str, str]],
 ) -> dict:
     """Read imported summaries/events without creating schema or changing native facts."""
+    expected_tables = (_IMPORTS, _FACTS, _TOTALS, _EVENTS)
     tables = {row[0] for row in db.execute(
         "SELECT name FROM sqlite_schema WHERE type='table' AND name IN (?, ?, ?, ?)",
-        (_IMPORTS, _FACTS, _TOTALS, _EVENTS),
+        expected_tables,
     )}
-    if tables != {_IMPORTS, _FACTS, _TOTALS, _EVENTS}:
+    if not tables:
         return {
             "origin": ORIGIN, "facts": [], "run_totals": [], "events": [],
             "conflict_count": 0, "complete": True, "truncated_sources": [],
         }
+    if tables != set(expected_tables):
+        raise ValueError("incomplete imported Quick Ping History schema")
     facts = db.execute(
         f"SELECT fact_id,source_run_id,source_device_id,v2_device_id,v2_address_id,v2_role,"
         f"address_snapshot,run_started_at,run_ended_at,run_state,raw_samples,sent,received,lost,"
