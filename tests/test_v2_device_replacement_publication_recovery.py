@@ -102,7 +102,8 @@ def product(control_temp):  # noqa: F811
     return _native_publication_product(control_temp)
 
 
-def _native_publication_product(fixture_root, *, snapshot=None, operation=recovery.DEVICE_REPLACEMENT):
+def _native_publication_product(fixture_root, *, snapshot=None, operation=recovery.DEVICE_REPLACEMENT,
+                                child_source=None, executable=None):
     _acl(fixture_root)
     operator = fixture_root / "NetConsole-V2-Operator"
     business, renderer = fixture_root / "business", fixture_root / "renderer"
@@ -112,6 +113,11 @@ def _native_publication_product(fixture_root, *, snapshot=None, operation=recove
     env = os.environ.copy()
     env.update(PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"),
                NETCONSOLE_RUNTIME_MODE="desktop-development", NETCONSOLE_ALLOW_PRODUCTION_WRITE="0")
+    if executable is not None:
+        from site import getsitepackages
+
+        # Direct interpreter startup must retain this pytest venv's dependencies.
+        env["PYTHONPATH"] = os.pathsep.join((env["PYTHONPATH"], *getsitepackages()))
     for key in ("NETCONSOLE_DATA_ROOT", "NETCONSOLE_DEV_REAL_DATA", "NETCONSOLE_STORAGE_MODE"):
         env.pop(key, None)
     first = (
@@ -129,7 +135,7 @@ def _native_publication_product(fixture_root, *, snapshot=None, operation=recove
         package.write_bytes(snapshot)
         preview = {"command": "preview-first-import", "data_parent": str(business), "package": str(package)}
     steps = [preview, {"command": "confirm-first-import", "preview_id": "a" * 32}]
-    created = subprocess.run([sys.executable, "-B", "-c", first, str(operator)],
+    created = subprocess.run([executable or sys.executable, "-B", "-c", first, str(operator)],
                              input="".join(json.dumps(step) + "\n" for step in steps),
                              env=env, capture_output=True, encoding="utf-8", timeout=20)
     assert created.returncode == 0, created.stdout + created.stderr
@@ -145,7 +151,8 @@ def _native_publication_product(fixture_root, *, snapshot=None, operation=recove
 
     @contextmanager
     def start(mode):
-        command = [sys.executable, "-B", "-c", _CHILD, str(operator), str(renderer), mode, str(arm), operation]
+        command = [executable or sys.executable, "-B", "-c", child_source or _CHILD,
+                   str(operator), str(renderer), mode, str(arm), operation]
         with subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               text=True, encoding="utf-8") as child:
             events = Queue()
