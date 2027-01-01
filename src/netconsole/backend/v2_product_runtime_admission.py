@@ -8,6 +8,7 @@ from contextlib import ExitStack, closing, contextmanager
 from logging import getLogger
 from sqlite3 import DatabaseError
 from dataclasses import dataclass, replace
+from threading import Event
 
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
@@ -28,7 +29,7 @@ from netconsole.backend.v2_product_static_publication import require_no_pending_
 from netconsole.repositories.v2_ac_mesh_runtime_origins import has_ac_mesh_runtime_origin_schema
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
 from netconsole.repositories.v2_persistent_catalog import (
-    TrustedLiveStaticCatalogEnrollment, require_published_static_extensions,
+    TrustedLiveStaticCatalogEnrollment, _ReadOnlySite, require_published_static_extensions,
 )
 from netconsole.repositories.v2_persistent_collection_tasks import require_heartbeat_device_drained
 from netconsole.repositories.v2_product_runtime_targets import (admit_runtime_quick_ping, resolve_runtime_target, preview_runtime_target)
@@ -589,6 +590,14 @@ class ProductRuntimeAdmission:
             ) or root.api.snapshot_length(guard, 0) != 0:
                 raise PermissionError("ordinary metadata mutation guard changed")
             self._check_receipt()
+            # The existing identity lease pins the four indexes. Qualify
+            # their v3 identities under the exclusive guard before yield.
+            closed = Event()
+            held.callback(closed.set)
+            view = _ReadOnlySite(directory, self.enrollment.site_id, closed)
+            for domain in view.domains:
+                with closing(view._open(domain)):
+                    pass
             yield
 
     def accept_static_successor(self, previous, successor, *, recoverable_publication=False):

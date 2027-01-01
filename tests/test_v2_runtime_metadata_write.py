@@ -2790,3 +2790,89 @@ def test_version_upgrade_committed_native_publication_failure_is_unconfirmed_not
     assert owner.static_receipt==prior
     assert command("apply-selected-static-upgrade",preview_id=preview["preview_id"])["status"]=="failed"
     assert selected.read_bytes()==package
+
+
+@pytest.mark.parametrize("damage", [None, "static-version", "history-version", "tasks-site", "dynamic-domain", "static-duplicate"])
+def test_writer_guard_preflights_four_stores_read_only(monkeypatch, damage):
+    import sqlite3
+
+    domains = ("static", "dynamic", "tasks", "history")
+    directory = Path(__file__).resolve().parent / "inert-writer-fixture" / "8"
+    events, connections = [], []
+    connect = sqlite3.connect
+    owner = runtime.ProductRuntimeAdmission.__new__(runtime.ProductRuntimeAdmission)
+    owner.enrollment = SimpleNamespace(root=directory.parent, site_id=8)
+    owner.pins = SimpleNamespace(reservation=SimpleNamespace(guard_file_id="0" * 32))
+    owner._check_root = lambda _: events.append("root-checked")
+    owner._check_receipt = lambda: events.append("receipt-checked")
+
+    @contextmanager
+    def hold_identity(*, verify_exit):
+        assert verify_exit is False
+        events.append("files-pinned")
+        try:
+            yield
+        finally:
+            events.append("files-released")
+
+    def pin_guard(path, held, **kwargs):
+        assert path == directory / runtime._GUARD
+        assert kwargs == dict(directory=False, read_control=True, raw_writer=True)
+        events.append("guard-held")
+        held.callback(events.append, "guard-released")
+        return object(), SimpleNamespace(volume=1, file_id=bytes(16))
+
+    @contextmanager
+    def pin_root(path):
+        assert path == directory.parent
+        yield SimpleNamespace(
+            api=SimpleNamespace(open_checked=pin_guard, snapshot_length=lambda *_: 0),
+            acl=SimpleNamespace(check=lambda *_a, **_k: None), volume_id="0000000000000001",
+        )
+
+    def read_only(database, **kwargs):
+        assert kwargs == {"uri": True}
+        assert events[-1] in ("receipt-checked", *domains)
+        name, = [name for name in domains if database == (directory / f"{name}.sqlite3").as_uri() + "?mode=ro"]
+        events.append(name)
+        reader = connect(":memory:")
+        connections.append(reader)
+        reader.execute("CREATE TABLE site_meta(site_id INTEGER, domain TEXT, version INTEGER)")
+        site_id = 9 if damage == "tasks-site" and name == "tasks" else 8
+        domain = "history" if damage == "dynamic-domain" and name == "dynamic" else name
+        version = 4 if damage == f"{name}-version" else foundation._SCHEMA_VERSION
+        row = (site_id, domain, version)
+        reader.execute("INSERT INTO site_meta VALUES (?,?,?)", row)
+        if damage == "static-duplicate" and name == "static":
+            reader.execute("INSERT INTO site_meta VALUES (?,?,?)", row)
+        reader.commit()
+
+        def no_writes(action, *_):
+            assert action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_PRAGMA)
+            return sqlite3.SQLITE_OK
+
+        reader.set_authorizer(no_writes)
+        return reader
+
+    owner.hold_identity = hold_identity
+    monkeypatch.setattr(runtime, "pin_persistent_windows_root", pin_root)
+    monkeypatch.setattr(runtime, "_pin_raw_object", lambda *_a, **_k: None)
+    monkeypatch.setattr(repo_catalog, "_no_live_journals", lambda _: None)
+    monkeypatch.setattr(sqlite3, "connect", read_only)
+    try:
+        if damage is None:
+            with owner.hold_static_mutation():
+                assert events[-4:] == list(domains)
+        else:
+            with pytest.raises(ValueError, match="database identity mismatch"):
+                with owner.hold_static_mutation():
+                    pytest.fail("writer scope yielded before four-store preflight")
+            failed_domain = damage.split("-")[0]
+            assert [event for event in events if event in domains] == list(domains[:domains.index(failed_domain) + 1])
+        assert events[-2:] == ["guard-released", "files-released"]
+        for reader in connections:
+            with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+                reader.execute("SELECT 1")
+    finally:
+        for reader in connections:
+            reader.close()
