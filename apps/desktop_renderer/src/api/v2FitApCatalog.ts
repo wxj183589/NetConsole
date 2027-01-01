@@ -1,4 +1,4 @@
-/** Pre-activation consumer. Endpoint is absent on this baseline; 404 stays unknown, never ordinary-device fallback. */
+/** Pre-activation consumer for the A202 split-v4 typed routes. Mounting requires the split lease; 404 stays unknown, never ordinary-device fallback. */
 import { apiRequest } from './client'
 import { integerQuickPingIdText, validIntegerId, type IntegerWireId } from './v2IntegerCatalog'
 

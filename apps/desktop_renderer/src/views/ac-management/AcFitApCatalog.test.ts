@@ -57,3 +57,11 @@ it('keeps missing capability unknown rather than a successful empty page', async
  expect(wrapper.text()).not.toContain('本页暂无已登记 FIT-AP')
  expect(getFitApCatalogDetail).not.toHaveBeenCalled(); wrapper.unmount()
 })
+
+it.each([401, 409, 503])('keeps A202 status %s unknown and clears prior results', async status => {
+ vi.mocked(listFitApCatalog).mockRejectedValue(Object.assign(new Error('A202 unavailable'), { status }))
+ const wrapper = render(); await flushPromises()
+ expect(wrapper.get('[role="alert"]').text()).toContain('未知不代表没有 AP')
+ expect(wrapper.find('[data-testid="fit-ap-entity-detail"]').exists()).toBe(false)
+ expect(getFitApCatalogDetail).not.toHaveBeenCalled(); wrapper.unmount()
+})
