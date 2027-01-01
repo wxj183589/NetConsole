@@ -67,11 +67,20 @@ class TrustedV2CatalogEnrollment:
     primary_site_id: int | None = None
     approved_primary_marker_sha256: str | None = None
     approved_primary_current_marker_sha256: str | None = None
+    site_schema: int = _SCHEMA_VERSION
 
     def __post_init__(self) -> None:
         if not isinstance(self.root, Path) or not self.root.is_absolute() or ".." in self.root.parts:
             raise ValueError("persistent V2 Catalog requires an absolute enrolled root")
         require_id(self.site_id)
+        from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_SITE_VERSION
+
+        if type(self.site_schema) is not int or self.site_schema not in (_SCHEMA_VERSION, FIT_AP_SPLIT_SITE_VERSION):
+            raise ValueError("unrecognized Catalog site schema")
+        if self.site_schema != _SCHEMA_VERSION and (self.primary_site_id is not None or not all((
+            self.approved_root_volume_id, self.approved_root_file_id, self.approved_snapshot_sha256,
+        ))):
+            raise ValueError("split Catalog requires an independently pinned primary receipt")
         if not _hex(self.approved_ready_marker_sha256, 64):
             raise ValueError("independent persistent V2 enrollment pin is required")
 
@@ -127,7 +136,7 @@ def _ready_marker(
         or ((primary or additive) and
             json.dumps(marker, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8") != raw)
         or type(marker["schema"]) is not int or marker["schema"] != 1 or marker["state"] != "READY"
-        or type(marker["site_schema"]) is not int or marker["site_schema"] != _SCHEMA_VERSION
+        or type(marker["site_schema"]) is not int or marker["site_schema"] != enrollment.site_schema
         or decode_id(marker["site_id"]) != site_id
         or not _hex(marker["root_volume_id"], 16) or marker["root_volume_id"] != volume
         or not _hex(marker["root_file_id"], 32) or marker["root_file_id"] != root_id
@@ -169,6 +178,7 @@ class _ReadOnlySite:
     closed: Event
     domains: tuple[str, ...] = _DOMAINS
     _transaction_gate: object | None = None
+    site_schema: int = _SCHEMA_VERSION
 
     @property
     def runtime_shared(self) -> bool:
@@ -189,7 +199,7 @@ class _ReadOnlySite:
         try:
             db.execute("PRAGMA query_only=ON")
             if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
-                (self.site_id, store, _SCHEMA_VERSION),
+                (self.site_id, store, self.site_schema),
             ]:
                 raise ValueError("persistent V2 database identity mismatch")
             return db
@@ -256,6 +266,16 @@ def _open_pinned_catalog_scope(
             # Hold both receipts and directory anchors, but open only selected site stores.
             pin_ready(primary_id)
         directory = pin_ready(enrollment.site_id)
+        if enrollment.site_schema != _SCHEMA_VERSION:
+            from netconsole.storage.v2_persistent_bootstrap import PERSISTENT_COLLECTOR_GUARD_NAME
+
+            if not hold_files or approved_static_file_id is not None:
+                raise PermissionError("split Catalog requires a pinned four-store lease")
+            guard, identity = api.open_checked(directory / PERSISTENT_COLLECTOR_GUARD_NAME, held,
+                                               directory=False, read_control=True, raw_writer=True)
+            acl.check(guard, protected=False)
+            if f"{int(identity.volume):016x}" != root.volume_id or api.snapshot_length(guard, 0) != 0:
+                raise PermissionError("split Catalog collector guard differs")
         for layer in _DATA_LAYERS:
             pin(directory / layer, directory=True)
         if primary_id is not None:
@@ -269,11 +289,21 @@ def _open_pinned_catalog_scope(
             _rollback_header(static_prefix)
         closed = Event()
         held.callback(closed.set)
-        site = _ReadOnlySite(directory, enrollment.site_id, closed, domains)
+        site = _ReadOnlySite(directory, enrollment.site_id, closed, domains, site_schema=enrollment.site_schema)
         for domain in domains:
             with closing(site._open(domain)) as db:
+                if enrollment.site_schema != _SCHEMA_VERSION and db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise ValueError("split Catalog has inconsistent references")
                 if domain == "static":
-                    require_published_static_extensions(site, db, enrollment.approved_snapshot_sha256)
+                    if enrollment.site_schema == _SCHEMA_VERSION:
+                        require_published_static_extensions(site, db, enrollment.approved_snapshot_sha256)
+                    else:
+                        from netconsole.repositories.v2_integer_foundation import _split_static_bytes, _verify_split_static_ddl
+
+                        db.execute("BEGIN")
+                        _verify_split_static_ddl(db)
+                        if hashlib.sha256(_split_static_bytes(db, enrollment.site_id)).hexdigest() != enrollment.approved_snapshot_sha256:
+                            raise ValueError("split Static differs from its published receipt")
         yield site
 
 
