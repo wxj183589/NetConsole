@@ -1205,8 +1205,8 @@ def serve_from_parent(
                     # receipt read; a partially published v3 receipt is possible.
                     candidate = None
                 if candidate is not None:
-                    return _serve_split_catalog(control, output, operator=operator, receipt=candidate,
-                                                token=token, launch_id=requested_launch,
+                    return _serve_split_catalog(control, output, operator=operator, selection=selection,
+                                                receipt=candidate, token=token, launch_id=requested_launch,
                                                 bundled_renderer_root=bundled_renderer_root)
             recover_static_publication = (product_approval_provider is not None and valid_native_session
                                           and private_credential is None and "return_origin_binding" not in request)
@@ -2401,7 +2401,32 @@ def serve_from_parent(
         native_writer.close()
 
 
-def _serve_split_catalog(control, output, *, operator, receipt, token, launch_id, bundled_renderer_root):
+@contextmanager
+def _hold_split_publication_guard(operator, selection, receipt):
+    """Check the original protected CONTROL inside the split DATA lease."""
+    from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+    from netconsole.backend.v2_product_static_publication import require_no_pending_publication
+    from netconsole.storage.v2_catalog_operator_receipt import _RECEIPT, _protected_profile
+
+    with ExitStack() as held:
+        authority = held.enter_context(_protected_profile(operator))
+        _pin_raw_object(authority, authority.canonical_root / "catalog-selection.json", held)
+        if read_fixed_catalog_selection(operator) != selection:
+            raise PermissionError("split Catalog selection changed")
+        location = selection.location
+        control = held.enter_context(_protected_profile(location.directory))
+        if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
+            raise PermissionError("split Catalog CONTROL identity changed")
+        _pin_raw_object(control, control.canonical_root / _RECEIPT, held)
+        if read_approved_catalog_receipt(
+            location, expected_site_id=selection.site_id, expected_site_schema=receipt.site_schema,
+        ) != receipt:
+            raise PermissionError("split Catalog receipt changed")
+        require_no_pending_publication(control.canonical_root)
+        yield
+
+
+def _serve_split_catalog(control, output, *, operator, selection, receipt, token, launch_id, bundled_renderer_root):
     from fastapi import FastAPI, HTTPException
     from starlette.responses import JSONResponse
 
@@ -2417,7 +2442,11 @@ def _serve_split_catalog(control, output, *, operator, receipt, token, launch_id
         receipt.root_volume_id, receipt.root_file_id, receipt.static_snapshot_sha256,
         site_schema=receipt.site_schema,
     )
-    with open_pinned_catalog_scope(enrollment) as site, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+    with (
+        open_pinned_catalog_scope(enrollment) as site,
+        _hold_split_publication_guard(operator, selection, receipt),
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener,
+    ):
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
         @app.middleware("http")
         async def require_ordinary_scope(request, call_next):

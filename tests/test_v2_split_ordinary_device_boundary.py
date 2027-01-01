@@ -133,6 +133,7 @@ def test_split_product_child_mounts_only_authenticated_ordinary_reads(monkeypatc
     monkeypatch.setattr(_ReadOnlySite, "_open", opener)
     monkeypatch.setattr(leases, "open_pinned_catalog_scope", lambda _: nullcontext(site))
     monkeypatch.setattr(v2_product_first_run, "verify_first_run_completion", lambda *_: None)
+    monkeypatch.setattr(child, "_hold_split_publication_guard", lambda *_: nullcontext())
     listener = SimpleNamespace(bind=lambda *_: None, listen=lambda: None, getsockname=lambda: ("127.0.0.1", 1))
     monkeypatch.setattr(child, "socket", SimpleNamespace(AF_INET=2, SOCK_STREAM=1, socket=lambda *_: nullcontext(listener)))
     monkeypatch.setattr(child, "Thread", lambda **_: SimpleNamespace(start=lambda: None))
@@ -176,5 +177,78 @@ def test_split_product_child_mounts_only_authenticated_ordinary_reads(monkeypatc
                                                          Server=lambda app: SimpleNamespace(started=True, run=lambda **kw: check_app(app, **kw))))
     receipt = SimpleNamespace(root=Path("/synthetic").absolute(), site_id=1, ready_marker_sha256="1" * 64,
                               root_volume_id="2" * 16, root_file_id="3" * 32, static_snapshot_sha256="4" * 64, site_schema=4)
-    assert child._serve_split_catalog(None, None, operator=None, receipt=receipt, token="a" * 32,
+    assert child._serve_split_catalog(None, None, operator=None, selection=None, receipt=receipt, token="a" * 32,
                                       launch_id=launch, bundled_renderer_root=None) == 0
+
+
+
+def test_split_parent_blocks_pending_inside_lease_without_v3_fallback(monkeypatch):
+    from contextlib import contextmanager
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from netconsole.application.rail_transit import v2_persistent_raw_pair as native
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.backend import v2_product_first_run, v2_product_static_publication as publication
+    from netconsole.repositories import v2_persistent_catalog as leases
+    from netconsole.storage import v2_catalog_operator_receipt as approval
+
+    operator = Path.cwd() / "NetConsole-V2-Operator"
+    directory = operator / "catalog-control"
+    selection = approval.ApprovedCatalogSelection(approval.TrustedCatalogReceiptLocation(directory, "2" * 16, "3" * 32), 1)
+    receipt = approval.ApprovedCatalogReceipt(Path.cwd() / "unused-data", "4" * 16, "5" * 32, 1,
+                                              FIT_AP_SPLIT_SITE_VERSION, "6" * 64, "7" * 64)
+    pending = publication.pending_publication_path(directory, publication.DEVICE_REPLACEMENT)
+    pins = set()
+    state = {"lease": False, "observed": False}
+
+    @contextmanager
+    def lease(enrollment):
+        assert enrollment.site_id == receipt.site_id
+        state["lease"] = True
+        try:
+            yield object()
+        finally:
+            state["lease"] = False
+
+    def pin(profile, path, held, *, directory=False, write=False):
+        assert state["lease"] and not directory and not write
+        assert path.parent == profile.canonical_root
+        pins.add(path.name)
+        held.callback(pins.remove, path.name)
+
+    def lstat(path):
+        assert state["lease"] and pins == {"catalog-selection.json", approval._RECEIPT}
+        assert path.parent == directory
+        if path != pending:
+            raise FileNotFoundError(path)
+        state["observed"] = True
+        return object()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("blocked split startup must not write, recover, mount or create a listener")
+
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(leases, "open_pinned_catalog_scope", lease)
+    monkeypatch.setattr(v2_product_first_run, "verify_first_run_completion", lambda *_: None)
+    monkeypatch.setattr(approval, "_protected_profile", lambda path: nullcontext(
+        SimpleNamespace(canonical_root=path, volume_id="2" * 16, file_id="3" * 32)))
+    monkeypatch.setattr(native, "_pin_raw_object", pin)
+    monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda _: selection)
+    monkeypatch.setattr(child, "read_approved_catalog_receipt", lambda *_, **kw: (
+        receipt if kw["expected_site_schema"] == FIT_AP_SPLIT_SITE_VERSION else forbidden()))
+    monkeypatch.setattr(Path, "lstat", lstat)
+    monkeypatch.setattr(Path, "open", forbidden)
+    monkeypatch.setattr(publication, "recover_pending_publication", forbidden)
+    monkeypatch.setattr(publication, "retire_pending_publication", forbidden)
+    monkeypatch.setattr(child, "_mount_fixed_renderer", forbidden)
+    monkeypatch.setattr(child, "socket", SimpleNamespace(AF_INET=2, SOCK_STREAM=1, socket=forbidden))
+    wire = StringIO(json.dumps(dict(schema=1, profile=child._PROFILE, operator_directory=str(operator),
+                                   launch_id="b" * 32, session_token="a" * 32)) + "\n")
+    output = StringIO()
+    provider = object.__new__(child.ProductCollectorApprovalProvider)
+    assert child.serve_from_parent(wire, output, product_approval_provider=provider) == 1
+    assert json.loads(output.getvalue()) == {"event": "startup-blocked"}
+    assert state == {"lease": False, "observed": True} and not pins
