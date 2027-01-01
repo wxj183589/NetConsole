@@ -1,0 +1,143 @@
+{
+  "base_sha": "d6042340c5e1164765ee2ff3b2db423ce50831e4",
+  "cases": [
+    {
+      "class": "tests.test_v2_collection_engine",
+      "name": "test_stop_mid_receive_still_commits_completed_response",
+      "seconds": "0.005",
+      "status": "PASS"
+    },
+    {
+      "class": "tests.test_v2_collection_engine",
+      "name": "test_sink_failure_stops_next_command_and_never_parses_unconfirmed_bytes",
+      "seconds": "0.003",
+      "status": "PASS"
+    },
+    {
+      "class": "tests.test_v2_collection_engine",
+      "name": "test_resource_pressure_holds_new_capture_but_never_drops_a_received_response",
+      "seconds": "0.004",
+      "status": "PASS"
+    },
+    {
+      "class": "tests.test_v2_collection_scheduler",
+      "name": "test_scheduler_constructor_rolls_back_started_workers_when_later_start_fails",
+      "seconds": "0.008",
+      "status": "PASS"
+    },
+    {
+      "class": "tests.test_v2_collection_scheduler",
+      "name": "test_scheduler_caps_workers_and_rejects_duplicate_device",
+      "seconds": "0.004",
+      "status": "PASS"
+    },
+    {
+      "class": "tests.test_v2_collection_scheduler",
+      "name": "test_scheduler_cancels_queued_and_running_jobs_cooperatively",
+      "seconds": "0.005",
+      "status": "PASS"
+    },
+    {
+      "class": "tests.test_v2_collection_scheduler",
+      "name": "test_scheduler_shutdown_stops_admission_and_waits_for_running_drain",
+      "seconds": "0.005",
+      "status": "PASS"
+    },
+    {
+      "class": "tests.test_v2_collection_scheduler",
+      "name": "test_native_unconfirmed_owner_parks_device_dependency_and_raw_until_exact_confirmed_exit",
+      "seconds": "0.005",
+      "status": "PASS"
+    },
+    {
+      "class": "tests.test_v2_collection_scheduler",
+      "name": "test_catalog_exclusive_capture_keeps_independent_work_waiting_until_proven_exit",
+      "seconds": "0.055",
+      "status": "PASS"
+    },
+    {
+      "class": "tests.test_v2_collection_scheduler",
+      "name": "test_cancel_owned_never_cancels_other_or_reused_scheduler_ticket",
+      "seconds": "0.005",
+      "status": "PASS"
+    },
+    {
+      "class": "tests.test_v2_collection_scheduler",
+      "name": "test_immediate_mixed_ticket_waits_outside_admission_and_never_overtakes_external_barrier",
+      "seconds": "0.005",
+      "status": "PASS"
+    },
+    {
+      "class": "tests.test_v2_fixed_grant_cross_source_scheduler",
+      "name": "test_shared_catalog_budget_isolated_source_stop_and_global_close",
+      "seconds": "0.004",
+      "status": "PASS"
+    },
+    {
+      "class": "tests.test_v2f_ground_stop_and_archive",
+      "name": "test_actual_managed_dual_stop_drains_two_sources_and_never_reopens_their_sealed_generations",
+      "seconds": "4.901",
+      "status": "PASS"
+    },
+    {
+      "class": "tests.test_v2f_ground_stop_and_archive",
+      "name": "test_managed_dual_stop_during_lifespan_exit_retains_only_confirmed_raw",
+      "seconds": "0.000",
+      "status": "SKIPPED"
+    },
+    {
+      "class": "tests.test_v2f_ground_stop_and_archive",
+      "name": "test_delayed_stop_does_not_reopen_a_run_that_finished_archiving[stop]",
+      "seconds": "3.858",
+      "status": "PASS"
+    },
+    {
+      "class": "tests.test_v2f_ground_stop_and_archive",
+      "name": "test_delayed_stop_does_not_reopen_a_run_that_finished_archiving[stop-and-archive]",
+      "seconds": "2.892",
+      "status": "PASS"
+    },
+    {
+      "class": "tests.test_v2f_ground_stop_and_archive",
+      "name": "test_cold_recovery_between_run_end_and_normal_stop_receipt_keeps_drain_result[False]",
+      "seconds": "2.842",
+      "status": "PASS"
+    },
+    {
+      "class": "tests.test_v2f_ground_stop_and_archive",
+      "name": "test_cold_recovery_between_run_end_and_normal_stop_receipt_keeps_drain_result[True]",
+      "seconds": "2.696",
+      "status": "PASS"
+    }
+  ],
+  "fixture_sha256_lf": "17ede28eda537cab7124364bba14fa140628d87d0d280dcdc2cad516057214d0",
+  "limits": [
+    "No actual Windows GUI/product writer or installed formal Ground/native integration proof",
+    "No true field data or devices",
+    "No production data root used"
+  ],
+  "log_sha256": "616696402088871e33dbe2f4391946538cd8add063bb9097e3c11525d42e74c7",
+  "nodes": [
+    "tests/test_v2_collection_engine.py::test_stop_mid_receive_still_commits_completed_response",
+    "tests/test_v2_collection_engine.py::test_sink_failure_stops_next_command_and_never_parses_unconfirmed_bytes",
+    "tests/test_v2_collection_engine.py::test_resource_pressure_holds_new_capture_but_never_drops_a_received_response",
+    "tests/test_v2_collection_scheduler.py::test_scheduler_constructor_rolls_back_started_workers_when_later_start_fails",
+    "tests/test_v2_collection_scheduler.py::test_scheduler_caps_workers_and_rejects_duplicate_device",
+    "tests/test_v2_collection_scheduler.py::test_scheduler_cancels_queued_and_running_jobs_cooperatively",
+    "tests/test_v2_collection_scheduler.py::test_scheduler_shutdown_stops_admission_and_waits_for_running_drain",
+    "tests/test_v2_collection_scheduler.py::test_native_unconfirmed_owner_parks_device_dependency_and_raw_until_exact_confirmed_exit",
+    "tests/test_v2_collection_scheduler.py::test_catalog_exclusive_capture_keeps_independent_work_waiting_until_proven_exit",
+    "tests/test_v2_collection_scheduler.py::test_cancel_owned_never_cancels_other_or_reused_scheduler_ticket",
+    "tests/test_v2_collection_scheduler.py::test_immediate_mixed_ticket_waits_outside_admission_and_never_overtakes_external_barrier",
+    "tests/test_v2_fixed_grant_cross_source_scheduler.py::test_shared_catalog_budget_isolated_source_stop_and_global_close",
+    "tests/test_v2f_ground_stop_and_archive.py::test_actual_managed_dual_stop_drains_two_sources_and_never_reopens_their_sealed_generations",
+    "tests/test_v2f_ground_stop_and_archive.py::test_managed_dual_stop_during_lifespan_exit_retains_only_confirmed_raw",
+    "tests/test_v2f_ground_stop_and_archive.py::test_delayed_stop_does_not_reopen_a_run_that_finished_archiving",
+    "tests/test_v2f_ground_stop_and_archive.py::test_cold_recovery_between_run_end_and_normal_stop_receipt_keeps_drain_result"
+  ],
+  "returncode": 0,
+  "scope": "EXISTING_TEST_FIXTURES/NO_DEVICE_IO; Ground fixture uses isolated historical Shadow and legacy service, not formal Product acceptance",
+  "status": "FAIL_OR_NOT_VERIFIED",
+  "variant": "ALIGNED_TEST_CLOCK_ONLY",
+  "xml_sha256": "edfee7ff2d64d72652c01865f142bf43047eb5fd8319d47af4b55a0a026fba78"
+}

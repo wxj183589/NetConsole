@@ -128,6 +128,20 @@ def _inject(receiver, payload):
 def _legacy_app(paths, monkeypatch):
     repository = GroundUnattendedRepository(paths.ground_unattended_db_path(_SITE), site_id=_SITE)
     run_clock = datetime.now(ZoneInfo("Asia/Shanghai")).replace(hour=15, minute=0, second=0, microsecond=0)
+    # The manual-start API persists its own wall-clock start time. Keep that
+    # test clock aligned with the fixture supervisor clock; otherwise an
+    # afternoon run appears to have a start in the future and recovery closes
+    # it before the intended stop/restore assertions execute.
+    from netconsole.services.ground_unattended import application_service as ground_service
+
+    class FixtureDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return run_clock.astimezone().replace(tzinfo=None)
+            return run_clock.astimezone(tz)
+
+    monkeypatch.setattr(ground_service, "datetime", FixtureDateTime)
     supervisor = GroundUnattendedSupervisor(
         paths, site_id=_SITE, repository=repository, base_query=_BaseQuery(),
         mesh_query=_MeshQuery(), vehicle_query=_VehicleQuery(), network_service=_network_service(),
