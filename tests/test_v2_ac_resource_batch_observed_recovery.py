@@ -31,10 +31,16 @@ class TestAcResourceBatchObservedRecovery(TestCase):
         )
 
     def test_recover_preserves_observed_without_redispatch(self):
+        self.exercise_observed_recovery(False)
+
+    def test_recover_reads_closed_observed_without_parking(self):
+        self.exercise_observed_recovery(True)
+
+    def exercise_observed_recovery(self, already_drained):
         batch, coordinator, scheduler = self.batch, self.coordinator, self.scheduler
         batch._rows = [self.row(state="waiting", task_id=None, session_id=None)]
         owner = SimpleNamespace(
-            _drain_admission=lambda: SimpleNamespace(task_id=11, session_id=12),
+            _drain_admission=lambda: self.evidence,
             recover_dispatch_result=Mock(return_value=self.evidence),
         )
         owner.park_batch_reservation = lambda s, k: s.park_device(k, owner)
@@ -49,21 +55,32 @@ class TestAcResourceBatchObservedRecovery(TestCase):
         coordinator.batch_owner_token = bind
         batch._credential_key = Mock(return_value=("key", None))
         coordinator.provide = Mock()
-        coordinator.run = Mock()
+        coordinator.run = Mock(return_value={
+            "status": "observed", "task_id": 11, "session_id": 12, "count": 1,
+            "raw_receipt_sha256": self.evidence.raw_receipt_sha256,
+        })
         coordinator.read_batch_evidence = Mock(side_effect=PermissionError("synthetic first readback unavailable"))
         coordinator.cancel = Mock(return_value=True)
         coordinator.batch_task_snapshot = Mock(return_value={"status": "UNAVAILABLE", "tasks": []})
+        if already_drained:
+            coordinator.batch_task_snapshot.return_value = {"status": "READ", "tasks": [{
+                "task_id": 11, "session_id": 12, "state": "COMPLETED", "outcome": "OBSERVED",
+            }]}
+            owner.recover_dispatch_result.side_effect = [replace(self.evidence, generation_id=99), self.evidence]
         store = SimpleNamespace(resolve=Mock(return_value=SimpleNamespace(port=22, username="mock", password="mock")))
         with patch.object(scheduling, "try_reserve_native_ssh_dispatch", return_value=nullcontext()):
             batch._run_target(0, self.target, "key", store, None)
-        self.assertEqual(batch._rows[0]["state"], "drain_unconfirmed")
-        self.assertTrue(scheduler.owns_parked_device("1:9", owner))
-        batch._status = "drain_unconfirmed"
+        self.assertEqual(batch._rows[0]["state"], "readback_unconfirmed" if already_drained else "drain_unconfirmed")
+        self.assertEqual(scheduler.owns_parked_device("1:9", owner), not already_drained)
+        batch._status = "partial" if already_drained else "drain_unconfirmed"
+        if already_drained:
+            self.assertTrue(batch.recover(batch._group))
+            self.assertEqual(batch._rows[0]["state"], "readback_unconfirmed")
         batch.stop(batch._group)
         self.assertTrue(batch.recover(batch._group))
         row = batch.snapshot(group=batch._group)["items"][0]
         self.assertFalse(scheduler.owns_parked_device("1:9", owner))
-        owner.recover_dispatch_result.assert_called_once_with()
+        self.assertEqual(owner.recover_dispatch_result.call_count, 2 if already_drained else 1)
         coordinator.prepare_batch_target.assert_called_once()
         coordinator.run.assert_called_once()
         self.assertEqual((row["state"], row["fact_count"], row["raw_receipt_sha256"]),
