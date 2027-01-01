@@ -1,0 +1,218 @@
+{
+  "candidate": "4c7118075be278383bf4151310f551c70549f787",
+  "cross_store_rejected": [
+    {
+      "case": "dynamic_wrong_ac",
+      "reason": "reference unresolved/ambiguous",
+      "status": "REJECTED_BY_INDEPENDENT_TYPED_REFERENCE_CHECK"
+    },
+    {
+      "case": "dynamic_ordinary_id_not_ap",
+      "reason": "reference unresolved/ambiguous",
+      "status": "REJECTED_BY_INDEPENDENT_TYPED_REFERENCE_CHECK"
+    },
+    {
+      "case": "dynamic_wrong_collector_address",
+      "reason": "reference unresolved/ambiguous",
+      "status": "REJECTED_BY_INDEPENDENT_TYPED_REFERENCE_CHECK"
+    },
+    {
+      "case": "tasks_wrong_ac",
+      "reason": "reference unresolved/ambiguous",
+      "status": "REJECTED_BY_INDEPENDENT_TYPED_REFERENCE_CHECK"
+    },
+    {
+      "case": "history_wrong_ac",
+      "reason": "reference unresolved/ambiguous",
+      "status": "REJECTED_BY_INDEPENDENT_TYPED_REFERENCE_CHECK"
+    }
+  ],
+  "d29_parent": "0bbf7e265772edb41871c967e557460268d8b65a",
+  "limitations": [
+    "no actual field measurement",
+    "no Product writer installed or exercised",
+    "wrong AC or ID accepted at isolated local SQLite level is not a proven Product defect; cross-store guard required",
+    "no Raw files, G2, Windows GUI or NC-LowIO"
+  ],
+  "native_rejected": [
+    "radio_wrong_parent",
+    "wlan_wrong_parent",
+    "radio_duplicate_parent_key",
+    "active_ac_retirement",
+    "ap_delete",
+    "ordinary_ac_delete",
+    "ap_on_switch",
+    "history_wrong_receipt_ac1",
+    "history_wrong_receipt_ac2"
+  ],
+  "positive": {
+    "candidate_sha": "4c7118075be278383bf4151310f551c70549f787",
+    "contract_sha256": "e73eee6456641d4aa5d81b0114bea0d84f31ced91bde9c3b12e989030b62d952",
+    "declared_reference_checks": [
+      {
+        "links": 3,
+        "name": "ap_owner",
+        "null_rows": 0,
+        "source_rows": 3,
+        "status": "PASS"
+      },
+      {
+        "links": 3,
+        "name": "history_ap_subject",
+        "null_rows": 0,
+        "source_rows": 3,
+        "status": "PASS"
+      },
+      {
+        "links": 2,
+        "name": "history_collector",
+        "null_rows": 0,
+        "source_rows": 2,
+        "status": "PASS"
+      },
+      {
+        "links": 3,
+        "name": "history_parent_receipt",
+        "null_rows": 0,
+        "source_rows": 3,
+        "status": "PASS"
+      },
+      {
+        "links": 3,
+        "name": "optical_collector_address",
+        "null_rows": 0,
+        "source_rows": 3,
+        "status": "PASS"
+      },
+      {
+        "links": 3,
+        "name": "optical_parent",
+        "null_rows": 0,
+        "source_rows": 3,
+        "status": "PASS"
+      },
+      {
+        "links": 3,
+        "name": "radio_parent",
+        "null_rows": 0,
+        "source_rows": 3,
+        "status": "PASS"
+      },
+      {
+        "links": 3,
+        "name": "tasks_ap_subject",
+        "null_rows": 0,
+        "source_rows": 3,
+        "status": "PASS"
+      },
+      {
+        "links": 2,
+        "name": "tasks_collector",
+        "null_rows": 0,
+        "source_rows": 2,
+        "status": "PASS"
+      },
+      {
+        "links": 2,
+        "name": "tasks_exact_session",
+        "null_rows": 0,
+        "source_rows": 2,
+        "status": "PASS"
+      },
+      {
+        "links": 3,
+        "name": "tasks_parent_session",
+        "null_rows": 0,
+        "source_rows": 3,
+        "status": "PASS"
+      },
+      {
+        "links": 3,
+        "name": "wlan_parent",
+        "null_rows": 0,
+        "source_rows": 3,
+        "status": "PASS"
+      }
+    ],
+    "file_hashes": {
+      "dynamic": "09321430e8df9749683564a4ced8de882fe7b698e52f4476ae1150d716944761",
+      "history": "9b4a230786833bfa296276edf3d8ffeaa62a1734d73065f6e20f475fe4d14417",
+      "static": "2111b360b1c0e32ea0faf59e973c4f7c3b47aa0aadedc9fc068ec804a3555ac2",
+      "tasks": "13f97819df5df1cfbdd321d633d026ae409b4c6465fc006314bfb701c4161185"
+    },
+    "limitations": [
+      "candidate build provenance is separately attested by ROG",
+      "checks cover only declared sanitized metadata mappings",
+      "no raw payload read, no product lifecycle or recovery exercised",
+      "PRODUCT_PERSISTENCE/ WINDOWS_PRODUCT / FIELD_VERIFICATION not established"
+    ],
+    "scope": "D23_ISOLATED",
+    "site_id": 1,
+    "sqlite_version": "3.50.4",
+    "status": "ISOLATED_COLD_READ_CHECKS_PASS",
+    "table_digests": {
+      "dynamic.fit_ap_optical_current": {
+        "count": 3,
+        "sha256": "12de42fa6ebef19361f5326d9fadd2acd8567301a7352cf859755eda479a8550"
+      },
+      "dynamic.site_meta": {
+        "count": 1,
+        "sha256": "a77236cac9828386917feb6ee30c2a83d7b4e22b6544e9520d623289885c6300"
+      },
+      "history.collection_fit_ap_subjects": {
+        "count": 3,
+        "sha256": "962244aefd08ca442a8e6a8bb74b642f2777531560d7832f3f27b56ce1bf452c"
+      },
+      "history.collection_history_index": {
+        "count": 2,
+        "sha256": "847ec85262875adeeaca05fc3c8f4a5e4f1d73ff69d6fcbf8557ff9531cba25e"
+      },
+      "history.site_meta": {
+        "count": 1,
+        "sha256": "a4a2841fd13739069255e80dc103ae112d1cc4a032866f0bfb9043d6966a26a0"
+      },
+      "static.devices": {
+        "count": 3,
+        "sha256": "7270f13f68ce8edb2fc58eb584b2032e586ae4aeb8dbed8004b2c607278e9d3c"
+      },
+      "static.fit_ap_devices": {
+        "count": 3,
+        "sha256": "6c16930ab8ad4d7fdb9f97e29302e1dd450067b118887c6dbfbe3cfe18e52ec6"
+      },
+      "static.fit_ap_radios": {
+        "count": 3,
+        "sha256": "4b84800f3ae43d6710ab171e1e70515ad8cdcbb38830ceea92991f2729221181"
+      },
+      "static.fit_ap_wlans": {
+        "count": 3,
+        "sha256": "24f8283758e77a1caf11e01846a02b053ef1b4ef6636921a88e9a80572ca087a"
+      },
+      "static.management_addresses": {
+        "count": 2,
+        "sha256": "43b9815ce6138423fb42fb5c73f56018d5e44510ec2a4ac7cffe0941aa039e34"
+      },
+      "static.site_meta": {
+        "count": 1,
+        "sha256": "8197c226776087b8bf077a52c9e011e7e7a6933b3e7fbfe48a00f2ce52ed3ddd"
+      },
+      "tasks.collection_admissions": {
+        "count": 2,
+        "sha256": "1f443c22cdf928632659abed4cf87b76aacf25c6a11cf9f03657369dbf319e6d"
+      },
+      "tasks.collection_fit_ap_subjects": {
+        "count": 3,
+        "sha256": "0a36b27c8917fe0fa9a6a5a0a6c7aeccd684757bf5156c2f69d21e865c4aef2f"
+      },
+      "tasks.sessions": {
+        "count": 2,
+        "sha256": "fc4f9c7135f649ad7ce5e20be5d88b55e5ea3675dfbcd069d02bc6979e1408d2"
+      },
+      "tasks.site_meta": {
+        "count": 1,
+        "sha256": "8086bd368ecbd4a5355008ef7d84f0524eba84bcd30e01f51d52ad3519eb6acf"
+      }
+    }
+  },
+  "retirement_isolation": "PASS",
+  "scope": "SYNTHETIC_CONTRACT_ONLY"
+}
