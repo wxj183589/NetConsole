@@ -16,7 +16,9 @@ from netconsole.backend.v2_persistent_collection_admission import (
 )
 from netconsole.backend.v2_product_runtime_ssh_drain import run_native_finite_ssh_collection
 from netconsole.backend.v2_product_mr_mesh_approval import MeshOwnerLockBusy
-from netconsole.backend.v2_product_runtime_mesh import MrCycleRoundPreparationFailed, _is_sqlite_contention
+from netconsole.backend.v2_product_runtime_mesh import (
+    AcCycleRoundPreparationFailed, MrCycleRoundPreparationFailed, _is_sqlite_contention,
+)
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_ac_mesh_runtime_origins import require_resident_ac_mesh_terminal
@@ -96,6 +98,7 @@ class ProductMeshCycle:
         self._online_session=None
         self._deep_ground_cursor = None
         self._pending_pre_dispatch=None
+        self._pending_ac_pre_dispatch = None
         self._pending_online_finish=None
         self._online_finish_busy = False
 
@@ -256,6 +259,7 @@ class ProductMeshCycle:
             store,key,token=reserved
         with self._lock:
             if (self._active or self._parked is not None or self._pending_pre_dispatch is not None
+                    or self._pending_ac_pre_dispatch is not None
                     or cycle_id in self._seen or len(self._seen)>=1000 or self._lifetime_rounds>=_MAX_ROUNDS
                     or not self.site.active()):
                 raise PermissionError("Mesh-Link cycle unavailable")
@@ -450,7 +454,22 @@ class ProductMeshCycle:
                 except Exception as exc:
                     # A worker exception must never present a falsely drained
                     # cycle. Keep its exact owner until terminal evidence.
-                    if isinstance(exc,MrCycleRoundPreparationFailed):
+                    if isinstance(exc, AcCycleRoundPreparationFailed):
+                        with self._lock:
+                            self._started += 1
+                            self._lifetime_rounds += 1
+                            stopped = self._stop.is_set()
+                            result_state = "stopped" if stopped else "failed"
+                            try:
+                                self.coordinator.retry_ac_cycle_pre_dispatch_failure(exc, token)
+                            except _ERRORS:
+                                self._pending_ac_pre_dispatch = (exc, result_state, token)
+                                final, failure = "drain_unconfirmed", "DRAIN_UNCONFIRMED"
+                            else:
+                                self._record_pre_dispatch_failure(exc.origin.admission)
+                                final = result_state
+                                failure = None if stopped else stage
+                    elif isinstance(exc,MrCycleRoundPreparationFailed):
                         with self._lock:
                             self._started+=1
                             self._lifetime_rounds+=1
@@ -512,7 +531,7 @@ class ProductMeshCycle:
                 self._finalize(final,failure)
                 if on_failure is not None and failure is not None:
                     self._stop.set()
-                if self._parked is None and self._pending_pre_dispatch is None:
+                if self._parked is None and self._pending_pre_dispatch is None and self._pending_ac_pre_dispatch is None:
                     self.coordinator.release_cycle(token)
             # The stop event gates the next dispatch. Cancel any already active
             # sibling outside the member lock, using the original group ID.
@@ -524,7 +543,7 @@ class ProductMeshCycle:
         with self._lock, ExitStack() as held:
             if self._cycle_id != cycle_id or self._active or self._parked is not None:
                 return
-            if self._pending_pre_dispatch is not None:
+            if self._pending_pre_dispatch is not None or self._pending_ac_pre_dispatch is not None:
                 # This retry verifies the original coordinator reservation before
                 # entering the runtime transaction gate. Preserve that lock order.
                 coordinator_lock = self.coordinator._lock
@@ -541,6 +560,20 @@ class ProductMeshCycle:
 
     def observe_recovery(self):
         with self._lock:
+            if self._pending_ac_pre_dispatch is not None:
+                if self._active:
+                    return False
+                pending, result_state, token = self._pending_ac_pre_dispatch
+                try:
+                    self.coordinator.retry_ac_cycle_pre_dispatch_failure(pending, token)
+                    self.coordinator.release_cycle(token)
+                except _ERRORS:
+                    return False
+                self._pending_ac_pre_dispatch = None
+                self._record_pre_dispatch_failure(pending.origin.admission)
+                self._state = result_state
+                self._failure_reason = None if result_state == "stopped" else "TASK_PREPARATION_FAILED"
+                return True
             if self._pending_pre_dispatch is not None:
                 if self._active:
                     return False
