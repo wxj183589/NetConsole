@@ -221,13 +221,19 @@ class ProductAcResourceBatch:
             known_task = task_id if row["task_id"] is None else str(row["task_id"])
             known_session = session_id if row["session_id"] is None else str(row["session_id"])
             state = "failed"
-            if result.outcome in ("FAILED", "CANCELLED") and result.fact_count is None and (
-                str(result.device_id), str(result.address_id), result.role
-            ) == (row["ac_id"], row["address_id"], row["role"]) and (
-                known_task, known_session
-            ) == (task_id, session_id):
+            matches = (
+                (str(result.device_id), str(result.address_id), result.role)
+                == (row["ac_id"], row["address_id"], row["role"])
+                and (known_task, known_session) == (task_id, session_id)
+            )
+            if matches and result.outcome in ("FAILED", "CANCELLED") and result.fact_count is None:
                 row.update(task_id=task_id, session_id=session_id, raw_receipt_sha256=result.raw_receipt_sha256)
                 state = result.outcome.lower()
+            elif (matches and result.outcome == "OBSERVED" and type(result.fact_count) is int
+                  and result.fact_count >= 0 and result.raw_receipt_sha256):
+                row.update(task_id=task_id, session_id=session_id, fact_count=result.fact_count,
+                           raw_receipt_sha256=result.raw_receipt_sha256)
+                state = "observed"
             self._parked.pop(index)
             row.update(state=state, reason="native_exit_confirmed_after_prior_failure")
             if self._status == "drain_unconfirmed" and not self._parked and all(row["state"] != "drain_unconfirmed" for row in self._rows):
