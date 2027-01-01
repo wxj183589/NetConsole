@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from sqlite3 import DatabaseError, OperationalError, SQLITE_BUSY, SQLITE_LOCKED
 from threading import RLock
+from time import time_ns
 
 from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import (
     AcMeshProjection, AcMeshSlot, retry_closed_ac_mesh_index,
@@ -32,13 +33,18 @@ from netconsole.backend.v2_product_mr_mesh_dispatch import (
 from netconsole.core.v2_collection_resources import ResourceBudget
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id, encode_id
 from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, _qualify as qualify_ac, read_exact_ac_mesh_task
-from netconsole.repositories.v2_ac_mesh_runtime_origins import admit_ordinary_ac_mesh, start_ordinary_ac_mesh_dispatch
+from netconsole.repositories.v2_ac_mesh_runtime_origins import (
+    AcMeshRuntimeOrigin, _DISPATCH_DDL, _DISPATCH_TABLE, _RESIDENT_DDL, _RESIDENT_TABLE,
+    _exact_origin_table, _origin_binding, _origin_schema, _proof_digest, _require_no_ac_mesh_history,
+    _resident_round_digest, admit_ordinary_ac_mesh, start_ordinary_ac_mesh_dispatch,
+)
 from netconsole.repositories.v2_mr_runtime_dispatch_origins import (
     admit_mr_radio_cycle_round, finish_mr_radio_cycle_pre_dispatch_failure, record_mr_runtime_dispatch_origin,
 )
 from netconsole.repositories.v2_online_mr_sessions import admit_online_mr_round, finish_online_mr_pre_dispatch_failure
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionHistoryItem, CollectionTaskStatus, admit_collection_task, finish_collection_task,
+    CollectionHistoryItem, CollectionTaskStatus, _commit_collection_finish, _prepare_collection_finish,
+    _require_committed_admission, _tasks_history_transaction, admit_collection_task, finish_collection_task,
     read_collection_history_task, read_collection_task,
 )
 from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget, _qualify as qualify_mr
@@ -52,6 +58,15 @@ from netconsole.storage.v2_catalog_operator_receipt import _hex
 
 _TERMINAL = frozenset({"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"})
 _MAX_RETAINED = 64
+
+
+class AcCycleRoundPreparationFailed(RuntimeError):
+    """Keep the scheduler-free AC admission attached to its original cycle."""
+
+    def __init__(self, origin, token, resident_round, cause):
+        super().__init__("AC Mesh-Link cycle round preparation failed")
+        self.origin, self.token, self.resident_round = origin, token, resident_round
+        self.error_code, self.observed_at_ns = type(cause).__name__, time_ns()
 
 
 class MrCycleRoundPreparationFailed(RuntimeError):
@@ -401,7 +416,7 @@ class ProductRuntimeFiniteCoordinator:
             self._prepared.popitem(last=False)
 
     def prepare(self, device_id: int, address_id: int, request_id: str, *, radio=None, online_session=None,
-                expected_target=None, resident_ac_round=None, radio_cycle_round=None) -> dict:
+                expected_target=None, resident_ac_round=None, radio_cycle_round=None, ac_cycle_token=None) -> dict:
         """Private parent-only prepare. No device connection or credential yet."""
         require_id(device_id); require_id(address_id)
         if not _hex(request_id, 32):
@@ -425,6 +440,8 @@ class ProductRuntimeFiniteCoordinator:
                 options["request_sha256"] = sha256(request_id.encode("ascii")).hexdigest()
                 if resident_ac_round is not None:
                     options["resident_ac_round"] = resident_ac_round
+                if ac_cycle_token is not None:
+                    options["ac_cycle_token"] = ac_cycle_token
             elif resident_ac_round is not None:
                 raise PermissionError("resident AC Mesh-Link round requires its native owner")
             if radio_cycle_round is not None:
@@ -598,8 +615,9 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
             else:
                 if radio is not None:
                     raise ValueError("radio selector requires a radio-scoped MR cycle")
+                options = {"ac_cycle_token": token} if self.operation == "AC_MESH_LINK" else {}
                 scope = super().prepare(device_id,address_id,request_id,online_session=online_session,
-                                        resident_ac_round=resident_ac_round)
+                                        resident_ac_round=resident_ac_round, **options)
             return scope,self._get(request_id,device_id,address_id).owner
 
     def require_prepared_radio(self, device_id, address_id, dispatch_id, radio):
@@ -661,6 +679,75 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 site, session, admission, launch_id=self._admission.launch_id, error_code=error_code,
             )
 
+    def retry_ac_cycle_pre_dispatch_failure(self, failure, token):
+        """Settle only the current cycle's original AC admission without Raw or dispatch."""
+        if type(failure) is not AcCycleRoundPreparationFailed:
+            raise PermissionError("exact AC Mesh-Link preparation failure required")
+        origin = failure.origin
+        admitted = origin.admission
+        with self._lock:
+            runtime = self._admission
+            if (self.operation != "AC_MESH_LINK" or admitted.operation != self.operation
+                    or origin.launch_id != runtime.launch_id or failure.token is not token
+                    or self._cycle_reservations.get(token) != admitted.device_id):
+                raise PermissionError("AC Mesh-Link preparation reservation changed")
+            with runtime.hold_site() as (site, _, __), runtime.hold_local_source(site) as identity:
+                if (site.site_id, identity.source_id, identity.generation_id) != (
+                    admitted.site_id, admitted.source_id, admitted.generation_id,
+                ) or runtime.launch_id != origin.launch_id:
+                    raise PermissionError("AC Mesh-Link preparation source or launch changed")
+                finish = _prepare_collection_finish(
+                    site, admitted, outcome="FAILED", error_code=failure.error_code,
+                    observed_at_ns=failure.observed_at_ns,
+                )
+                with _tasks_history_transaction(site) as db:
+                    _require_committed_admission(db, admitted)
+                    if not _origin_schema(db) or _origin_binding(db, admitted.task_id) != (
+                        admitted.session_id, origin.launch_id, origin.request_sha256, origin.proof_sha256,
+                    ):
+                        raise PermissionError("AC Mesh-Link preparation origin changed")
+                    if failure.resident_round is not None:
+                        cycle_id, address = failure.resident_round
+                        if not _exact_origin_table(db, _RESIDENT_TABLE, _RESIDENT_DDL) or db.execute(
+                            "SELECT cycle_id,address,proof_sha256 FROM ac_mesh_resident_rounds WHERE task_id=?",
+                            (admitted.task_id,),
+                        ).fetchone() != (cycle_id, address, _resident_round_digest(cycle_id, address, origin.proof_sha256)):
+                            raise PermissionError("resident AC Mesh-Link preparation origin changed")
+                    if _exact_origin_table(db, _DISPATCH_TABLE, _DISPATCH_DDL) and db.execute(
+                        "SELECT 1 FROM ac_mesh_runtime_dispatch_proofs WHERE task_id=?", (admitted.task_id,),
+                    ).fetchone() is not None:
+                        raise PermissionError("AC Mesh-Link preparation already has dispatch evidence")
+                    self._confirm_ac_cycle_pre_dispatch_terminal(db, site, admitted, finish)
+
+    @staticmethod
+    def _confirm_ac_cycle_pre_dispatch_terminal(db, site, admitted, finish):
+        task_sql = """SELECT t.state,a.started_at_ns,a.completed_at_ns,a.outcome,a.error_code,
+                             a.fact_count,a.raw_receipt_sha256,a.raw_file_id,a.receipt_file_id,a.raw_locator
+                      FROM collection_admissions a JOIN tasks t USING(task_id) WHERE a.task_id=?"""
+        task = (admitted.task_id,)
+        state = db.execute(task_sql, task).fetchone()
+        if state == ("ADMITTED",) + (None,) * 9:
+            _require_no_ac_mesh_history(db, site, admitted)
+            _commit_collection_finish(db, site, admitted, **finish)
+            state = db.execute(task_sql, task).fetchone()
+        stamp = finish["completed"]
+        if state != ("FAILED", None, stamp, "FAILED", finish["error_code"]) + (None,) * 5:
+            raise PermissionError("AC Mesh-Link preparation terminal Tasks differ")
+        history = db.execute(
+            """SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,
+                      observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator
+               FROM history_db.collection_history_index WHERE task_id=? OR session_id=?""",
+            (admitted.task_id, admitted.session_id),
+        ).fetchall()
+        if history != [(
+            admitted.task_id, admitted.session_id, admitted.site_id, admitted.operation, admitted.source_id,
+            admitted.generation_id, admitted.device_id, admitted.address_id, admitted.role,
+            stamp, "FAILED", None, None, None, None, None,
+        )] or db.execute(
+            "SELECT 1 FROM history_db.ac_mesh_link_observations WHERE session_id=? LIMIT 1", (admitted.session_id,),
+        ).fetchone() is not None:
+            raise PermissionError("AC Mesh-Link preparation terminal History differs")
+
     def _fail_pre_dispatch(self, site, admitted, online_session, exc, *, radio_cycle_id=None):
         # Allocated IDs and partial Raw are never reused or overwritten. The
         # owner has not entered the scheduler and no credential was delivered.
@@ -687,7 +774,7 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 )
 
     def _make_owner(self, device_id: int, address_id: int, *, radio=None, online_session=None, request_sha256=None,
-                    resident_ac_round=None, radio_cycle_round=None):
+                    resident_ac_round=None, radio_cycle_round=None, ac_cycle_token=None):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
         from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
 
@@ -717,6 +804,7 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
             raise PermissionError("MR radio cycle endpoint changed before allocation")
         allocated = self._admission.allocate_target(device_id,address_id,self.operation)
         radio_cycle_id = radio_cycle_round[0] if radio_cycle_round is not None else None
+        ac_origin = ac_resident_round = None
         with self._admission.hold_site() as (site, root, held), self._admission.hold_local_source(site) as identity:
             selected = resolve_runtime_target(site, device_id, address_id, source_id=identity.source_id,
                                               generation_id=identity.generation_id)
@@ -737,11 +825,18 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 selected.device_id, selected.address_id, selected.role,
             )
             if ac:
+                launch_id = self._admission.launch_id
+                scope_digest = ac_mesh_runtime_scope_digest(self._admission, target, selected.address)
+                ac_resident_round = (resident_ac_round[0], selected.address) if resident_ac_round is not None else None
                 admitted = admit_ordinary_ac_mesh(
-                    site, target=target, launch_id=self._admission.launch_id, request_sha256=request_sha256,
-                    scope_sha256=ac_mesh_runtime_scope_digest(self._admission, target, selected.address),
-                    resident_round=(resident_ac_round[0], selected.address) if resident_ac_round is not None else None,
+                    site, target=target, launch_id=launch_id, request_sha256=request_sha256,
+                    scope_sha256=scope_digest, resident_round=ac_resident_round,
                 )
+                if ac_cycle_token is not None:
+                    ac_origin = AcMeshRuntimeOrigin(
+                        admitted, launch_id, request_sha256,
+                        _proof_digest(admitted, launch_id, request_sha256, scope_digest),
+                    )
             elif radio_cycle_round is not None:
                 cycle_id, round_number, _, address, period_seconds, resident_plan_sha256 = radio_cycle_round
                 admitted = admit_mr_radio_cycle_round(
@@ -776,6 +871,8 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 )
                 binding = (AcMeshDispatchBinding if ac else MrMeshDispatchBinding)(slot, self._admission.launch_id)
             except BaseException as exc:
+                if ac_origin is not None:
+                    raise AcCycleRoundPreparationFailed(ac_origin, ac_cycle_token, ac_resident_round, exc) from exc
                 self._fail_pre_dispatch(site, admitted, online_session, exc, radio_cycle_id=radio_cycle_id)
                 raise
         try:
@@ -788,6 +885,8 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 self._admission, binding, budget=self._budget, sample=self._sample, **origin_options,
             )
         except BaseException as exc:
+            if ac_origin is not None:
+                raise AcCycleRoundPreparationFailed(ac_origin, ac_cycle_token, ac_resident_round, exc) from exc
             with self._admission.hold_site() as (site, _, __):
                 self._fail_pre_dispatch(site, admitted, online_session, exc, radio_cycle_id=radio_cycle_id)
             raise
