@@ -210,6 +210,19 @@ def _read_catalog[T](operation: Callable[[], T]) -> T:
 
 def _install_catalog_device_reads(app, scope, binding):
     """Use the same native device queries for live and independently opened copy views."""
+    _install_catalog_device_list(app, scope, binding)
+    _install_catalog_device_import_template(app, scope, binding)
+    _install_catalog_device_archive_export(app, scope, binding)
+    _install_catalog_related_device_reads(app, scope, binding)
+
+
+def _install_catalog_ordinary_device_reads(app, scope, binding):
+    """Only ordinary list and archive export on a read-only site."""
+    _install_catalog_device_list(app, scope, binding)
+    _install_catalog_device_archive_export(app, scope, binding)
+
+
+def _install_catalog_device_list(app, scope, binding):
     @app.get("/api/v2/integer/catalog/devices")
     def devices(response: Response, site_id: str, after_id: str | None = None,
                 name: str | None = Query(None, max_length=100), device_id: str | None = None,
@@ -244,6 +257,8 @@ def _install_catalog_device_reads(app, scope, binding):
             ))
         return {**binding, **_wire_page(page)}
 
+
+def _install_catalog_device_import_template(app, scope, binding):
     @app.get("/api/v2/integer/catalog/devices/batch-create/template")
     def download_device_import_template(request: Request, response: Response, site_id: str,
                                         requested_launch_id: str) -> Response:
@@ -259,6 +274,8 @@ def _install_catalog_device_reads(app, scope, binding):
         return Response(content, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         headers={**_NO_STORE, "Content-Disposition": 'attachment; filename="NetConsole-V2-device-import.xlsx"'})
 
+
+def _install_catalog_device_archive_export(app, scope, binding):
     @app.get("/api/v2/integer/catalog/device-archive/export")
     def export_device_archive(request: Request, response: Response, site_id: str, requested_launch_id: str,
                               search: str | None = Query(None, max_length=100),
@@ -349,6 +366,8 @@ def _install_catalog_device_reads(app, scope, binding):
             "Content-Disposition": f'attachment; filename="{filename}"',
             "Content-Length": str(len(payload))})
 
+
+def _install_catalog_related_device_reads(app, scope, binding):
     @app.get("/api/v2/integer/catalog/fit-ap-inventory/export")
     def export_fit_ap_inventory(request: Request,response: Response,site_id:str,requested_launch_id:str,ac_id:str,
                                 mode:str,search:str|None=Query(None,max_length=100),org_id:str|None=None,
