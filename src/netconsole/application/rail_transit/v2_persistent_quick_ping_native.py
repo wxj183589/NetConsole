@@ -122,6 +122,7 @@ class _FiniteNativeChild:
         self._stop = Event()
         self._eof = self._registered = False
         self._reader: Thread | None = None
+        self._reader_start_attempted = False
         self._status: int | None = None
 
     def _send(self, value):
@@ -152,6 +153,9 @@ class _FiniteNativeChild:
         shutdown_manager.register_process(self._process, "fping", kind="internal_tool", shutdown_policy="terminate")
         self._registered = True
         self._reader = Thread(target=self._pump, name="fping-finite-raw-reader", daemon=True)
+        # A failed factory means no start was attempted. Once start is called,
+        # an exception or an invisible ident is not evidence of no bootstrap.
+        self._reader_start_attempted = True
         self._reader.start()
         while True:
             left = self._deadline - monotonic()
@@ -198,9 +202,17 @@ class _FiniteNativeChild:
         if status is None:
             return None
         self._stop.set()
-        if self._reader is not None and self._reader.ident is not None:
-            self._reader.join(timeout=0.5)
-            if self._reader.is_alive():
+        if self._reader_start_attempted:
+            reader = self._reader
+            if reader is None or reader.ident is None:
+                return None
+            try:
+                reader.join(timeout=0.5)
+            except RuntimeError:
+                # ident can be visible before the startup latch. The stop
+                # flag fences late output, but does not prove thread exit.
+                return None
+            if reader.is_alive():
                 return None
         if self._process.stdout is not None:
             self._process.stdout.close()

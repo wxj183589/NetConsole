@@ -445,3 +445,67 @@ def test_stop_during_native_launch_keeps_buffered_raw_after_stop_error(bounded_o
     assert owner.release_after_confirmed_exit()
     assert not exclusive and not registry and child.stdout.closed
     assert budget.snapshot().active == 0 and released == [True]
+
+
+@pytest.mark.parametrize("phase", ["factory", "start"])
+def test_reader_start_uncertainty_keeps_original_pipe_pins_and_budget(monkeypatch, registry, phase):
+    failure = KeyboardInterrupt(f"fixture reader {phase} interrupted")
+    budget = ProcessBudget(limit=1)
+    pins_released = []
+    reads = []
+
+    class Pipe(BytesIO):
+        def readline(self, *args):
+            reads.append(True)
+            return super().readline(*args)
+
+    class Reader:
+        ident = None
+        ready = False
+        alive = False
+
+        def __init__(self, *, target, **_):
+            if phase == "factory":
+                raise failure
+            self.target = target
+
+        def start(self):
+            # OS bootstrap was scheduled, but has not published ident.
+            raise failure
+
+        def join(self, **_):
+            assert self.ident is not None
+            if not self.ready:
+                raise RuntimeError("fixture bootstrap latch is not ready")
+
+        def is_alive(self):
+            return self.alive
+
+    monkeypatch.setattr(native, "Thread", Reader)
+    process = _Child(b"must not be read by a late reader\n")
+    with process.stdout as original:
+        process.stdout = Pipe(original.getvalue())
+    tools = ExitStack()
+    tools.callback(pins_released.append, True)
+    adapter = native._FiniteNativeChild(process, tools, monotonic() + 2, budget.reserve())
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        next(adapter.records())
+    assert raised.value is failure
+    if phase == "start":
+        assert adapter.finish() is None, "reader start uncertainty cannot prove drain"
+        assert process.stopped and process.poll() is not None
+        assert not process.stdout.closed and registry == {process}
+        assert budget.snapshot().active == 1 and not pins_released
+        reader = adapter._reader
+        reader.ident = 1
+        assert adapter.finish() is None
+        reader.ready = reader.alive = True
+        assert adapter.finish() is None
+        assert not process.stdout.closed and budget.snapshot().active == 1
+        reader.target()
+        assert not reads  # the original aborted reader must not read or publish
+        reader.alive = False
+    assert adapter.finish() == -1
+    assert process.stdout.closed and not registry
+    assert budget.snapshot().active == 0 and pins_released == [True]
