@@ -473,7 +473,15 @@ async function readCatalogReadiness({ port, token, launchId, siteId, signal, cop
     || (BigInt(siteId) > BigInt(Number.MAX_SAFE_INTEGER) && typeof ready?.site_id !== 'string')
   ) throw new Error('Catalog readiness scope mismatch')
   // The Product backend only exposes site creation to its ordinary primary writer.
-  return { baseUrl, primaryWriter: ready.site_create_enabled === true && ready.metadata_edit_enabled === true }
+  if (ready.site_schema !== undefined && ![3, 4].includes(ready.site_schema)) throw new Error('Catalog site schema unsupported')
+  if (ready.site_schema === 4 && (copyReadonly || ready.write_enabled !== false
+      || ready.metadata_edit_enabled !== false || ready.site_create_enabled === true)) {
+    throw new Error('Catalog split read capability unconfirmed')
+  }
+  return { baseUrl, primaryWriter: ready.site_create_enabled === true && ready.metadata_edit_enabled === true,
+    ...(ready.site_schema === 4 ? { catalogReadCapability: Object.freeze({
+      entityModel: 'fit-ap-split-v4-readonly', siteId, launchId,
+    }) } : {}) }
 }
 
 export async function confirmCatalogReadiness(options) {
@@ -654,6 +662,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let protocolFailure = false
   let childExited = false
   let childExitClean = false
+  let splitListeningCompatible = false
   let announced
   let backendBuild = unknownBackendBuild
   let startupReason
@@ -1379,6 +1388,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           startupReason = msg.reason
         } else if (msg?.event === 'listening' && Number.isInteger(msg.port) && announced === undefined
           && (fixedSelection ? canonicalSite(msg.site_id) : msg.site_id === undefined)) {
+          const splitKeys = ['event', 'launch_id', 'port', 'requested_launch_id', 'site_choices', 'site_id']
+          splitListeningCompatible = splitKeys.every(key => Object.hasOwn(msg, key))
+            && Object.keys(msg).every(key => splitKeys.includes(key) || key === 'backend_build'
+              && packagedSelection && readBackendBuildAnnouncement(msg.backend_build).status === 'VERIFIED')
           launchId = resolveCatalogListeningLaunchId(surface, requestedLaunchId, msg)
           if (surface === 'product' && packagedSelection && !copyReadonly) {
             backendBuild = readBackendBuildAnnouncement(msg.backend_build)
@@ -1743,6 +1756,13 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   const readOwnedReadiness = signal => readCatalogReadiness({
     port: announced, token, launchId, siteId, signal, copyReadonly,
   })
+  const getCatalogReadCapability = async () => {
+    if (!acceptsHealthProbe()) throw new Error('Catalog child no longer current')
+    const { catalogReadCapability } = await readOwnedReadiness(AbortSignal.timeout(2000))
+    if (!acceptsHealthProbe()) throw new Error('Catalog child no longer current')
+    if (!catalogReadCapability || !splitListeningCompatible) throw new Error('Catalog split read capability changed')
+    return catalogReadCapability
+  }
   const getBackendStatus = async () => {
     if (childExited && childExitClean && closedEvent && !protocolFailure && (!copyReadonly || buffered.length === 0)) return { state: 'stopped' }
     if (!acceptsHealthProbe() || announced === undefined || launchId === undefined) {
@@ -1808,9 +1828,11 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     while (!deadline.aborted && !protocolFailure && !childExited && startupReason === undefined) {
       if (announced !== undefined && siteId !== undefined && launchId !== undefined) {
         try {
-          const { baseUrl, primaryWriter } = await readOwnedReadiness(deadline)
+          const { baseUrl, primaryWriter, catalogReadCapability } = await readOwnedReadiness(deadline)
+          if (catalogReadCapability && !splitListeningCompatible) throw new Error('Catalog split listening capabilities conflict')
           if (!protocolFailure && !childExited) return Object.freeze({
             baseUrl, launchId, siteId, token, siteChoices: Object.freeze([...siteChoices]),
+            ...(surface === 'product' && catalogReadCapability ? { getCatalogReadCapability } : {}),
             get siteLabels(){return siteLabels},onSiteLabelsChanged,
             getBackendStatus, getBackendBuild, onBackendStatusChanged, copyReadonly,
             ...(surface === 'product' && primaryWriter && !copyReadonly

@@ -129,6 +129,11 @@ export interface ConfigSaveForcePlan {
 }
 export function isConfigSaveForceProfile(kind: unknown, profileId: unknown): boolean
 export interface OwnedPersistentCatalog {
+  readonly getCatalogReadCapability?: () => Promise<Readonly<{
+    entityModel: 'fit-ap-split-v4-readonly'
+    siteId: string
+    launchId: string
+  }>>
   readonly baseUrl: string
   readonly launchId: string
   readonly siteId: string

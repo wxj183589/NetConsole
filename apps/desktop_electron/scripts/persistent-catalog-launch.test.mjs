@@ -398,6 +398,138 @@ const vehiclePreview = { site_id: '1', display_name: 'Synthetic performance test
   fit_ap_ac: 0, rail_segments: 0, fit_ap_segments: 0, vehicles: 1, vehicle_device_address_assignments: 1 }
 const vehicleStaticFile = 'D:\\Downloads\\synthetic-vehicle.json'
 
+async function withSplitCapabilityWire(context, fields, run, options = {}) {
+  const child = new EventEmitter()
+  child.stdin = new EventEmitter()
+  child.stdout = new PassThrough()
+  let command
+  child.stdin.write = line => {
+    command = JSON.parse(line)
+    child.stdout.write(JSON.stringify({ event: 'listening', port: 43123, site_id: '8', site_choices: ['8'],
+      requested_launch_id: command.launch_id, launch_id: command.launch_id, ...options.announcement }) + '\n')
+  }
+  child.stdin.end = () => {
+    child.stdout.write('{"event":"closed"}\n')
+    child.emit('exit', 0, null)
+    child.emit('close', 0, null)
+  }
+  const spawned = context.mock.method(childProcess, 'spawn', () => child)
+  syncBuiltinESMExports()
+  const fetched = context.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({
+    model: 'netconsole-v2-integer', schema_version: 1, profile: 'persistent-readonly', status: 'ready',
+    site_id: '8', launch_id: command.launch_id, ...fields,
+  }), { headers: { 'Cache-Control': 'no-store' } }))
+  try {
+    await run(launchApprovedCatalog({ operatorDirectory: resolve('NetConsole-V2-Operator'), ...(options.packaged
+      ? { backendExecutable: resolve('NetConsoleBackend.exe') }
+      : { pythonExecutable: process.execPath, backendSourceRoot: resolve('.') }) },
+    { surface: 'product', timeoutMs: 100, ...(options.copy ? { copyReaderDigest: 'd'.repeat(64) } : {}) }), child, fetched, () => command)
+  } finally {
+    fetched.mock.restore()
+    spawned.mock.restore()
+    syncBuiltinESMExports()
+    child.stdout.end()
+  }
+}
+
+test('split capability accepts minimal source and verified packaged metadata only', async context => {
+  const split = { site_schema: 4, write_enabled: false, metadata_edit_enabled: false }
+  const build = { version: '1.6.0-dev.0', commit: 'a'.repeat(40), dirty: false }
+  for (const options of [{}, { packaged: true, announcement: { backend_build: build } }]) {
+    await withSplitCapabilityWire(context, split, async pending => {
+      const owned = await pending
+      assert.deepEqual(await owned.getCatalogReadCapability(), {
+        entityModel: 'fit-ap-split-v4-readonly', siteId: owned.siteId, launchId: owned.launchId,
+      })
+      for (const name of ['importSelectedStatic', 'exportSelectedStatic', 'saveLocalSsh', 'startOpticalBatch']) {
+        assert.equal(name in owned, false)
+      }
+      await owned.close()
+      await assert.rejects(owned.getCatalogReadCapability(), /no longer current/)
+    }, options)
+  }
+  for (const fields of [{}, { site_schema: 3 }]) {
+    await withSplitCapabilityWire(context, fields, async pending => {
+      const owned = await pending
+      assert.equal('getCatalogReadCapability' in owned, false)
+      await owned.close()
+    })
+  }
+})
+
+test('split startup rejects write announcements, copy and mismatched scope', async context => {
+  const split = { site_schema: 4, write_enabled: false, metadata_edit_enabled: false }
+  for (const announcement of [{ selected_static_export: true }, { unexpected: true }, { backend_build: {} }]) {
+    await withSplitCapabilityWire(context, split, pending => assert.rejects(pending), { announcement })
+  }
+  for (const patch of [{ site_id: '9' }, { launch_id: 'b'.repeat(32) }, { write_enabled: true }]) {
+    await withSplitCapabilityWire(context, { ...split, ...patch }, pending => assert.rejects(pending))
+  }
+  await withSplitCapabilityWire(context, { ...split, stopped_copy_readonly: true },
+    pending => assert.rejects(pending), { copy: true })
+  await withSplitCapabilityWire(context, split, pending => assert.rejects(pending),
+    { packaged: true, announcement: { backend_build: {} } })
+})
+
+test('split getter rechecks readiness and rejects shutdown or exit during read', async context => {
+  const split = { site_schema: 4, write_enabled: false, metadata_edit_enabled: false }
+  for (const action of ['shutdown', 'exit']) {
+    await withSplitCapabilityWire(context, split, async (pending, child) => {
+      const owned = await pending
+      for (const patch of [{ site_id: '9' }, { launch_id: 'b'.repeat(32) }, { site_schema: 3 },
+        { site_schema: undefined }, { metadata_edit_enabled: true }]) {
+        const mocked = context.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({
+          model: 'netconsole-v2-integer', schema_version: 1, profile: 'persistent-readonly', status: 'ready',
+          site_id: owned.siteId, launch_id: owned.launchId, ...split, ...patch,
+        }), { headers: { 'Cache-Control': 'no-store' } }))
+        try { await assert.rejects(owned.getCatalogReadCapability()) }
+        finally { mocked.mock.restore() }
+      }
+      let release
+      const mocked = context.mock.method(globalThis, 'fetch', () => new Promise(resolve => { release = resolve }))
+      try {
+        const reading = owned.getCatalogReadCapability()
+        if (action === 'shutdown') await owned.close()
+        else { child.emit('exit', 1, null); child.emit('close', 1, null) }
+        release(new Response(JSON.stringify({ model: 'netconsole-v2-integer', schema_version: 1,
+          profile: 'persistent-readonly', status: 'ready', site_id: owned.siteId,
+          launch_id: owned.launchId, ...split }), { headers: { 'Cache-Control': 'no-store' } }))
+        await assert.rejects(reading, /no longer current/)
+        await assert.rejects(owned.getCatalogReadCapability(), /no longer current/)
+        assert.equal(mocked.mock.callCount(), 1)
+      } finally { mocked.mock.restore() }
+    })
+  }
+})
+
+test('split negative cases reach authenticated ready and reject the intended branch', async context => {
+  const split = { site_schema: 4, write_enabled: false, metadata_edit_enabled: false }
+  const build = { version: '1.6.0-dev.0', commit: 'a'.repeat(40), dirty: false }
+  await withSplitCapabilityWire(context, { ...split, stopped_copy_readonly: true }, async (pending, _child, fetched, command) => {
+    await assert.rejects(pending, /Persistent V2 Catalog start unconfirmed/)
+    assert.equal(fetched.mock.callCount(), 1)
+    await assert.rejects(confirmCatalogReadiness({ port: 43123, token: command().session_token,
+      siteId: '8', launchId: command().launch_id, copyReadonly: true }),
+    /Catalog split read capability unconfirmed/)
+    assert.equal(fetched.mock.callCount(), 2)
+  }, { copy: true, announcement: { stopped_copy_readonly: true } })
+  await withSplitCapabilityWire(context, split, async (pending, _child, fetched, command) => {
+    await assert.rejects(pending, /Persistent V2 Catalog start unconfirmed/)
+    assert.equal(fetched.mock.callCount(), 1)
+    assert.equal(await confirmCatalogReadiness({ port: 43123, token: command().session_token,
+      siteId: '8', launchId: command().launch_id }), 'http://127.0.0.1:43123')
+  }, { announcement: { backend_build: build } })
+  await withSplitCapabilityWire(context, split, async pending => {
+    const owned = await pending
+    assert.equal(typeof owned.getCatalogReadCapability, 'function')
+    await owned.close()
+  }, { packaged: true, announcement: { backend_build: build } })
+  await withSplitCapabilityWire(context, split, async (pending, _child, fetched) => {
+    await assert.rejects(pending, /Persistent V2 Catalog start unconfirmed/)
+    assert.equal(fetched.mock.callCount(), 1)
+  }, { packaged: true, announcement: { backend_build: build, selected_static_export: true } })
+})
+
 test('writer observation requires consecutive authenticated writable readiness replies', async context => {
   const writer = { site_create_enabled: true, metadata_edit_enabled: true }
   await withStaticImportWire(context, vehiclePreview, async ({ launch, child }) => {
