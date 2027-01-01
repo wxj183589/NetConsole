@@ -6311,6 +6311,10 @@ def open_v2_persistent_catalog(
                 # Saved configuration governs renewal. Keep the existing
                 # journal owner available for stop even if that read fails.
                 resident_cycle_launch_id = intent.launch_id
+                if intent.action == "STOP_REQUESTED":
+                    # A dependent recovery failure cannot discard the exact
+                    # stop already verified in the resident journal.
+                    resident_stop_pending = intent
                 switch_rows = intent.plan.get(SWITCH_PLAN_FIELD)
                 optical_rows = intent.plan.get(OPTICAL_PLAN_FIELD)
                 ac_mesh_rows = intent.plan.get(AC_MESH_PLAN_FIELD)
@@ -6335,9 +6339,6 @@ def open_v2_persistent_catalog(
                 if pending_syslog:
                     resident_recovery_fault = "RESIDENT_ADMISSION_UNCONFIRMED"
                 if intent.action == "STOP_REQUESTED":
-                    # A later Static selection cannot discard a stop for the
-                    # exact resident plan that previously owned collection.
-                    resident_stop_pending = intent
                     if intent.stop_reason == "PAUSE":
                         # A killed launch can leave only the durable pause fence.
                         # The normal revocation gate must prove its original drain.

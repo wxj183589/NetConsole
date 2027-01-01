@@ -1635,3 +1635,64 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
         assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (2 * len(heartbeat_targets),)
     for item, target in zip(heartbeat_items, heartbeat_targets, strict=True):
         assert_synthetic_heartbeat_identity(leaf, item["run_id"], [(int(target["device_id"]), int(target["address_id"]))])
+
+
+@pytest.mark.parametrize("optical_failure", ["missing", "busy", "corrupt"])
+def test_cold_resident_recovery_keeps_verified_stop_when_optical_is_unavailable(
+    monkeypatch, optical_failure,
+):
+    import ast
+    import inspect
+    import sqlite3
+    from threading import Lock
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from netconsole.backend import v2_persistent_catalog as catalog
+    from netconsole.backend import v2_product_runtime_resident_plan as journal
+
+    # Execute the checked-in Catalog startup closure with replaced owner
+    # boundaries; do not start Catalog, open a site or schedule recovery work.
+    module = ast.parse(inspect.getsource(catalog))
+    recover = next(node for node in ast.walk(module) if isinstance(node, ast.FunctionDef)
+                   and node.name == "recover_resident_unattended_plan")
+    wrapper = ast.parse('''
+    def run(runtime_admission, app, site, shutdown_lock, confirm_resident_revoke_locked, start_unattended_plan):
+        resident_cycle_launch_id = resident_stop_pending = resident_recovery_fault = None
+        resident_dedicated_owners = ()
+        resident_uncertain_prior = None
+        recover_resident_unattended_plan()
+        return resident_stop_pending, resident_cycle_launch_id, resident_recovery_fault
+    '''.replace("\n    ", "\n"))
+    wrapper.body[0].body.insert(-2, recover)
+    namespace = vars(catalog).copy()
+    exec(compile(ast.fix_missing_locations(wrapper), catalog.__file__, "exec"), namespace)  # noqa: S102
+
+    launch = "a" * 32
+    intent = ResidentPlanIntent(
+        action="STOP_REQUESTED", sequence=3, plan={**_PLAN, catalog.OPTICAL_PLAN_FIELD: ({"device_id": 10},)},
+        plan_digest="1" * 64, syslog_revision=None, source_id=_SOURCE_ID, generation_id=_GENERATION_ID,
+        launch_id=launch, record_sha256="2" * 64, stop_reason="PAUSE",
+    )
+    runtime = SimpleNamespace(launch_id="b" * 32, read_resident_plan_intent=Mock(return_value=intent))
+    monkeypatch.setattr(journal, "recover_staged_switch_syslog_revocation", Mock())
+    state = SimpleNamespace()
+    if optical_failure != "missing":
+        if optical_failure == "busy":
+            error = sqlite3.OperationalError("database is locked")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        else:
+            error = ValueError("corrupt optical parent")
+        state.recover_resident_optical = Mock(side_effect=error)
+    revoke, start = Mock(), Mock()
+    pending, owner_launch, fault = namespace["run"](
+        runtime, SimpleNamespace(state=state), SimpleNamespace(site_id=7), Lock(), revoke, start,
+    )
+    runtime.read_resident_plan_intent.assert_called_once_with()
+    if optical_failure != "missing":
+        state.recover_resident_optical.assert_called_once_with(intent)
+    revoke.assert_not_called()
+    start.assert_not_called()
+    assert owner_launch == launch
+    assert fault == "RESIDENT_OPTICAL_RECOVERY_BLOCKED"
+    assert pending is intent, pending
