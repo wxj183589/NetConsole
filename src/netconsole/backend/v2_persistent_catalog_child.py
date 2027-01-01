@@ -2402,13 +2402,14 @@ def serve_from_parent(
 
 
 def _serve_split_catalog(control, output, *, operator, receipt, token, launch_id, bundled_renderer_root):
-    from fastapi import FastAPI
+    from fastapi import FastAPI, HTTPException
     from starlette.responses import JSONResponse
 
     from netconsole.backend.v2_product_first_run import verify_first_run_completion
     from netconsole.core.v2_integer_identity import encode_id
     from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment, open_pinned_catalog_scope
-    from netconsole.backend.v2_persistent_catalog import DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_catalog import DesktopSessionMiddleware, _install_catalog_ordinary_device_reads
+    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 
     verify_first_run_completion(operator, receipt)
     enrollment = TrustedV2CatalogEnrollment(
@@ -2418,7 +2419,29 @@ def _serve_split_catalog(control, output, *, operator, receipt, token, launch_id
     )
     with open_pinned_catalog_scope(enrollment) as site, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+        @app.middleware("http")
+        async def require_ordinary_scope(request, call_next):
+            if request.url.path in {"/api/v2/integer/catalog/devices", "/api/v2/integer/catalog/device-archive/export"}:
+                headers = {"Cache-Control": "no-store"}
+                if getattr(request.state, "desktop_session_authenticated", False) is not True:
+                    return JSONResponse({"detail": "desktop session required"}, status_code=401, headers=headers)
+                launches = request.query_params.getlist("requested_launch_id")
+                sites = request.query_params.getlist("site_id")
+                if (launches and launches != [launch_id]) or (sites and sites != [str(site.site_id)]):
+                    return JSONResponse({"detail": "ordinary device scope changed"}, status_code=409, headers=headers)
+            return await call_next(request)
+
         app.add_middleware(DesktopSessionMiddleware, token=token)
+
+        def ordinary_scope(site_id, response):
+            headers = {"Cache-Control": "no-store"}
+            response.headers.update(headers)
+            if site_id != str(site.site_id) or not site.active():
+                raise HTTPException(409, "ordinary device scope changed", headers=headers)
+            return IntegerCatalog(site)
+
+        _install_catalog_ordinary_device_reads(app, ordinary_scope,
+                                               {"site_id": encode_id(site.site_id), "launch_id": launch_id})
 
         try:
             from netconsole.backend.v2_persistent_fit_ap_catalog import install_persistent_fit_ap_catalog_routes

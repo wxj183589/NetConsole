@@ -95,3 +95,86 @@ def test_full_ordinary_archive_files_exclude_same_id_and_ap_only_rows(split_devi
     rejected = client.get(path, params=query | {"mode": "selected", "selected_ids": encode_id(2)})
     assert rejected.status_code == 409
     assert "content-disposition" not in rejected.headers
+
+
+def test_split_product_child_mounts_only_authenticated_ordinary_reads(monkeypatch):
+    from contextlib import nullcontext
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from netconsole.repositories.v2_fit_ap_static_schema import (
+        split_fit_ap_static_schema,
+    )
+
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.backend import v2_product_first_run
+    from netconsole.repositories import v2_persistent_catalog as leases
+    from netconsole.repositories.v2_integer_foundation import _STORES
+
+    site = _ReadOnlySite(Path("unused"), 1, Event(), site_schema=FIT_AP_SPLIT_SITE_VERSION)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript(split_fit_ap_static_schema(_STORES["static"]))
+        db.executescript("""
+            CREATE TABLE site_meta(site_id,domain,version);
+            INSERT INTO site_meta VALUES (1,'static',4);
+            INSERT INTO organizations(org_id,name,kind) VALUES (1,'Test','line');
+            INSERT INTO site_profile(site_id,display_name,line_org_id) VALUES (1,'Synthetic',1);
+            INSERT INTO devices(device_id,name,kind) VALUES (1,'Ordinary AC','ac'),(3,'Ordinary switch','switch');
+            INSERT INTO fit_ap_devices(fit_ap_id,ac_id,name) VALUES (1,1,'Same-id AP'),(2,1,'AP-only id');
+        """)
+        image = db.serialize()
+
+    def opener(_site, domain):
+        assert domain == "static"
+        db = sqlite3.connect(":memory:")
+        db.deserialize(image)
+        return db
+
+    monkeypatch.setattr(_ReadOnlySite, "_open", opener)
+    monkeypatch.setattr(leases, "open_pinned_catalog_scope", lambda _: nullcontext(site))
+    monkeypatch.setattr(v2_product_first_run, "verify_first_run_completion", lambda *_: None)
+    listener = SimpleNamespace(bind=lambda *_: None, listen=lambda: None, getsockname=lambda: ("127.0.0.1", 1))
+    monkeypatch.setattr(child, "socket", SimpleNamespace(AF_INET=2, SOCK_STREAM=1, socket=lambda *_: nullcontext(listener)))
+    monkeypatch.setattr(child, "Thread", lambda **_: SimpleNamespace(start=lambda: None))
+    monkeypatch.setattr(child, "_mount_fixed_renderer", lambda *_, **__: None)
+    monkeypatch.setattr(child, "_event", lambda *_, **__: None)
+    launch = "b" * 32
+
+    def check_app(app, **_):
+        with TestClient(app) as client:
+            path = "/api/v2/integer/catalog/devices"
+            archive = "/api/v2/integer/catalog/device-archive/export"
+            ap_path = "/api/v2/integer/catalog/acs/1/fit-aps"
+            headers = {"x-netconsole-session": "a" * 32}
+            query = {"site_id": "1"}
+            scoped = query | {"requested_launch_id": launch}
+            for url in (path, archive):
+                assert client.get(url, params=scoped).status_code == 401
+                wrong_site = client.get(url, params=scoped | {"site_id": "2"}, headers=headers)
+                assert wrong_site.status_code == 409, wrong_site.text
+                wrong_launch = client.get(url, params=scoped | {"requested_launch_id": "c" * 32}, headers=headers)
+                assert wrong_launch.status_code == 409, wrong_launch.text
+                assert client.post(url, params=scoped, headers=headers).status_code == 405
+            first = client.get(path, params=query | {"inventory": True, "limit": 1}, headers=headers).json()
+            assert first["next_cursor"] == 1 and first["items"][0]["name"] == "Ordinary AC"
+            second = client.get(path, params=query | {"inventory": True, "after_id": "1"}, headers=headers).json()
+            assert [row["device_id"] for row in second["items"]] == [3]
+            assert client.get(path, params=query | {"kind": "fit_ap"}, headers=headers).json()["items"] == []
+            archived = client.get(archive, params=scoped, headers=headers)
+            assert archived.status_code == 200, archived.text
+            rows = list(csv.reader(StringIO(archived.content.decode("utf-8-sig"))))
+            assert [row[1] for row in rows[1:]] == ["Ordinary AC", "Ordinary switch"]
+            assert client.get(archive, params=scoped | {"mode": "selected", "selected_ids": "2"}, headers=headers).status_code == 409
+            assert client.get(path + "/batch-create/template", params=scoped, headers=headers).status_code == 404
+            assert client.get(ap_path + "/1", params=scoped, headers=headers).json()["name"] == "Same-id AP"
+            ready = client.get("/api/v2/integer/ready", headers=headers).json()
+            assert ready["site_schema"] == 4 and not ready["write_enabled"] and not ready["metadata_edit_enabled"]
+            site.closed.set()
+            assert client.get(path, params=query, headers=headers).status_code == 409
+
+    monkeypatch.setattr(child, "uvicorn", SimpleNamespace(Config=lambda app, **_: app,
+                                                         Server=lambda app: SimpleNamespace(started=True, run=lambda **kw: check_app(app, **kw))))
+    receipt = SimpleNamespace(root=Path("/synthetic").absolute(), site_id=1, ready_marker_sha256="1" * 64,
+                              root_volume_id="2" * 16, root_file_id="3" * 32, static_snapshot_sha256="4" * 64, site_schema=4)
+    assert child._serve_split_catalog(None, None, operator=None, receipt=receipt, token="a" * 32,
+                                      launch_id=launch, bundled_renderer_root=None) == 0
