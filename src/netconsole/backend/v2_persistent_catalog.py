@@ -6497,7 +6497,10 @@ def open_v2_persistent_catalog(
                 if not request_resident_stop_locked():
                     if resident_recovery_fault == _RESIDENT_JOURNAL_READ_UNCONFIRMED:
                         resident_stop_retry = True
-                        request_shutdown()
+                    # Journal failure blocks durable closure, not revocation
+                    # of this launch's in-memory admission or stop signals.
+                    # No owner drain/join is attempted until the journal is confirmed.
+                    request_shutdown()
                     return "pending"
                 result = _probe_shutdown_locked()
                 if result == "closed":
