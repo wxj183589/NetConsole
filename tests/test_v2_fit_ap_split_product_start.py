@@ -13,8 +13,11 @@ from threading import Thread
 import pytest
 
 from netconsole.storage.v2_catalog_operator_receipt import read_approved_catalog_receipt, read_fixed_catalog_selection
+from netconsole.storage.v2_operator_evidence_profile import _create_native_directory
+from netconsole.storage.v2_persistent_bootstrap import pin_selected_windows_directory
+from netconsole.storage.v2_windows_capture_acl import _PrivateCaptureAcl
 from test_v2_device_replacement_publication_recovery import _CHILD, _TOKEN, _call
-from test_v2_product_quick_ping_native_control import _acl, control_temp  # noqa: F401
+from test_v2_product_quick_ping_native_control import control_temp  # noqa: F401
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires native Windows Product CONTROL")
@@ -24,10 +27,21 @@ def test_split_product_first_run_and_managed_open(control_temp, scenario):  # no
     read_fit_ap = scenario == "fit-ap-read"
     if read_fit_ap and find_spec("netconsole.backend.v2_persistent_fit_ap_catalog") is None:
         pytest.skip("requires the C194 read API in the combination tree")
-    _acl(control_temp)
-    operator = control_temp / "NetConsole-V2-Operator"
+    # Default Windows creation can assign a group owner instead of TokenUser.
+    # Create only new fixture parents with the exact owner and protected DACL.
+    owner = _PrivateCaptureAcl()._owner
+    operator_parent = control_temp / "operator-parent"
     business = control_temp / "business"
-    business.mkdir()
+    _create_native_directory(operator_parent, owner)
+    _create_native_directory(business, owner)
+    with (
+        pin_selected_windows_directory(operator_parent) as operator_pin,
+        pin_selected_windows_directory(business) as business_pin,
+    ):
+        assert operator_pin.canonical_root == operator_parent
+        assert business_pin.canonical_root == business
+        assert operator_pin.file_id != business_pin.file_id
+    operator = operator_parent / "NetConsole-V2-Operator"
     renderer = control_temp / "renderer"
     (renderer / "assets").mkdir(parents=True)
     (renderer / "index.html").write_text("<!doctype html><title>Synthetic</title>", encoding="utf-8")
