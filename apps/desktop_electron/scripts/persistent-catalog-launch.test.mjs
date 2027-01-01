@@ -474,30 +474,28 @@ test('split startup rejects write announcements, copy and mismatched scope', asy
 test('split getter rechecks readiness and rejects shutdown or exit during read', async context => {
   const split = { site_schema: 4, write_enabled: false, metadata_edit_enabled: false }
   for (const action of ['shutdown', 'exit']) {
-    await withSplitCapabilityWire(context, split, async (pending, child) => {
+    await withSplitCapabilityWire(context, split, async (pending, child, fetched) => {
       const owned = await pending
       for (const patch of [{ site_id: '9' }, { launch_id: 'b'.repeat(32) }, { site_schema: 3 },
         { site_schema: undefined }, { metadata_edit_enabled: true }]) {
-        const mocked = context.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({
+        fetched.mock.mockImplementation(async () => new Response(JSON.stringify({
           model: 'netconsole-v2-integer', schema_version: 1, profile: 'persistent-readonly', status: 'ready',
           site_id: owned.siteId, launch_id: owned.launchId, ...split, ...patch,
         }), { headers: { 'Cache-Control': 'no-store' } }))
-        try { await assert.rejects(owned.getCatalogReadCapability()) }
-        finally { mocked.mock.restore() }
+        await assert.rejects(owned.getCatalogReadCapability())
       }
       let release
-      const mocked = context.mock.method(globalThis, 'fetch', () => new Promise(resolve => { release = resolve }))
-      try {
-        const reading = owned.getCatalogReadCapability()
-        if (action === 'shutdown') await owned.close()
-        else { child.emit('exit', 1, null); child.emit('close', 1, null) }
-        release(new Response(JSON.stringify({ model: 'netconsole-v2-integer', schema_version: 1,
-          profile: 'persistent-readonly', status: 'ready', site_id: owned.siteId,
-          launch_id: owned.launchId, ...split }), { headers: { 'Cache-Control': 'no-store' } }))
-        await assert.rejects(reading, /no longer current/)
-        await assert.rejects(owned.getCatalogReadCapability(), /no longer current/)
-        assert.equal(mocked.mock.callCount(), 1)
-      } finally { mocked.mock.restore() }
+      fetched.mock.resetCalls()
+      fetched.mock.mockImplementation(() => new Promise(resolve => { release = resolve }))
+      const reading = owned.getCatalogReadCapability()
+      if (action === 'shutdown') await owned.close()
+      else { child.emit('exit', 1, null); child.emit('close', 1, null) }
+      release(new Response(JSON.stringify({ model: 'netconsole-v2-integer', schema_version: 1,
+        profile: 'persistent-readonly', status: 'ready', site_id: owned.siteId,
+        launch_id: owned.launchId, ...split }), { headers: { 'Cache-Control': 'no-store' } }))
+      await assert.rejects(reading, /no longer current/)
+      await assert.rejects(owned.getCatalogReadCapability(), /no longer current/)
+      assert.equal(fetched.mock.callCount(), 1)
     })
   }
 })
