@@ -9,6 +9,11 @@ from math import isfinite
 _MIB = 1024 * 1024
 
 
+def _is_finite_number(value: object) -> bool:
+    # Python integers are finite; converting them for isfinite can overflow.
+    return type(value) is int or (type(value) is float and isfinite(value))
+
+
 class ResourceAction(str, Enum):
     NORMAL = "NORMAL"
     DEFER_ANALYSIS = "DEFER_ANALYSIS"
@@ -36,7 +41,7 @@ class ResourceSample:
             if n is not None and (type(n) is not int or n < 0):
                 raise ValueError("invalid resource count")
         for n in (self.cpu_percent, self.persistence_latency_ms, self.sqlite_wait_ms, self.durable_bytes_per_second):
-            if n is not None and (type(n) not in (float, int) or n < 0 or not isfinite(n)):
+            if n is not None and (not _is_finite_number(n) or n < 0):
                 raise ValueError("invalid measured resource")
         if self.cpu_percent is not None and self.cpu_percent > 100:
             raise ValueError("CPU sample must be normalized to 0–100%")
@@ -61,7 +66,7 @@ class ResourceBudget:
         if self.disk_reserve_bytes >= self.disk_soft_bytes:
             raise ValueError("soft disk bound must exceed reserved hard bound")
         for n in (self.cpu_soft_percent, self.max_raw_wait_ms, self.max_sqlite_wait_ms):
-            if type(n) not in (int, float) or n <= 0 or not isfinite(n):
+            if not _is_finite_number(n) or n <= 0:
                 raise ValueError("positive finite threshold required")
         if self.cpu_soft_percent > 100:
             raise ValueError("CPU threshold exceeds normalized metric")
