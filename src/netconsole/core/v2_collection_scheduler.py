@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -12,6 +13,7 @@ from time import monotonic
 
 from netconsole.core.v2_collection_resources import Pressure, ResourceAction
 
+_LOGGER = logging.getLogger(__name__)
 _START_ROLLBACK_TIMEOUT = 2.0
 _DISPATCH_RETRY_SECONDS = 0.05
 
@@ -462,7 +464,27 @@ class CollectionScheduler:
             # Publish terminal completion only after releasing reservations.
             # Waiting callers and completion callbacks can then safely submit
             # the next capture for this same device without a false BUSY.
-            if failure is not None:
-                job.future.set_exception(failure)
-            else:
-                job.future.set_result(result)
+            already_done = job.future.done()
+            try:
+                if failure is not None:
+                    job.future.set_exception(failure)
+                else:
+                    job.future.set_result(result)
+            except BaseException as error:
+                # Future invokes callbacks synchronously after becoming terminal.
+                # Keep the fixed worker only if the intended terminal outcome
+                # was actually published. Do not hide an unfinished, cancelled,
+                # already completed or incorrectly completed Future. This
+                # cannot resume callbacks skipped by Future after the error.
+                if (
+                    not isinstance(error, Exception)
+                    and not already_done
+                    and job.future.done()
+                    and not job.future.cancelled()
+                    and job.future.exception() is failure
+                    and (failure is not None or job.future.result() is result)
+                ):
+                    _LOGGER.exception("Collection Future completed, but its completion notification raised")
+                else:
+                    _LOGGER.exception("Collection Future terminal publication failed")
+                    raise
