@@ -1191,6 +1191,23 @@ def serve_from_parent(
         if is_fixed:
             operator = _path(request["operator_directory"])
             selection = read_fixed_catalog_selection(operator)
+            if (product_approval_provider is not None and valid_native_session and not selection.additive
+                    and request.keys() == _FIXED_FIELDS and private_credential is None):
+                from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_SITE_VERSION
+
+                try:
+                    candidate = read_approved_catalog_receipt(
+                        selection.location, expected_site_id=selection.site_id,
+                        expected_site_schema=FIT_AP_SPLIT_SITE_VERSION,
+                    )
+                except (OSError, ValueError):
+                    # Legacy publication recovery must run before its strict
+                    # receipt read; a partially published v3 receipt is possible.
+                    candidate = None
+                if candidate is not None:
+                    return _serve_split_catalog(control, output, operator=operator, selection=selection,
+                                                receipt=candidate, token=token, launch_id=requested_launch,
+                                                bundled_renderer_root=bundled_renderer_root)
             recover_static_publication = (product_approval_provider is not None and valid_native_session
                                           and private_credential is None and "return_origin_binding" not in request)
             if recover_static_publication:
@@ -2382,6 +2399,116 @@ def serve_from_parent(
             owner.request_shutdown()
         product_runtime_directory.close()
         native_writer.close()
+
+
+@contextmanager
+def _hold_split_publication_guard(operator, selection, receipt):
+    """Check the original protected CONTROL inside the split DATA lease."""
+    from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+    from netconsole.backend.v2_product_static_publication import require_no_pending_publication
+    from netconsole.storage.v2_catalog_operator_receipt import _RECEIPT, _protected_profile
+
+    with ExitStack() as held:
+        authority = held.enter_context(_protected_profile(operator))
+        _pin_raw_object(authority, authority.canonical_root / "catalog-selection.json", held)
+        if read_fixed_catalog_selection(operator) != selection:
+            raise PermissionError("split Catalog selection changed")
+        location = selection.location
+        control = held.enter_context(_protected_profile(location.directory))
+        if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
+            raise PermissionError("split Catalog CONTROL identity changed")
+        _pin_raw_object(control, control.canonical_root / _RECEIPT, held)
+        if read_approved_catalog_receipt(
+            location, expected_site_id=selection.site_id, expected_site_schema=receipt.site_schema,
+        ) != receipt:
+            raise PermissionError("split Catalog receipt changed")
+        require_no_pending_publication(control.canonical_root)
+        yield
+
+
+def _serve_split_catalog(control, output, *, operator, selection, receipt, token, launch_id, bundled_renderer_root):
+    from fastapi import FastAPI, HTTPException
+    from starlette.responses import JSONResponse
+
+    from netconsole.backend.v2_product_first_run import verify_first_run_completion
+    from netconsole.core.v2_integer_identity import encode_id
+    from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment, open_pinned_catalog_scope
+    from netconsole.backend.v2_persistent_catalog import DesktopSessionMiddleware, _install_catalog_ordinary_device_reads
+    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+
+    verify_first_run_completion(operator, receipt)
+    enrollment = TrustedV2CatalogEnrollment(
+        receipt.root, receipt.site_id, receipt.ready_marker_sha256,
+        receipt.root_volume_id, receipt.root_file_id, receipt.static_snapshot_sha256,
+        site_schema=receipt.site_schema,
+    )
+    with (
+        open_pinned_catalog_scope(enrollment) as site,
+        _hold_split_publication_guard(operator, selection, receipt),
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener,
+    ):
+        app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+        @app.middleware("http")
+        async def require_ordinary_scope(request, call_next):
+            if request.url.path in {"/api/v2/integer/catalog/devices", "/api/v2/integer/catalog/device-archive/export"}:
+                headers = {"Cache-Control": "no-store"}
+                if getattr(request.state, "desktop_session_authenticated", False) is not True:
+                    return JSONResponse({"detail": "desktop session required"}, status_code=401, headers=headers)
+                launches = request.query_params.getlist("requested_launch_id")
+                sites = request.query_params.getlist("site_id")
+                if (launches and launches != [launch_id]) or (sites and sites != [str(site.site_id)]):
+                    return JSONResponse({"detail": "ordinary device scope changed"}, status_code=409, headers=headers)
+            return await call_next(request)
+
+        app.add_middleware(DesktopSessionMiddleware, token=token)
+
+        def ordinary_scope(site_id, response):
+            headers = {"Cache-Control": "no-store"}
+            response.headers.update(headers)
+            if site_id != str(site.site_id) or not site.active():
+                raise HTTPException(409, "ordinary device scope changed", headers=headers)
+            return IntegerCatalog(site)
+
+        _install_catalog_ordinary_device_reads(app, ordinary_scope,
+                                               {"site_id": encode_id(site.site_id), "launch_id": launch_id})
+
+        try:
+            from netconsole.backend.v2_persistent_fit_ap_catalog import install_persistent_fit_ap_catalog_routes
+        except ModuleNotFoundError as exc:
+            # A standalone startup candidate has no C194 routes to expose.
+            if exc.name != "netconsole.backend.v2_persistent_fit_ap_catalog":
+                raise
+        else:
+            install_persistent_fit_ap_catalog_routes(app, site, launch_id)
+
+        @app.get("/api/v2/integer/ready")
+        def ready():
+            return JSONResponse({"model": "netconsole-v2-integer", "schema_version": 1, "profile": _PROFILE,
+                                 "status": "ready", "site_id": encode_id(site.site_id), "launch_id": launch_id,
+                                 "site_schema": receipt.site_schema, "write_enabled": False, "metadata_edit_enabled": False},
+                                headers={"Cache-Control": "no-store"})
+
+        _mount_fixed_renderer(app, bundled_root=bundled_renderer_root)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False, proxy_headers=False))
+
+        def stop():
+            try:
+                _read_control(control)
+            except (OSError, ValueError):
+                pass
+            finally:
+                server.should_exit = True
+
+        _event(output, "listening", port=listener.getsockname()[1], site_id=str(site.site_id),
+               site_choices=[str(site.site_id)], launch_id=launch_id, requested_launch_id=launch_id)
+        Thread(target=stop, name="v2-split-catalog-owned-control", daemon=True).start()
+        server.run(sockets=[listener])
+        if not server.started:
+            return 1
+    _event(output, "closed")
+    return 0
 
 
 def main() -> int:
