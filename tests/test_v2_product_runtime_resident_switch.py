@@ -1,10 +1,13 @@
+import ast
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import replace
 import json
 import socket
 import sqlite3
-from threading import Event
+from pathlib import Path
+from textwrap import dedent, indent
+from threading import Event, Lock
 from types import SimpleNamespace
 
 import pytest
@@ -1585,6 +1588,102 @@ def test_global_stop_reports_pending_while_unindexed_switch_raw_exists(saved_swi
         path, = retained_paths
         assert path.read_bytes() == b"unindexed fixture evidence"
         assert len(guard.connections) == 1
+
+
+@pytest.mark.parametrize("publication", ["already-active", "after-first-read"])
+def test_global_stop_signals_original_site_owners_on_pending_journal(publication):
+    """Use production closures with only in-memory journal and owner ports."""
+    path = Path(catalog.__file__)
+    _exercise_global_stop_closures(path.read_text(encoding="utf-8"), str(path), publication)
+
+
+def _exercise_global_stop_closures(source, filename, publication):
+    tree = ast.parse(source, filename)
+    names = ("signal_shutdowns", "request_shutdown", "request_resident_stop_locked", "stop_unattended_and_revoke")
+    functions = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in names:
+            assert node.name not in functions
+            functions[node.name] = dedent(ast.get_source_segment(source, node, padded=True))
+    setup = """def fixture(runtime, notify):
+    resident_cycle_launch_id = runtime.launch_id if runtime.active is not None else None
+    resident_stop_pending = resident_uncertain_prior = resident_recovery_fault = None
+    resident_stop_retry = False
+    runtime_admission = runtime
+    shutdown_lock = Lock()
+    quick_ping_scope_lock = Lock()
+    quick_ping_stopping, syslog_stopping = Event(), Event()
+    app = SimpleNamespace(state=SimpleNamespace())
+    quick_ping_application = SimpleNamespace(request_stop=lambda: notify('quick-ping'))
+    heartbeat_owner = SimpleNamespace(request_shutdown=lambda: notify('heartbeat'))
+    syslog_application = ProductRuntimeSyslog(lambda: notify('syslog'))
+    collection_scheduler = SimpleNamespace(shutdown=lambda *, wait: notify(('scheduler', wait)))
+    runtime_quick_ping_batch = runtime_heartbeat_batch = None
+    fit_ap_optical_owner = switch_lldp_owner = switch_port_owner = None
+    ac_resource_owner = mr_mesh_owner = ac_mesh_owner = None
+    runtime_finite = {}
+
+    def _probe_shutdown_locked():
+        nonlocal resident_cycle_launch_id
+        request_shutdown()
+        if runtime.active is None:
+            runtime.active = runtime.original
+            resident_cycle_launch_id = runtime.launch_id
+        return 'closed'
+
+    def confirm_resident_revoke_locked():
+        assert resident_stop_pending is runtime.active
+        runtime.revoked = True
+        return True
+"""
+    body = setup + "\n".join(indent(functions[name], "    ") for name in names)
+    body += "\n    return stop_unattended_and_revoke, quick_ping_stopping, syslog_stopping\n"
+
+    class ProductRuntimeSyslog:
+        def __init__(self, stop):
+            self.request_shutdown = stop
+
+    class Journal:
+        launch_id = "exact launch"
+
+        def __init__(self):
+            self.original = SimpleNamespace(
+                launch_id=self.launch_id, action="ACTIVE", plan={}, syslog_revision="original",
+                source_id=1, generation_id=2,
+            )
+            self.active = self.original if publication == "already-active" else None
+            self.attempts = []
+            self.revoked = False
+
+        def read_resident_plan_intent(self):
+            return self.active
+
+        def append_resident_plan_event(self, action, *, prior, **_):
+            assert action == "STOP_REQUESTED" and prior is self.original
+            self.attempts.append(prior)
+            if len(self.attempts) == 1:
+                raise OSError("fixture journal cannot write first stop")
+            self.active = replace_record(prior, action)
+            return self.active
+
+    def replace_record(prior, action):
+        return SimpleNamespace(**(vars(prior) | {"action": action}))
+
+    env = dict(Lock=Lock, Event=Event, sqlite3=sqlite3, SimpleNamespace=SimpleNamespace,
+               IntegerSyslogDesktopRuntime=object, ProductRuntimeSyslog=ProductRuntimeSyslog,
+               _RESIDENT_JOURNAL_READ_UNCONFIRMED="RESIDENT_JOURNAL_READ_UNCONFIRMED")
+    exec(compile(body, filename, "exec"), env)  # real closures; no Catalog, sockets or databases opened
+    primary, unrelated = Journal(), Journal()
+    events, unrelated_events = [], []
+    stop, ping_fence, syslog_fence = env["fixture"](primary, events.append)
+    _, other_ping_fence, other_syslog_fence = env["fixture"](unrelated, unrelated_events.append)
+    assert stop() == "pending"
+    assert ping_fence.is_set() and syslog_fence.is_set(), "first failed journal must signal live owners"
+    assert set(events) == {"quick-ping", "heartbeat", "syslog", ("scheduler", False)}
+    assert primary.active is primary.original and not primary.revoked
+    assert not unrelated_events and not other_ping_fence.is_set() and not other_syslog_fence.is_set()
+    assert stop() == "closed"
+    assert primary.attempts == [primary.original, primary.original] and primary.revoked
 
 
 def test_global_stop_rechecks_a_switch_plan_published_after_its_first_read(saved_switch_runtime, monkeypatch):
