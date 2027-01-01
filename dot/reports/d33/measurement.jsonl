@@ -1,0 +1,2 @@
+{"rows": 40, "injected_seconds_per_read": 0.18, "success": true, "explicit_seconds": 0.180308, "explicit_reads": 1, "shutdown_seconds": 3.8e-05, "shutdown_reads": 0, "poll_seconds": 9e-06, "poll_reads": 0, "pending": 39}
+{"rows": 40, "injected_seconds_per_read": 0.18, "success": false, "explicit_seconds": 0.180164, "explicit_reads": 1, "shutdown_seconds": 3e-05, "shutdown_reads": 0, "poll_seconds": 1.1e-05, "poll_reads": 0, "pending": 40}
