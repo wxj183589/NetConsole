@@ -3074,6 +3074,37 @@ def _create_fit_ap_subjects_schema(db: sqlite3.Connection, domain: str) -> None:
     db.execute(f"CREATE INDEX {FIT_AP_SUBJECTS_TABLE}_by_ap ON {FIT_AP_SUBJECTS_TABLE}(ac_id, fit_ap_id, task_id)")
 
 
+def _verify_fit_ap_subjects_for_site_schema(db: sqlite3.Connection, domain: str, *, version: int) -> None:
+    if type(version) is not int:
+        raise ValueError("unrecognized Catalog site schema")
+    if version == _SCHEMA_VERSION:
+        return
+    from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_SITE_VERSION
+
+    if version != FIT_AP_SPLIT_SITE_VERSION:
+        raise ValueError("unrecognized Catalog site schema")
+    if domain not in {"tasks", "history"}:
+        return
+    # Compare canonical fresh-v4 DDL, not semantic equivalence of external SQL.
+    parent = {"tasks": "collection_admissions", "history": "collection_history_index"}[domain]
+    names = [FIT_AP_SUBJECTS_TABLE, FIT_AP_SUBJECTS_TABLE + "_by_ap", parent + "_fit_ap_subject_binding"]
+    if domain == "tasks":
+        names.append("sessions_task_session")
+    query = (
+        "SELECT type,name,tbl_name,sql FROM main.sqlite_schema WHERE name IN ("
+        + ",".join("?" for _ in names) + ") ORDER BY name"
+    )
+    with closing(sqlite3.connect(":memory:")) as expected:
+        if domain == "tasks":
+            expected.execute("CREATE TABLE sessions(task_id,session_id)")
+            expected.execute("CREATE TABLE collection_admissions(task_id,session_id)")
+        else:
+            expected.execute("CREATE TABLE collection_history_index(task_id,session_id,raw_receipt_sha256)")
+        _create_fit_ap_subjects_schema(expected, domain)
+        if db.execute(query, names).fetchall() != expected.execute(query, names).fetchall():
+            raise ValueError(f"split FIT-AP {domain} subject schema mismatch")
+
+
 def initialize_fit_ap_split_test_site(root: Path, site_id: int, *, static_snapshot: bytes | None = None) -> Path:
     """Build a fresh isolated site for Static/typed-store integration only."""
     site_id = require_id(site_id)

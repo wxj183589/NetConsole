@@ -73,10 +73,13 @@ class TrustedV2CatalogEnrollment:
         if not isinstance(self.root, Path) or not self.root.is_absolute() or ".." in self.root.parts:
             raise ValueError("persistent V2 Catalog requires an absolute enrolled root")
         require_id(self.site_id)
-        from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_SITE_VERSION
-
-        if type(self.site_schema) is not int or self.site_schema not in (_SCHEMA_VERSION, FIT_AP_SPLIT_SITE_VERSION):
+        if type(self.site_schema) is not int:
             raise ValueError("unrecognized Catalog site schema")
+        if self.site_schema != _SCHEMA_VERSION:
+            from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_SITE_VERSION
+
+            if self.site_schema != FIT_AP_SPLIT_SITE_VERSION:
+                raise ValueError("unrecognized Catalog site schema")
         if self.site_schema != _SCHEMA_VERSION and (self.primary_site_id is not None or not all((
             self.approved_root_volume_id, self.approved_root_file_id, self.approved_snapshot_sha256,
         ))):
@@ -294,6 +297,10 @@ def _open_pinned_catalog_scope(
             with closing(site._open(domain)) as db:
                 if enrollment.site_schema != _SCHEMA_VERSION and db.execute("PRAGMA foreign_key_check").fetchone() is not None:
                     raise ValueError("split Catalog has inconsistent references")
+                if enrollment.site_schema != _SCHEMA_VERSION:
+                    from netconsole.repositories.v2_integer_foundation import _verify_fit_ap_subjects_for_site_schema
+
+                    _verify_fit_ap_subjects_for_site_schema(db, domain, version=enrollment.site_schema)
                 if domain == "static":
                     if enrollment.site_schema == _SCHEMA_VERSION:
                         require_published_static_extensions(site, db, enrollment.approved_snapshot_sha256)

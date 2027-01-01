@@ -686,6 +686,7 @@ def _verify_foundation_store(connection: sqlite3.Connection, site_id: int, domai
         (site_id, domain, version)
     ] or connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
         raise ValueError("persistent V2 stage failed its foundation verification")
+    foundation._verify_fit_ap_subjects_for_site_schema(connection, domain, version=version)
 
 
 __all__ = [
