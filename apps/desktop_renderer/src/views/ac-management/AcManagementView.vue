@@ -452,6 +452,10 @@ const nativeAcBatchActive = computed(() => ['preflight', 'running', 'drain_uncon
 const nativeAcBatchBlocksCollection = computed(() => nativeAcBatchActive.value || nativeAcBatchBusy.value
   || nativeAcBatchSupported.value && !nativeAcBatchStatusKnown.value)
 const nativeAcBatchCanStop = computed(() => nativeAcBatchActive.value && !!nativeAcBatchStatus.value?.batch_id && !nativeAcBatchBusy.value)
+const nativeAcBatchCanRetryReadback = computed(() => nativeAcBatchSupported.value && nativeAcBatchStatusKnown.value
+  && !nativeAcBatchActive.value && !nativeAcBatchBusy.value && !!nativeAcBatchStatus.value?.batch_id
+  && nativeAcBatchStatus.value.items.some(item => item.state === 'readback_unconfirmed'
+    && item.reason === 'observed_readback_retry_pending' && !!item.task_id && !!item.session_id))
 const nativeAcBatchCanStart = computed(() => nativeAcBatchSupported.value && nativeAcBatchSelection.value.length >= 2
   && !nativeAcBatchActive.value && !nativeAcBatchBusy.value && !!nativeScope.value
   && !nativeAcBatchBlocksCollection.value && !!nativeScope.value
@@ -1407,10 +1411,10 @@ async function startNativeAcResourceBatch(): Promise<void> {
   }
 }
 
-async function stopNativeAcResourceBatch(): Promise<void> {
+async function stopNativeAcResourceBatch(retryReadback = false): Promise<void> {
   const scope = nativeScope.value
   const batchId = nativeAcBatchStatus.value?.batch_id
-  if (!scope || !batchId || !nativeAcBatchCanStop.value) return
+  if (!scope || !batchId || !(retryReadback ? nativeAcBatchCanRetryReadback.value : nativeAcBatchCanStop.value)) return
   nativeAcBatchBusy.value = true
   nativeAcBatchExpectedId = batchId
   nativeAcBatchError.value = ''
@@ -1423,7 +1427,7 @@ async function stopNativeAcResourceBatch(): Promise<void> {
     if (request.signal.aborted || scope !== nativeScope.value) return
     nativeAcBatchStatus.value = result
     if (result.status === 'drain_unconfirmed') nativeAcBatchError.value = '批量采集已请求停止，但排空未确认；已锁定再次启动，请稍后读取状态。'
-    else ElMessage.info('AC/FIT-AP 批量采集已请求停止并回读状态。')
+    else ElMessage.info(retryReadback ? '已尝试回读一条未确认记录，请检查批次状态。' : 'AC/FIT-AP 批量采集已请求停止并回读状态。')
     if (nativeAcBatchRequest === request) nativeAcBatchRequest = undefined
     await refreshNativeAcBatch(batchId)
   } catch (cause) {
@@ -2330,7 +2334,9 @@ function formatBytes(value: number): string {
           <strong>AC/FIT-AP 批量资源采集</strong>
           <span class="muted">已选 {{ nativeAcBatchSelection.length }} 个 AC；每个 AC 使用唯一可核验管理地址，一次提交。</span>
           <el-button type="primary" data-testid="native-ac-resource-batch-start" :loading="nativeAcBatchBusy" :disabled="!nativeAcBatchCanStart" @click="startNativeAcResourceBatch">开始批量采集</el-button>
-          <el-button v-if="nativeAcBatchCanStop" type="danger" plain data-testid="native-ac-resource-batch-stop" :disabled="nativeAcBatchBusy" @click="stopNativeAcResourceBatch">停止批量</el-button>
+          <el-button v-if="nativeAcBatchCanStop" type="danger" plain data-testid="native-ac-resource-batch-stop" :disabled="nativeAcBatchBusy" @click="stopNativeAcResourceBatch()">停止批量</el-button>
+          <el-button v-if="nativeAcBatchCanRetryReadback" data-testid="native-ac-resource-batch-retry-evidence"
+            @click="stopNativeAcResourceBatch(true)">补核一条未确认记录</el-button>
           <el-button v-if="!nativeAcBatchStatusKnown" data-testid="native-ac-resource-batch-retry-status"
             :disabled="nativeAcBatchBusy || nativeAcBatchReading" @click="retryNativeAcBatchStatus">{{ t('ac.batch.retry_status', '重新读取批次状态') }}</el-button>
           <span v-if="!nativeAcBatchStatusKnown && !nativeAcBatchBusy && !nativeAcBatchReading" role="status">{{ t('ac.batch.unknown_status', '批次状态未确认，暂不能开始新采集。') }}</span>

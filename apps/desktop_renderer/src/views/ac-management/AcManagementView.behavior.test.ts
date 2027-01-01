@@ -1294,6 +1294,43 @@ it('submits multiple AC resource targets once and stops the owned batch through 
   }
 })
 
+it('allows explicit evidence retry after a terminal partial batch without starting collection', async () => {
+  const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+  const wired = { site_id: scope.siteId, launch_id: scope.launchId }
+  const batchId = 'b'.repeat(32)
+  const item = { ac_id: '9007199254740994', address_id: '11', role: 'PRIMARY', address: '192.0.2.1',
+    name: 'AC', state: 'readback_unconfirmed', reason: 'observed_readback_retry_pending',
+    task_id: '51', session_id: '61', fact_count: null, raw_receipt_sha256: null }
+  const partial = { ...wired, batch_id: batchId, status: 'partial', items: [item] }
+  const recovered = { ...partial, items: [{ ...item, state: 'observed', reason: null, fact_count: 1, raw_receipt_sha256: 'c'.repeat(64) }] }
+  mocks.nativeBinding = scope
+  mocks.acResourceBatchSupported = true
+  mocks.runtimeCollectionOperations = ['ac-fit-ap-resources']
+  mocks.listInventory.mockReset().mockResolvedValue({ ...wired, items: [], next_cursor: null, has_more: false })
+  mocks.listNativeOrgs.mockReset().mockResolvedValue({ ...wired, items: [], next_cursor: null, has_more: false })
+  mocks.getAcResourceBatch.mockReset().mockResolvedValueOnce(partial).mockResolvedValue(recovered)
+  mocks.startAcResourceBatch.mockReset()
+  mocks.stopAcResourceBatch.mockReset().mockResolvedValue(recovered)
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId, display_name: '补核局点' })
+  const wrapper = mountView()
+  try {
+    await flushPromises()
+    expect(wrapper.find('[data-testid="native-ac-resource-batch-stop"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="native-ac-resource-batch-retry-evidence"]').trigger('click')
+    await flushPromises()
+    expect(mocks.stopAcResourceBatch).toHaveBeenCalledExactlyOnceWith(scope, batchId, expect.any(AbortSignal))
+    expect(mocks.startAcResourceBatch).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="native-ac-resource-batch-retry-evidence"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="native-ac-resource-batch-results"]').text()).toContain('c'.repeat(64))
+  } finally {
+    wrapper.unmount()
+    setSiteContextMode('legacy')
+    clearSiteContext()
+    mocks.nativeBinding = undefined
+  }
+})
+
 it.each(['finite', 'persisted'] as const)('reads Current and %s History in AC batch and controller detail', async history => {
   const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
   const wired = { site_id: scope.siteId, launch_id: scope.launchId }

@@ -6151,7 +6151,7 @@ def open_v2_persistent_catalog(
                 if ac_batch_id is not None:
                     batch = runtime_ac_resources.batch
                     batch.stop(ac_batch_id)
-                    ac_drained = batch.recover(ac_batch_id)
+                    ac_drained = batch.recover_drain(ac_batch_id)
                 # An owned listener can delay plan closure while the other
                 # selected collectors independently confirm their own drain.
                 syslog_drained = owned_syslog is None

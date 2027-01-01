@@ -501,8 +501,9 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
         with self._lock:
             self._stopping = True
         if self.batch is not None:
+            self.batch.close_readback_admission()
             self.batch.stop()
-            self.batch.recover()
+            self.batch.recover_drain()
         super().request_shutdown()
 
     @property
@@ -517,7 +518,7 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
 
     @property
     def shutdown_drained(self):
-        return (self._stopping and (self.batch is None or self.batch.recover())
+        return (self._stopping and (self.batch is None or (self.batch.recover_drain() and self.batch.readback_idle))
                 and super().shutdown_drained)
 
     def _make_owner(self, device_id, address_id, *, radio=None, parent_child=None, batch_preparation=False,

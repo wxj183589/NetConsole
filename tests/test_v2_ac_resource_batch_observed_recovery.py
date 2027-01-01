@@ -71,6 +71,8 @@ class TestAcResourceBatchObservedRecovery(TestCase):
         with patch.object(scheduling, "try_reserve_native_ssh_dispatch", return_value=nullcontext()):
             batch._run_target(0, self.target, "key", store, None)
         self.assertEqual(batch._rows[0]["state"], "readback_unconfirmed" if already_drained else "drain_unconfirmed")
+        if already_drained:
+            self.assertEqual(batch._rows[0]["reason"], "observed_readback_retry_pending")
         self.assertEqual(scheduler.owns_parked_device("1:9", owner), not already_drained)
         batch._status = "partial" if already_drained else "drain_unconfirmed"
         if already_drained:
