@@ -35,3 +35,53 @@ def test_analysis_deferred_first_and_missing_metrics_are_not_reported_as_zero():
 def test_invalid_telemetry_is_rejected(vals):
     with pytest.raises(ValueError):
         sample(**vals)
+
+
+@pytest.mark.parametrize("field", [
+    "cpu_percent", "persistence_latency_ms", "sqlite_wait_ms", "durable_bytes_per_second",
+])
+def test_measured_integer_outside_float_range_is_rejected(field):
+    with pytest.raises(ValueError, match="invalid measured resource"):
+        sample(**{field: 1 << 1024})
+
+
+@pytest.mark.parametrize("field", ["cpu_soft_percent", "max_raw_wait_ms", "max_sqlite_wait_ms"])
+def test_threshold_integer_outside_float_range_is_rejected(field):
+    with pytest.raises(ValueError, match="positive finite threshold required"):
+        ResourceBudget(**{field: 1 << 1024})
+
+
+def test_representable_measurement_boundary_and_integer_counts_still_accepted():
+    # The largest float converted to an integer remains a finite measurement.
+    # Byte/connection counts retain exact integer semantics without conversion.
+    from sys import float_info
+
+    largest_finite = int(float_info.max)
+    observed = sample(cpu_percent=100, persistence_latency_ms=largest_finite,
+                      sqlite_wait_ms=largest_finite, durable_bytes_per_second=largest_finite,
+                      rss_bytes=1 << 1024, open_connections=0, pending_locators=0)
+    budget = ResourceBudget(cpu_soft_percent=100, max_raw_wait_ms=largest_finite,
+                            max_sqlite_wait_ms=largest_finite)
+    assert observed.persistence_latency_ms == largest_finite
+    assert observed.rss_bytes == 1 << 1024
+    p = decide_pressure(observed, budget)
+    assert p.action is ResourceAction.HOLD_NEW_CAPTURE
+    assert p.reasons == ("PERSISTENCE_SLOW",)
+    assert sample(cpu_percent=0, persistence_latency_ms=0).persistence_latency_ms == 0
+
+
+@pytest.mark.parametrize("bad", [True, -1, float("nan"), float("inf"), float("-inf"), "1"])
+def test_invalid_measurement_and_threshold_remain_rejected(bad):
+    with pytest.raises(ValueError, match="invalid measured resource"):
+        sample(persistence_latency_ms=bad)
+    with pytest.raises(ValueError, match="positive finite threshold required"):
+        ResourceBudget(max_raw_wait_ms=bad)
+
+
+def test_cpu_is_still_normalized_and_threshold_must_be_positive():
+    with pytest.raises(ValueError, match="CPU sample must be normalized"):
+        sample(cpu_percent=101)
+    with pytest.raises(ValueError, match="CPU threshold exceeds normalized metric"):
+        ResourceBudget(cpu_soft_percent=101)
+    with pytest.raises(ValueError, match="positive finite threshold required"):
+        ResourceBudget(max_raw_wait_ms=0)
