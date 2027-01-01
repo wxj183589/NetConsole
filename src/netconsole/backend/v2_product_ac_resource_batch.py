@@ -82,6 +82,10 @@ class ProductAcResourceBatch:
         self._rows = []
         self._dispatch = {}
         self._parked = {}
+        self._observed_readback = {}
+        self._observed_readback_lock = Lock()
+        self._observed_readback_closed = False
+        self._observed_readback_inflight = False
 
     @property
     def busy(self):
@@ -137,6 +141,7 @@ class ProductAcResourceBatch:
             self._seen.add(group)
             self._group, self._status, self._active = group, "preflight", True
             self._stop.clear()
+            self._observed_readback.clear()
             self._rows = [asdict(target) | {"state": "waiting", "reason": None, "task_id": None,
                 "session_id": None, "fact_count": None, "raw_receipt_sha256": None, "name": None} for target in targets]
         try:
@@ -193,7 +198,20 @@ class ProductAcResourceBatch:
             self.scheduler.cancel_owned(self._job_id(target.device_id), owner)
             owner.request_shutdown()
 
-    def recover(self, group=None):
+    def close_readback_admission(self):
+        with self._lock:
+            self._observed_readback_closed = True
+
+    @property
+    def readback_idle(self):
+        with self._lock:
+            return not self._observed_readback_inflight
+
+    def recover_drain(self, group=None):
+        """Recover physical ownership only; never re-read already-drained evidence."""
+        return self.recover(group, retry_observed=False)
+
+    def recover(self, group=None, *, retry_observed=True):
         with self._lock:
             current_group = self._group
             if group is not None and group != current_group:
@@ -207,10 +225,61 @@ class ProductAcResourceBatch:
             result = self.coordinator.recover_parked_owner(owner, self.scheduler, device)
             if result is not None:
                 self._retain_drained_failure(index, owner, result)
+        # Only explicit recovery can read evidence for owners already drained.
+        # A single slow read cannot multiply by the batch size, and concurrent
+        # requests do not retry the same pending item. Rotate failures fairly.
+        if retry_observed and self._observed_readback_lock.acquire(blocking=False):
+            try:
+                with self._lock:
+                    if self._group != current_group:
+                        raise PermissionError("AC resource batch scope changed")
+                    pending_item = (None if self._observed_readback_closed
+                                    else next(iter(self._observed_readback.items()), None))
+                    self._observed_readback_inflight = pending_item is not None
+                if pending_item is not None:
+                    index, pending = pending_item
+                    self._retry_observed_readback(current_group, index, pending)
+                    with self._lock:
+                        if self._group == current_group and self._observed_readback.get(index) is pending:
+                            self._observed_readback.pop(index)
+                            self._observed_readback[index] = pending
+            finally:
+                with self._lock:
+                    self._observed_readback_inflight = False
+                self._observed_readback_lock.release()
         with self._lock:
             if self._group != current_group:
                 raise PermissionError("AC resource batch scope changed")
             return self._status != "drain_unconfirmed"
+
+    def _retry_observed_readback(self, group, index, pending):
+        owner, admission, count, receipt = pending
+        try:
+            # Registered only after this one-shot Owner returned OBSERVED and
+            # exact stop confirmed drain: neither recovery write branch applies.
+            result = owner.recover_dispatch_result()
+            if result is None or (
+                result.site_id, result.operation, result.task_id, result.session_id,
+                result.source_id, result.generation_id, result.device_id, result.address_id, result.role,
+                result.outcome, result.fact_count, result.raw_receipt_sha256,
+            ) != (
+                admission.site_id, admission.operation, admission.task_id, admission.session_id,
+                admission.source_id, admission.generation_id, admission.device_id, admission.address_id, admission.role,
+                "OBSERVED", count, receipt,
+            ):
+                return
+        except (*_BATCH_ERRORS, LookupError):
+            return
+        with self._lock:
+            if self._group != group or self._observed_readback.get(index) is not pending:
+                return
+            row = self._rows[index]
+            if (row["state"], row["task_id"], row["session_id"]) != (
+                "readback_unconfirmed", str(admission.task_id), str(admission.session_id),
+            ):
+                return
+            row.update(state="observed", reason=None, fact_count=count, raw_receipt_sha256=receipt)
+            self._observed_readback.pop(index)
 
     def _retain_drained_failure(self, index, owner, result):
         with self._lock:
@@ -371,6 +440,7 @@ class ProductAcResourceBatch:
 
     def _capture(self, index, target, key, store, active, scope):
         device, address, dispatch = active.device_id, int(target.address_id), active.dispatch
+        result = None
         try:
             if active.stop.is_set() or not self.lease_active() or self._credential_key(store, target)[0] != key:
                 raise PermissionError("AC selected credential changed or operation stopped")
@@ -380,7 +450,7 @@ class ProductAcResourceBatch:
             self.coordinator.provide(dispatch, scope, config.port, config.username, config.password)
             del config
             self._change(index, state="running")
-            self.coordinator.run(device, address, dispatch_id=dispatch)
+            result = self.coordinator.run(device, address, dispatch_id=dispatch)
             proof = self.coordinator.read_batch_evidence(dispatch)
             item = proof.item
             if item.outcome not in ("OBSERVED", "RAW_ONLY") or (item.device_id, item.address_id, item.role) != (device, address, target.role):
@@ -388,11 +458,12 @@ class ProductAcResourceBatch:
             self._change(index, state=item.outcome.lower(), task_id=str(item.task_id), session_id=str(item.session_id),
                          fact_count=item.fact_count, raw_receipt_sha256=item.raw_receipt_sha256)
         except _BATCH_ERRORS:
-            self._settle_target(index, active, "failed", "capture_or_verified_readback_failed", in_scheduler=True)
+            self._settle_target(index, active, "failed", "capture_or_verified_readback_failed",
+                                in_scheduler=True, result=result)
 
-    def _settle_target(self, index, active, state, reason, *, rejection=None, in_scheduler=False):
+    def _settle_target(self, index, active, state, reason, *, rejection=None, in_scheduler=False, result=None):
         task = None
-        parked = None
+        parked = pending = None
         if active.owner is not None:
             with active.cancel_lock:
                 try:
@@ -415,6 +486,15 @@ class ProductAcResourceBatch:
                 parked = active.owner
             elif task["outcome"] in ("OBSERVED", "RAW_ONLY"):
                 state = "readback_unconfirmed"
+                if task["state"] == "COMPLETED" and task["outcome"] == "OBSERVED" and type(result) is dict:
+                    admission = active.owner._drain_admission()
+                    expected = (str(admission.task_id), str(admission.session_id))
+                    count, receipt = result.get("count"), result.get("raw_receipt_sha256")
+                    if (tuple(str(task[key]) for key in ("task_id", "session_id")) == expected
+                            and tuple(str(result.get(key)) for key in ("task_id", "session_id")) == expected
+                            and result.get("status") == "observed" and type(count) is int and count >= 0
+                            and type(receipt) is str and re.fullmatch(r"[0-9a-f]{64}", receipt)):
+                        pending = (active.owner, admission, count, receipt)
             elif task["state"] == "CANCELLED" and active.stop.is_set():
                 state, reason = "cancelled", "individual_task_stopped"
         with self._lock:
@@ -424,6 +504,9 @@ class ProductAcResourceBatch:
                 row.update(task_id=str(task["task_id"]), session_id=str(task["session_id"]))
             if parked is not None:
                 self._parked[index] = parked
+            if pending is not None:
+                row["reason"] = "observed_readback_retry_pending"
+                self._observed_readback[index] = pending
 
 
 def ac_resource_batch_private_command(message, *, coordinator, site_id, launch_id, running, output):
