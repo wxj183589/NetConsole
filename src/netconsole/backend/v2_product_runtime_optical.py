@@ -479,8 +479,12 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
         active = scheduler.owns_job(key, owner) or self.batch is not None and (
             self.batch.owns_active_dispatch(item.request_id) or self.batch.owns_parked_owner(owner)
         )
+        cancelable = active or task.state in {"ADMITTED", "DISPATCH_CLAIMED", "RUNNING", "DRAIN_UNCONFIRMED"}
+        # Terminal Tasks can be visible before the original owner confirms readback.
+        if not cancelable:
+            cancelable = owner.unattended_state in {"BUSY", "DRAIN_UNCONFIRMED"}
         return {"task_id":encode_id(task.task_id),"session_id":encode_id(task.session_id),"operation":task.operation,"state":task.state,
-                "outcome":task.outcome,"fact_count":task.fact_count,"individual_cancel_available":active or task.state in {"ADMITTED","DISPATCH_CLAIMED","RUNNING","DRAIN_UNCONFIRMED"},
+                "outcome":task.outcome,"fact_count":task.fact_count,"individual_cancel_available":cancelable,
                 **({"raw_receipt_sha256":owner.failed_raw_receipt(site,task)} if task.state=="FAILED" else {})}
 
     def control_tasks(self,scheduler):
