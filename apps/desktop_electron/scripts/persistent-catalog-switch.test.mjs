@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { test } from 'node:test'
+import { createCatalogChildShutdown } from './persistent-catalog-launch.mjs'
 import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, requestReturnFromStoppedCopy, requestReopenStoppedCatalog, runCatalogSiteWindows } from './persistent-catalog-switch.mjs'
 
 const a = '9007199254740993'
@@ -697,3 +699,70 @@ test('unapproved reopen sentinel never produces a new presented site',async()=>{
   assert.deepEqual(choices,['reopen'])
   assert.equal(catalogSiteMenu({...local,copyReadonly:true},()=>{},()=>{}).submenu.length,1)
 })
+
+for (const proofArrival of ['at-first-notice', 'after-recheck', 'missing-frame']) {
+  test(`failed shutdown notice checks only original child: ${proofArrival}`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const child = new EventEmitter()
+    const commands = []
+    let closedFrame = false
+    let notices = 0
+    let checks = 0
+    let nextNotice
+    let state = 'pending'
+    child.stdin = { end: command => commands.push(JSON.parse(command)) }
+    child.kill = () => assert.fail('must never kill the original child')
+    const shutdown = createCatalogChildShutdown(child, {
+      confirmedClosed: () => closedFrame,
+      timeoutMs: 10,
+    })
+    const firstNotice = new Promise(resolve => { nextNotice = resolve })
+    const run = runCatalogSiteWindows({
+      launch: async () => ({ siteId: a, close: () => { checks += 1; return shutdown.close() } }),
+      present: async () => undefined,
+      isStopping: () => false,
+      onCloseUnconfirmed: async context => {
+        if (context?.terminal) return
+        notices += 1
+        if (proofArrival === 'at-first-notice') {
+          closedFrame = true
+          child.emit('close', 0, null)
+        }
+        nextNotice()
+        throw new Error('fixture Electron notice rejected')
+      },
+    })
+    const observed = run.then(() => { state = 'closed' }, () => { state = 'failed' })
+    try {
+      await Promise.resolve()
+      await Promise.resolve()
+      assert.equal(checks, 1)
+      t.mock.timers.tick(10)
+      await firstNotice
+      await Promise.resolve() // the rejected notice has entered backoff
+      t.mock.timers.tick(249)
+      assert.equal(checks, 1)
+      assert.equal(state, 'pending')
+      t.mock.timers.tick(1)
+      assert.equal(checks, 1) // timer resolves, but retry starts in a microtask
+      await Promise.resolve()
+      assert.equal(checks, 2, 'rejection must allow a bounded recheck')
+      if (proofArrival !== 'at-first-notice') {
+        const secondNotice = new Promise(resolve => { nextNotice = resolve })
+        t.mock.timers.tick(10)
+        await secondNotice
+        await Promise.resolve()
+        assert.equal(notices, 2)
+        assert.equal(state, 'pending')
+        if (proofArrival === 'after-recheck') closedFrame = true
+        child.emit('close', 0, null)
+        t.mock.timers.tick(250)
+      }
+      await observed
+      assert.equal(state, proofArrival === 'missing-frame' ? 'failed' : 'closed')
+      assert.deepEqual(commands, [{ command: 'shutdown' }])
+    } finally {
+      t.mock.timers.reset()
+    }
+  })
+}

@@ -243,7 +243,11 @@ export async function runCatalogSiteWindows({ launch, present, isStopping, onClo
         // The operator can request another bounded observation. A failed
         // notice must not cause teardown or a new owner either.
         try { await onCloseUnconfirmed(copyReadonly ? { copyReadonly: true, terminal: false } : undefined) }
-        catch { await new Promise(() => {}) }
+        catch {
+          // If the shell cannot show a notice, keep observing this same child.
+          // Back off even when both close and the notice reject immediately.
+          await new Promise(resolve => setTimeout(resolve, 250))
+        }
       }
     }
   }
