@@ -3978,14 +3978,6 @@ def open_v2_persistent_catalog(
             shutdown_result = "closed" if syslog_closed else "failed"
             return shutdown_result
 
-        def probe_shutdown() -> str:
-            request_shutdown()
-            if not shutdown_lock.acquire(blocking=False):
-                return "pending"
-            try:
-                return _probe_shutdown_locked()
-            finally:
-                shutdown_lock.release()
 
         configured = {
             "quick_ping": runtime_admission is not None or quick_ping_application_factory is not None,
@@ -6492,25 +6484,46 @@ def open_v2_persistent_catalog(
                     return False
             return True
 
-        def stop_unattended_and_revoke():
+        # In-memory only: an explicit stop must survive ordinary Product quit
+        # until this same launch records it. A killed writer with no durable
+        # stop record cannot tell its successor what the operator requested.
+        explicit_resident_stop = False
+
+        def _drain_unattended_and_revoke_locked():
             nonlocal resident_stop_retry
-            with shutdown_lock:
-                if not request_resident_stop_locked():
-                    if resident_recovery_fault == _RESIDENT_JOURNAL_READ_UNCONFIRMED:
-                        resident_stop_retry = True
-                    # Journal failure blocks durable closure, not revocation
-                    # of this launch's in-memory admission or stop signals.
-                    # No owner drain/join is attempted until the journal is confirmed.
-                    request_shutdown()
+            if not request_resident_stop_locked():
+                if resident_recovery_fault == _RESIDENT_JOURNAL_READ_UNCONFIRMED:
+                    resident_stop_retry = True
+                # Journal failure blocks durable closure, not revocation
+                # of this launch's in-memory admission or stop signals.
+                request_shutdown()
+                return "pending"
+            result = _probe_shutdown_locked()
+            if result == "closed":
+                # A concurrent start can publish after the first journal read.
+                # The native probe has now closed admission and drained the start request.
+                resident_stop_retry = not request_resident_stop_locked()
+                if resident_stop_retry or not confirm_resident_revoke_locked():
                     return "pending"
-                result = _probe_shutdown_locked()
-                if result == "closed":
-                    # A concurrent start can publish after the first journal read.
-                    # The native probe has now closed admission and drained the start request.
-                    resident_stop_retry = not request_resident_stop_locked()
-                    if resident_stop_retry or not confirm_resident_revoke_locked():
-                        return "pending"
-                return result
+            return result
+
+        def stop_unattended_and_revoke():
+            nonlocal explicit_resident_stop
+            with shutdown_lock:
+                explicit_resident_stop = True
+                return _drain_unattended_and_revoke_locked()
+
+        def stop_for_product_quit():
+            if not shutdown_lock.acquire(blocking=False):
+                return "pending"
+            try:
+                if explicit_resident_stop:
+                    return _drain_unattended_and_revoke_locked()
+                # Normal quit with no explicit stop keeps the resident intent
+                # for a successor to renew under the existing recovery rules.
+                return _probe_shutdown_locked()
+            finally:
+                shutdown_lock.release()
 
         recover_resident_unattended_plan()
         install_persistent_unattended_routes(
@@ -6528,7 +6541,7 @@ def open_v2_persistent_catalog(
 
         def product_probe_shutdown():
             signal_failures = signal_local_product_shutdowns()
-            result = probe_shutdown()
+            result = stop_for_product_quit()
             if signal_failures:
                 return "pending"
             if runtime_terminal is not None and not drain_confirmed(lambda: runtime_terminal.shutdown_drained):

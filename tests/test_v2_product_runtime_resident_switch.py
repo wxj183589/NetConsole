@@ -1597,9 +1597,18 @@ def test_global_stop_signals_original_site_owners_on_pending_journal(publication
     _exercise_global_stop_closures(path.read_text(encoding="utf-8"), str(path), publication)
 
 
-def _exercise_global_stop_closures(source, filename, publication):
+@pytest.mark.parametrize("publication", ["already-active", "after-first-read", "ordinary-quit"])
+def test_product_quit_respects_explicit_stop_fence(publication):
+    path = Path(catalog.__file__)
+    _exercise_global_stop_closures(path.read_text(encoding="utf-8"), str(path), publication, quit_after=True)
+
+
+def _exercise_global_stop_closures(source, filename, publication, *, quit_after=False):
     tree = ast.parse(source, filename)
     names = ("signal_shutdowns", "request_shutdown", "request_resident_stop_locked", "stop_unattended_and_revoke")
+    if quit_after:
+        names += ("product_probe_shutdown", "probe_shutdown", "stop_for_product_quit")
+    names += ("_drain_unattended_and_revoke_locked",)
     functions = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and node.name in names:
@@ -1609,11 +1618,14 @@ def _exercise_global_stop_closures(source, filename, publication):
     resident_cycle_launch_id = runtime.launch_id if runtime.active is not None else None
     resident_stop_pending = resident_uncertain_prior = resident_recovery_fault = None
     resident_stop_retry = False
+    explicit_resident_stop = False
     runtime_admission = runtime
     shutdown_lock = Lock()
     quick_ping_scope_lock = Lock()
     quick_ping_stopping, syslog_stopping = Event(), Event()
-    app = SimpleNamespace(state=SimpleNamespace())
+    app = SimpleNamespace(state=SimpleNamespace(local_mesh_shutdown_drained=lambda: True))
+    runtime_terminal = vehicle_quality_exports = None
+    local_host_diagnostic = local_tcp_diagnostic = SimpleNamespace(shutdown_drained=True)
     quick_ping_application = SimpleNamespace(request_stop=lambda: notify('quick-ping'))
     heartbeat_owner = SimpleNamespace(request_shutdown=lambda: notify('heartbeat'))
     syslog_application = ProductRuntimeSyslog(lambda: notify('syslog'))
@@ -1635,9 +1647,16 @@ def _exercise_global_stop_closures(source, filename, publication):
         assert resident_stop_pending is runtime.active
         runtime.revoked = True
         return True
+
+    def signal_local_product_shutdowns():
+        return []
+
+    def drain_confirmed(probe):
+        return probe() is True
 """
-    body = setup + "\n".join(indent(functions[name], "    ") for name in names)
-    body += "\n    return stop_unattended_and_revoke, quick_ping_stopping, syslog_stopping\n"
+    body = setup + "\n".join(indent(functions[name], "    ") for name in names if name in functions)
+    body += "\n    return stop_unattended_and_revoke, quick_ping_stopping, syslog_stopping, "
+    body += ("product_probe_shutdown" if quit_after else "None") + "\n"
 
     class ProductRuntimeSyslog:
         def __init__(self, stop):
@@ -1651,8 +1670,9 @@ def _exercise_global_stop_closures(source, filename, publication):
                 launch_id=self.launch_id, action="ACTIVE", plan={}, syslog_revision="original",
                 source_id=1, generation_id=2,
             )
-            self.active = self.original if publication == "already-active" else None
+            self.active = None if publication == "after-first-read" else self.original
             self.attempts = []
+            self.fail_writes = True
             self.revoked = False
 
         def read_resident_plan_intent(self):
@@ -1661,8 +1681,8 @@ def _exercise_global_stop_closures(source, filename, publication):
         def append_resident_plan_event(self, action, *, prior, **_):
             assert action == "STOP_REQUESTED" and prior is self.original
             self.attempts.append(prior)
-            if len(self.attempts) == 1:
-                raise OSError("fixture journal cannot write first stop")
+            if self.fail_writes:
+                raise OSError("fixture journal cannot write stop")
             self.active = replace_record(prior, action)
             return self.active
 
@@ -1675,15 +1695,23 @@ def _exercise_global_stop_closures(source, filename, publication):
     exec(compile(body, filename, "exec"), env)  # real closures; no Catalog, sockets or databases opened
     primary, unrelated = Journal(), Journal()
     events, unrelated_events = [], []
-    stop, ping_fence, syslog_fence = env["fixture"](primary, events.append)
-    _, other_ping_fence, other_syslog_fence = env["fixture"](unrelated, unrelated_events.append)
+    stop, ping_fence, syslog_fence, product_quit = env["fixture"](primary, events.append)
+    _, other_ping_fence, other_syslog_fence, _ = env["fixture"](unrelated, unrelated_events.append)
+    if publication == "ordinary-quit":
+        assert product_quit() == "closed"
+        assert primary.active is primary.original and not primary.attempts and not primary.revoked
+        return
     assert stop() == "pending"
     assert ping_fence.is_set() and syslog_fence.is_set(), "first failed journal must signal live owners"
     assert set(events) == {"quick-ping", "heartbeat", "syslog", ("scheduler", False)}
     assert primary.active is primary.original and not primary.revoked
     assert not unrelated_events and not other_ping_fence.is_set() and not other_syslog_fence.is_set()
-    assert stop() == "closed"
-    assert primary.attempts == [primary.original, primary.original] and primary.revoked
+    if quit_after:
+        assert product_quit() == "pending", "Product quit lost the explicit stop fence"
+        assert primary.active is primary.original and not primary.revoked
+    primary.fail_writes = False
+    assert (product_quit if quit_after else stop)() == "closed"
+    assert primary.attempts == [primary.original] * (3 if quit_after else 2) and primary.revoked
 
 
 def test_global_stop_rechecks_a_switch_plan_published_after_its_first_read(saved_switch_runtime, monkeypatch):
