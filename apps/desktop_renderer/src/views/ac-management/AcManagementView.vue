@@ -41,6 +41,7 @@ import type { FitApAcWebSelection, FitApResourceCurrent, FitApResourceDetail, Fi
 import AcFitApHistoryEvents from './AcFitApHistoryEvents.vue'
 import AcFitApConnectionHistory from './AcFitApConnectionHistory.vue'
 import AcFitApPointMetadata from './AcFitApPointMetadata.vue'
+import AcDeviceNameEditor from './AcDeviceNameEditor.vue'
 import { connectionHistoryMac, type AcFitApConnectionHistoryTarget } from '../../api/v2AcFitApConnectionHistory'
 import { getAcResourceBatch, stopAcResourceBatch } from '../../api/v2AcResourceBatch'
 import type { AcResourceBatchStatus } from '../../api/v2AcResourceBatch'
@@ -1639,6 +1640,25 @@ async function selectNativeAc(row: InventoryDevice): Promise<void> {
   resetNativeAp()
   await loadNativeAp(row)
 }
+async function reloadNativeAcName(expectedName: string): Promise<boolean> {
+  const scope = nativeScope.value
+  const row = nativeController.value
+  const key = nativeKey.value
+  if (!scope || !row) return false
+  // Keep the editor mounted until its writer has completed its final scope check.
+  // Only the independently read-back device metadata is replaced, not AP pages.
+  const result = await getIntegerInventoryDetail(scope.siteId, nativeId(row.device_id))
+  if (key !== nativeKey.value || nativeController.value !== row || !nativeControllerDetail.value
+    || String(result.site_id) !== scope.siteId || result.launch_id !== scope.launchId
+    || nativeId(result.device.device_id) !== nativeId(row.device_id) || result.device.kind !== 'ac' || result.device.retired
+    || result.device.name !== expectedName) return false
+  nativeControllerDetail.value = { ...nativeControllerDetail.value, device: result.device }
+  if (nativeControllers.value) nativeControllers.value = { ...nativeControllers.value,
+    items: nativeControllers.value.items.map(item => nativeId(item.device_id) === nativeId(row.device_id)
+      ? { ...item, ...result.device } : item) }
+  nativeController.value = { ...row, ...result.device }
+  return true
+}
 async function openNativeAp(row: IntegerCatalogDevice): Promise<void> {
   const scope = nativeScope.value
   const controller = nativeController.value
@@ -2387,6 +2407,10 @@ function formatBytes(value: number): string {
           <el-button link type="primary" :disabled="!nativeControllerDetail" @click="nativeAcVisible = true">AC 详情</el-button></div>
         <NcFloatingWindow v-if="nativeControllerDetail" v-model="nativeAcVisible" title="AC 详情" initial-position="right" window-id="ac-detail" route-key="/ac-management">
           <div class="ac-info-details"><p>{{ nativeControllerDetail.device.name }}</p>
+            <AcDeviceNameEditor v-if="nativeScope && nativeAcVisible"
+              :key="nativeKey + '-' + nativeControllerDetail.device.device_id"
+              :site-id="nativeScope.siteId" :launch-id="nativeScope.launchId"
+              :device="nativeController" :reload="reloadNativeAcName" />
             <p v-for="address in nativeControllerDetail.addresses.items" :key="String(address.address_id)">{{ address.role === 'PRIMARY' ? '主管理' : '备用' }} · {{ address.address }}</p>
             <el-select :model-value="nativeAcResourceAddressId" placeholder="选择 AC 资源管理地址" :disabled="nativeAcBatchActive || nativeAcResourceCollectionBusy"
               @update:model-value="selectNativeAcResourceAddress">

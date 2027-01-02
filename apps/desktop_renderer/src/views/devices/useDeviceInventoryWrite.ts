@@ -310,7 +310,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
           ...payload,
           expected_name: baselineDevice.value!.name,
           expected_kind: baselineDevice.value!.kind,
-          expected_org_id: baselineDevice.value!.organization,
+          expected_org_id: baselineDevice.value!.organization || null,
           ...(correction ? {
             primary_address: primary, backup_address: backup,
             expected_primary_address: oldRoleAddress('PRIMARY'),
