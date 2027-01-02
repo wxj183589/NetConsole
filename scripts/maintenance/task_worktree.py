@@ -174,13 +174,24 @@ def _create_typed(repo: Path, tree: Path, record: Path, options: argparse.Namesp
         raise RuntimeError("Requested commit is not the verified base")
     expected = {"task": options.task, "owner": options.owner, "scope": options.scope,
                 "worktree": str(tree), "category": options.category, "base": base}
+    candidate = getattr(options, "candidate", None)
+    head = base
+    if candidate is not None:
+        if not re.fullmatch(r"[a-f0-9]{40}", candidate):
+            raise RuntimeError("Candidate must be a full commit SHA")
+        if git(repo, "rev-parse", "--verify", f"{candidate}^{{commit}}") != candidate:
+            raise RuntimeError("Requested candidate is not the verified commit")
+        git(repo, "merge-base", "--is-ancestor", base, candidate)
+        expected["candidate"] = candidate
+        head = candidate
     if record.exists() or tree.exists():
         state = json.loads(record.read_text(encoding="utf-8")) if record.is_file() else {}
         trees, errors = _git_worktrees(repo)
         if (
             state != {**expected, "status": "ACTIVE"}
             or errors or tree not in trees
-            or git(tree, "rev-parse", "HEAD") != base
+            or git(tree, "rev-parse", "HEAD") != head
+            or (candidate is not None and git(tree, "rev-parse", "--abbrev-ref", "HEAD") != "HEAD")
             or git(tree, "status", "--short", "--untracked-files=all", "--ignored")
         ):
             raise RuntimeError("Existing worktree differs or is not clean; preserve it for review")
@@ -192,7 +203,7 @@ def _create_typed(repo: Path, tree: Path, record: Path, options: argparse.Namesp
     _require_plain_components(record)
     _write_reservation(record, {**expected, "status": "CREATING"})
     _require_plain_components(tree)
-    git(repo, "worktree", "add", "--detach", str(tree), base)
+    git(repo, "worktree", "add", "--detach", str(tree), head)
     record.write_text(json.dumps({**expected, "status": "ACTIVE"}, ensure_ascii=False, indent=2),
                       encoding="utf-8")
 
@@ -215,6 +226,10 @@ def manage(repo: Path, options: argparse.Namespace) -> None:
     if options.task.casefold() in {"con", "prn", "aux", "nul", *(f"{name}{i}" for name in ("com", "lpt") for i in range(1, 10))}:
         raise RuntimeError("Reserved worktree task ID")
     category = getattr(options, "category", None)
+    if getattr(options, "candidate", None) is not None and (
+        category != "verification" or options.operation != "create"
+    ):
+        raise RuntimeError("--candidate is only valid for verification create")
     if category and category not in WORKTREE_CATEGORIES:
         raise RuntimeError("Unrecognized worktree category")
     tree = workspace / "worktrees"
@@ -343,6 +358,7 @@ def main() -> int:
     create = commands.add_parser("create")
     create.add_argument("task")
     create.add_argument("--base", required=True)
+    create.add_argument("--candidate", help="full descendant commit SHA; verification only")
     create.add_argument("--category", choices=sorted(WORKTREE_CATEGORIES), default="development")
     create.add_argument("--owner", required=True)
     create.add_argument("--scope", required=True, nargs="+")
