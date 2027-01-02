@@ -10,6 +10,8 @@ from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_SITE_VE
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_fit_ap_address_catalog import read_fit_ap_address_catalog
 from netconsole.repositories.v2_persistent_fit_ap_subresources import read_fit_ap_subresources
+
+from netconsole.repositories.v2_fit_ap_collection_subjects import read_fit_ap_collection_subjects
 from netconsole.repositories.v2_persistent_fit_ap_catalog import (
     read_fit_ap_catalog,
     read_fit_ap_catalog_detail,
@@ -89,3 +91,18 @@ def install_persistent_fit_ap_catalog_routes(app, site, launch_id):
         after = None if after_id is None else _id(after_id)
         return read(lambda owned: read_fit_ap_subresources(owned, ac_id=ac, fit_ap_id=ap,
                     resource_kind=resource_kind, after_id=after, limit=limit))
+
+    @app.get(path + "/{fit_ap_id}/collection-subjects/{domain}")
+    def subjects(request: Request, response: Response, ac_id: str, fit_ap_id: str, domain: str,
+                 site_id: str, requested_launch_id: str, task_id: str, session_id: str,
+                 observation_kind: str = Query(min_length=1, max_length=64),
+                 after_ordinal: str | None = None, limit: int = Query(100, ge=1, le=100)):
+        check(request, response, site_id, requested_launch_id,
+              {"site_id", "requested_launch_id", "task_id", "session_id", "observation_kind", "after_ordinal", "limit"})
+        if domain not in ("tasks", "history"):
+            raise HTTPException(400, "invalid FIT-AP subject domain", headers=_NO_STORE)
+        ac, ap, task, session = _id(ac_id), _id(fit_ap_id), _id(task_id), _id(session_id)
+        after = None if after_ordinal is None else _id(after_ordinal)
+        return read(lambda owned: read_fit_ap_collection_subjects(owned, ac_id=ac, fit_ap_id=ap,
+                    domain=domain, task_id=task, session_id=session, observation_kind=observation_kind,
+                    after_ordinal=after, limit=limit))
