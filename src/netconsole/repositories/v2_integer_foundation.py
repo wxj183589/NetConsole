@@ -3118,6 +3118,8 @@ def initialize_fit_ap_split_test_site(root: Path, site_id: int, *, static_snapsh
             from netconsole.repositories.v2_fit_ap_static_schema import split_fit_ap_static_schema
 
             db.executescript(split_fit_ap_static_schema(_STORES["static"]))
+            from netconsole.repositories.v2_typed_fit_ap_target import create_fit_ap_target_schema
+            create_fit_ap_target_schema(db)
             _import_fit_ap_split_snapshot(db, site_id, static_snapshot)
     folder = root / str(site_id)
     folder.mkdir()
@@ -3151,11 +3153,14 @@ def verify_fit_ap_split_test_site(root: Path, site_id: int) -> None:
 
 def _verify_split_static_ddl(db: sqlite3.Connection) -> None:
     from netconsole.repositories.v2_fit_ap_static_schema import split_fit_ap_static_schema
+    from netconsole.repositories.v2_typed_fit_ap_target import create_fit_ap_target_schema, fit_ap_target_schema_present
 
     query = ("SELECT type,name,tbl_name,sql FROM sqlite_schema "
              "WHERE name NOT IN ('site_meta','sqlite_sequence') ORDER BY type,name")
     with closing(sqlite3.connect(":memory:")) as expected:
         expected.executescript(split_fit_ap_static_schema(_STORES["static"]))
+        if fit_ap_target_schema_present(db):
+            create_fit_ap_target_schema(expected)
         if db.execute(query).fetchall() != expected.execute(query).fetchall():
             raise ValueError("split Static does not match the exact candidate DDL")
 
@@ -3166,6 +3171,9 @@ def _fit_ap_split_snapshot_tables(db: sqlite3.Connection):
                 "site_profile", "vehicles", "syslog_settings", "sources", "source_generations",
                 "source_device_bindings", "light_pack_receipts", "light_pack_devices",
                 "fit_ap_devices", "fit_ap_radios", "fit_ap_wlans"}
+    from netconsole.repositories.v2_typed_fit_ap_target import fit_ap_target_schema_present, _DDL
+    if fit_ap_target_schema_present(db):
+        expected.update(_DDL)
     actual = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")} - {"sqlite_sequence", "site_meta"}
     if actual != expected:
         raise ValueError("unexpected split Static snapshot table inventory")
@@ -3209,6 +3217,15 @@ def _import_fit_ap_split_snapshot(db: sqlite3.Connection, site_id: int, raw: byt
         raise ValueError("invalid split Static snapshot identity")
     records = value["records"]
     tables = tuple(_fit_ap_split_snapshot_tables(db))
+    # Old v4 exports lack the entire optional capability. Import as empty bindings,
+    # never infer an AP address or source from ordinary devices.
+    from netconsole.repositories.v2_typed_fit_ap_target import _DDL
+    if set(records) == {table for table, _, _ in tables} - set(_DDL):
+        if json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode() != raw:
+            raise ValueError("split Static snapshot must be canonical")
+        records = {**records, **{name: [] for name in _DDL}}
+        value = {**value, "records": records}
+        raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     if set(records) != {table for table, _, _ in tables}:
         raise ValueError("unexpected split Static snapshot records")
     remaining = _STATIC_EXPORT_LIMIT
@@ -3303,6 +3320,9 @@ def _build_integer_site(
                 "domain TEXT NOT NULL, version INTEGER NOT NULL) STRICT;" + schema,
             )
             connection.execute("INSERT INTO site_meta VALUES (?, ?, ?)", (site_id, domain, version))
+            if split_fit_ap_static and domain == "static":
+                from netconsole.repositories.v2_typed_fit_ap_target import create_fit_ap_target_schema
+                create_fit_ap_target_schema(connection)
             if split_fit_ap_static and domain in {"tasks", "history"}:
                 _create_fit_ap_subjects_schema(connection, domain)
             if domain == "tasks" and not include_heartbeat_test_history:
