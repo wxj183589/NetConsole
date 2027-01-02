@@ -67,6 +67,12 @@ class TypedFitApTargetRequest:
 
 def read_typed_fit_ap_target(site, request):
     """Resolve under the protected Static lease; result is data, not admission."""
+    address, _ = _read_typed_fit_ap_target(site, request)
+    return address
+
+
+def _read_typed_fit_ap_target(site, request, *, include_snapshot=False):
+    """Optionally fingerprint the same read transaction as the typed address."""
     if type(request) is not TypedFitApTargetRequest or site.site_id != request.site_id:
         raise PermissionError("typed FIT-AP target site mismatch")
     with site.transaction_guard(), closing(_open_static(site)) as db:
@@ -94,6 +100,13 @@ def read_typed_fit_ap_target(site, request):
                 )).fetchone()
         if row is not None and str(ipaddress.ip_address(row[0])) != row[0]:
             raise ValueError("noncanonical independent FIT-AP management address")
+        snapshot_sha256 = None
+        if row is not None and include_snapshot:
+            from hashlib import sha256
+
+            from netconsole.repositories.v2_integer_foundation import _split_static_bytes
+
+            snapshot_sha256 = sha256(_split_static_bytes(db, request.site_id)).hexdigest()
     if not site.active():
         raise PermissionError("typed FIT-AP target lease ended")
-    return row[0] if row is not None else None
+    return (row[0] if row is not None else None), snapshot_sha256

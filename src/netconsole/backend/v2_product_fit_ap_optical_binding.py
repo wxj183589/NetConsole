@@ -14,7 +14,7 @@ from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_
 from netconsole.core.sources.fit_ap_link_info import normalize_interface_key
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
-from netconsole.repositories.v2_typed_fit_ap_target import TypedFitApTargetRequest, read_typed_fit_ap_target
+from netconsole.repositories.v2_typed_fit_ap_target import TypedFitApTargetRequest, _read_typed_fit_ap_target
 from netconsole.storage.v2_catalog_operator_receipt import _hex
 
 
@@ -111,9 +111,9 @@ def _verify_split_optical_binding(
     """Check a held v4 pin and exact Raw pair, returning only (ordinal, interface).
 
     Internal callers must hold the protected approval, read-only Static/Raw
-    authority and an independently observed current scope throughout. Only a
-    trusted atomic consumer may implement claim_once: a first claim returns
-    True; consumed/unknown must not. Claim scope is the Host's operation ID
+    authority, a site directory pin and an independently observed current scope
+    throughout. Only a trusted atomic consumer may implement claim_once: a
+    first claim returns True; consumed/unknown must not. Claim scope is the Host's operation ID
     namespace, not task, receipt or launch. There is no retry or publication
     here, and no production consumer is provided by this module.
     """
@@ -138,8 +138,11 @@ def _verify_split_optical_binding(
         _, static_id = _pin_raw_object(root, site.directory / "static.sqlite3", held)
         if static_id != current_scope.static_file_id:
             raise PermissionError("split optical Static identity differs")
-        if read_typed_fit_ap_target(site, operation.target) != operation.address:
+        address, snapshot_sha256 = _read_typed_fit_ap_target(site, operation.target, include_snapshot=True)
+        if address != operation.address:
             raise PermissionError("split optical current address or binding differs")
+        if snapshot_sha256 != current_scope.static_snapshot_sha256:
+            raise PermissionError("split optical Static snapshot differs")
         layer = site.directory / "raw"
         domain = layer / "fit_ap_optical"
         folder = domain / f"session-{operation.session_id}"

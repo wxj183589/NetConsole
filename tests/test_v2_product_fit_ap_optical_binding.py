@@ -11,6 +11,7 @@ import sqlite3
 import pytest
 
 from netconsole.backend import v2_product_fit_ap_optical_binding as binding
+from netconsole.repositories.v2_integer_foundation import export_fit_ap_split_test_snapshot
 from test_v2_typed_fit_ap_target import target  # noqa: F401
 
 _PAYLOAD = (
@@ -25,7 +26,8 @@ _PAYLOAD = (
 def pair(target, monkeypatch):  # noqa: F811
     folder, site, request = target
     volume = "01" * 8
-    scope = binding._OpticalScope("10" * 16, volume, "20" * 16, "30" * 16, "40" * 32)
+    snapshot = export_fit_ap_split_test_snapshot(folder.parent, site.site_id)
+    scope = binding._OpticalScope("10" * 16, volume, "20" * 16, "30" * 16, sha256(snapshot).hexdigest())
     operation = binding._OpticalOperation(
         "50" * 16, scope, request, "192.0.2.11", 100, 200, 17, 23,
         "60" * 16, "70" * 16, "80" * 16, None,
@@ -163,6 +165,19 @@ def test_changed_static_binding_rejects_even_with_untouched_receipt(pair, sql):
     with closing(sqlite3.connect(pair.site.directory / "static.sqlite3")) as db, db:
         db.execute(sql)
     with pytest.raises(PermissionError, match="address or binding"):
+        pair.verify()
+    assert not pair.claims
+
+
+def test_changed_static_snapshot_with_unchanged_target_and_file_identity_rejects(pair, monkeypatch):
+    with closing(sqlite3.connect(pair.site.directory / "static.sqlite3")) as db, db:
+        db.execute("UPDATE devices SET name='changed after approval' WHERE device_id=1")
+
+    def unexpected_raw_read(*_):
+        pytest.fail("stale Static must be rejected before reading Raw")
+
+    monkeypatch.setattr(pair.root.api, "read_snapshot", unexpected_raw_read)
+    with pytest.raises(PermissionError, match="Static snapshot differs"):
         pair.verify()
     assert not pair.claims
 
