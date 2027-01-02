@@ -4,6 +4,7 @@ import { onBeforeUnmount, ref, watch } from 'vue'
 import { getFitApCatalogDetail, listFitApCatalog, type FitApCatalogDetail, type FitApCatalogPage, type FitApCatalogRow, type FitApCatalogScope } from '../../api/v2FitApCatalog'
 import { integerQuickPingIdText, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import NcDataTable from '../../components/table/NcDataTable.vue'
+import AcFitApSubresources from './AcFitApSubresources.vue'
 import NcFloatingWindow from '../../components/workspace/NcFloatingWindow.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
 
@@ -72,7 +73,8 @@ onBeforeUnmount(() => { request?.abort(); closeDetail() })
       <p v-if="detailLoading">{{ t('fitApCatalog.text18', '正在读取 FIT-AP…') }}</p><p v-if="detailError" role="alert">{{ detailError }}</p>
       <dl v-if="detail" data-testid="fit-ap-entity-detail"><dt>{{ t('fitApCatalog.text19', '实体类型') }}</dt><dd>FIT_AP</dd><dt>FIT-AP ID</dt><dd>{{ detail.fit_ap_id }}</dd>
         <dt>{{ t('fitApCatalog.text20', '所属 AC ID') }}</dt><dd>{{ detail.ac_id }}</dd><dt>{{ t('fitApCatalog.text21', '名称') }}</dt><dd>{{ detail.name }}</dd><dt>{{ t('fitApCatalog.text22', '状态') }}</dt><dd>{{ detail.retired ? t('fitApCatalog.text10', '已退役') : t('fitApCatalog.text11', '在库') }}</dd></dl>
-      <p>{{ t('fitApCatalog.text23', 'Radio／WLAN、光衰、观察 IP 和历史等待对应的类型化业务接口；此处不读取同号普通设备。') }}</p>
+      <AcFitApSubresources v-if="detail" :scope="scope" :fit-ap-id="id(detail.fit_ap_id)" />
+      <p>{{ t('fitApCatalog.pendingBusiness', '光衰、观察 IP 和历史等待对应的类型化业务接口；此处不读取同号普通设备。') }}</p>
     </NcFloatingWindow>
   </section>
 </template>

@@ -8,6 +8,7 @@ from fastapi import HTTPException, Query, Request, Response
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_SITE_VERSION
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_fit_ap_subresources import read_fit_ap_subresources
 from netconsole.repositories.v2_persistent_fit_ap_catalog import (
     read_fit_ap_catalog,
     read_fit_ap_catalog_detail,
@@ -67,3 +68,16 @@ def install_persistent_fit_ap_catalog_routes(app, site, launch_id):
         check(request, response, site_id, requested_launch_id, {"site_id", "requested_launch_id"})
         ac, ap = _id(ac_id), _id(fit_ap_id)
         return read(lambda owned: read_fit_ap_catalog_detail(owned, ac_id=ac, fit_ap_id=ap))
+
+    @app.get(path + "/{fit_ap_id}/subresources/{resource_kind}")
+    def subresources(request: Request, response: Response, ac_id: str, fit_ap_id: str,
+                     resource_kind: str, site_id: str, requested_launch_id: str,
+                     after_id: str | None = None, limit: int = Query(100, ge=1, le=100)):
+        check(request, response, site_id, requested_launch_id,
+              {"site_id", "requested_launch_id", "after_id", "limit"})
+        if resource_kind not in ("radios", "wlans"):
+            raise HTTPException(400, "invalid FIT-AP subresource kind", headers=_NO_STORE)
+        ac, ap = _id(ac_id), _id(fit_ap_id)
+        after = None if after_id is None else _id(after_id)
+        return read(lambda owned: read_fit_ap_subresources(owned, ac_id=ac, fit_ap_id=ap,
+                    resource_kind=resource_kind, after_id=after, limit=limit))

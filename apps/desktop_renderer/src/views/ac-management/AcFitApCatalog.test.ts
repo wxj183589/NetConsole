@@ -3,6 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, expect, it, vi } from 'vitest'
 import AcFitApCatalog from './AcFitApCatalog.vue'
 import { getFitApCatalogDetail, listFitApCatalog } from '../../api/v2FitApCatalog'
+vi.mock('../../api/v2FitApSubresources', () => ({ listFitApSubresources: vi.fn().mockRejectedValue(new Error('unavailable')) }))
 vi.mock('../../api/v2FitApCatalog', () => ({ getFitApCatalogDetail: vi.fn(), listFitApCatalog: vi.fn() }))
 const scope = { siteId: '8', launchId: 'a'.repeat(32), acId: '1' }
 const ap = { entity_kind: 'FIT_AP' as const, fit_ap_id: 1, ac_id: 1, name: 'AP 同号', retired: false }
