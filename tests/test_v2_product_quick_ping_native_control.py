@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+from uuid import uuid4
 
 import pytest
 
@@ -142,8 +143,12 @@ def control_temp(request):
         or safe_path(configured).parent != workspace_temp
     ):
         pytest.fail("native CONTROL needs a new nc-v2-native-control-* child of workspace/temp")
-    # Exclusive creation refuses even an existing empty directory. The
-    # fixture never adopts a previous run or its files.
+    # The configured path is a batch prefix, never an adopted directory.
+    # Retained evidence from one node must not block the next parameter node.
+    if configured.exists():
+        pytest.fail("native CONTROL batch prefix already exists; refusing reuse")
+    configured = configured.with_name(configured.name[:52] + "-" + uuid4().hex)
+    # Each node still exclusively creates a fresh, bounded workspace child.
     configured.mkdir(exist_ok=False)
     retention = _ControlRetention(configured, request.node.nodeid)
     # Report delivery happens after all fixture finalizers, including this one.

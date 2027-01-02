@@ -43,8 +43,9 @@ def test_fixture_waits_for_final_report_and_keeps_failed_evidence(tmp_path, monk
     monkeypatch.setenv("NETCONSOLE_TEST_WINDOWS_CONTROL", "1")
     monkeypatch.setenv("NETCONSOLE_TEST_WINDOWS_CONTROL_DIR", str(root))
     fixture = native.control_temp.__wrapped__(request)
-    assert next(fixture) == root
-    evidence = root / "stderr.log"
+    allocated = next(fixture)
+    assert allocated.parent == root.parent and allocated != root
+    evidence = allocated / "stderr.log"
     evidence.write_text("failed child evidence", encoding="utf-8")
     plugins[0].watch_process(SimpleNamespace(pid=123, poll=lambda: 0))
     with pytest.raises(StopIteration):
@@ -56,6 +57,32 @@ def test_fixture_waits_for_final_report_and_keeps_failed_evidence(tmp_path, monk
             nodeid="synthetic", when=phase, outcome=outcome if phase == "call" else "passed",
         ))
     assert evidence.exists() is retain
+
+
+def test_consecutive_nodes_keep_first_evidence_and_setup_second(tmp_path, monkeypatch):
+    workspace = tmp_path.resolve()
+    (workspace / "temp").mkdir()
+    configured = workspace / "temp" / "nc-v2-native-control-batch"
+    monkeypatch.setattr(native, "repository_workspace_root", lambda: workspace)
+    monkeypatch.setenv("NETCONSOLE_TEST_WINDOWS_CONTROL", "1")
+    monkeypatch.setenv("NETCONSOLE_TEST_WINDOWS_CONTROL_DIR", str(configured))
+    roots = []
+    for nodeid in ("synthetic[first]", "synthetic[second]"):
+        plugins = []
+        request = SimpleNamespace(node=SimpleNamespace(nodeid=nodeid), config=SimpleNamespace(
+            pluginmanager=SimpleNamespace(register=plugins.append)))
+        fixture = native.control_temp.__wrapped__(request)
+        root = next(fixture)
+        roots.append(root)
+        (root / "stdout.log").write_text(nodeid, encoding="utf-8")
+        with pytest.raises(StopIteration):
+            next(fixture)
+        for phase in ("setup", "call", "teardown"):
+            plugins[0].pytest_runtest_logreport(SimpleNamespace(nodeid=nodeid, when=phase, outcome="passed"))
+        assert (roots[0] / "stdout.log").read_text(encoding="utf-8") == "synthetic[first]"
+    assert roots[0] != roots[1]
+    assert all(root.parent == configured.parent for root in roots)
+    assert (roots[1] / "stdout.log").read_text(encoding="utf-8") == "synthetic[second]"
 
 
 def test_control_without_process_witness_is_preserved(tmp_path):
