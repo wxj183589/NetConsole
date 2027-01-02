@@ -1,6 +1,6 @@
 # NetConsole 项目级 Codex Skills
 
-NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。 新业务关系遵循 `src/netconsole/core/v2_integer_identity.py` 的正整数契约。旧 UUID 仅用于理解既有接口或历史证据，不得作为新主键或永久映射。 AOCI 仅用于辅助检索。
+NetConsole V2 是唯一正式产品，正式研发、集成和交付主线为 `main`；`nc-v2` 保留为迁移观察分支，`nc-v1` 为冻结的 V1 只读备份。批量历史导入暂缓。新业务关系遵循 `src/netconsole/core/v2_integer_identity.py` 的正整数契约。旧 UUID 仅用于理解既有接口或历史证据，不得作为新主键或永久映射。AOCI 仅用于辅助检索。
 
 ## 1. 存放位置
 

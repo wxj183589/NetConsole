@@ -1,6 +1,6 @@
 # V2 构建与发布
 
-NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。 依赖安装见[开发运行](../../README.md)。
+NetConsole V2 是唯一正式产品，正式研发、集成和交付主线为 `main`；`nc-v2` 保留为迁移观察分支，`nc-v1` 为冻结的 V1 只读备份。批量历史导入暂缓。依赖安装见[开发运行](../../README.md)。
 
 ## NetConsole V2 R1 Windows 产品包
 
@@ -46,4 +46,4 @@ pnpm --dir apps/desktop_electron run package:v2-product:nsis -- `
 
 V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。 升级前关闭运行实例，核对来源提交及制品哈希，保留可恢复副本。在独立 Windows 账户验证首次启动、已有目录重开、卸载后数据保留和异常退出。记录实际结果。
 
-旧 Full 外层构建入口及 `package:full` 已从 `nc-v2` 退役。旧版构建资料见[Full 安装与旧注册表策略归档](../archive/v1-packaging.md)，旧源码保存在冻结的 `nc-v1`。
+旧 Full 外层构建入口及 `package:full` 已从 `main` 退役。旧版构建资料见[Full 安装与旧注册表策略归档](../archive/v1-packaging.md)，旧源码保存在冻结的 `nc-v1`。

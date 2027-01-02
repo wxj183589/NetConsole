@@ -64,7 +64,7 @@ jobs:
       - name: Run stable Architecture green gates
         run: python -m scripts.quality.run_architecture_green_gates
       - name: Run V2 strict architecture gates
-        if: ${{ github.ref == 'refs/heads/nc-v2' || github.base_ref == 'nc-v2' }}
+        if: ${{ github.ref == 'refs/heads/main' || github.base_ref == 'main' }}
         run: python scripts/architecture/run_all.py
       - name: Run architecture contract against exact baseline
         run: python -m scripts.quality.baseline_debt_audit --checks architecture
@@ -121,7 +121,7 @@ jobs:
       - name: Run Device Inventory CLI replay regression
         run: python -m pytest tests/test_device_inventory_replay.py -q --tb=short
       - name: Run V2 collection and four-store contract regression
-        if: ${{ github.ref == 'refs/heads/nc-v2' || github.base_ref == 'nc-v2' }}
+        if: ${{ github.ref == 'refs/heads/main' || github.base_ref == 'main' }}
         run: >-
           python -m pytest -q --tb=short
           tests/test_v2_integer_foundation.py

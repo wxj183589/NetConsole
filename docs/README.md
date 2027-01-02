@@ -1,6 +1,6 @@
 # NetConsole 文档
 
-NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。 [V2 架构与证据](architecture/netconsole-v2/README.md) · [整数身份与四库](architecture/netconsole-v2/V2-INTEGER-FOUNDATION.md)
+NetConsole V2 是唯一正式产品，正式研发、集成和交付主线为 `main`；`nc-v2` 保留为迁移观察分支，`nc-v1` 为冻结的 V1 只读备份。批量历史导入暂缓。 [V2 架构与证据](architecture/netconsole-v2/README.md) · [整数身份与四库](architecture/netconsole-v2/V2-INTEGER-FOUNDATION.md)
 
 本文档集描述当前的 Electron Desktop + Vue Renderer + FastAPI/Python Core 产品。生产代码、测试、Feature Registry 和构建脚本优先于文档；行为变化时必须在同一改动中更新对应文档。
 

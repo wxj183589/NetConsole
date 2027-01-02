@@ -1,6 +1,6 @@
 # NetConsole 当前架构
 
-NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。
+NetConsole V2 是唯一正式产品，正式研发、集成和交付主线为 `main`；`nc-v2` 保留为迁移观察分支，`nc-v1` 为冻结的 V1 只读备份。批量历史导入暂缓。
 
 从 `apps/desktop_electron` 运行 `pnpm dev:v2-product`。`src/main/entry.ts` 选择 product 后经 `v2-product-entry.ts` 调用 `startSelectedPersistentCatalog(..., 'product')`，再由受管 `--v2-product-child` 进入 `v2_product_entrypoint.py`。V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。旧 `legacy` 分派和 `/api/v1` 源码消费者只属于开发诊断、兼容测试或迁移资产；正式 Product 不以它们为运行入口，详见 [V2 原生 Product 运行规范](./architecture/NETCONSOLE_V2_NATIVE_PRODUCT.md)。
 

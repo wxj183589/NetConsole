@@ -1,6 +1,6 @@
 # NetConsole
 
-V2 is the sole product. Use `nc-v2` for development and delivery. Preserve V1 sources and data as read-only references. Bulk history import is deferred. [V2](docs/architecture/netconsole-v2/README.md)
+V2 is the sole product. Use `main` as the only formal development, integration, and delivery branch. Keep `nc-v2` as a migration-observation branch and `nc-v1` as the frozen read-only V1 backup. Bulk history import is deferred. [V2](docs/architecture/netconsole-v2/README.md)
 
 [简体中文](./README.md) | English
 
