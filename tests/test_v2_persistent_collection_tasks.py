@@ -9,6 +9,7 @@ from threading import Event
 import pytest
 
 from netconsole.repositories import v2_integer_foundation as foundation
+from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_STATIC_VERSION
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
     admit_collection_task, finish_collection_task, read_collection_history, read_collection_task,
@@ -435,6 +436,62 @@ def test_terminal_commit_uses_attached_history_and_keeps_both_domains_consistent
             "SELECT task_id,outcome,fact_count FROM collection_history_index WHERE task_id=?",
             (admission.task_id,),
         ).fetchone() == (admission.task_id, "RAW_ONLY", 4)
+
+
+def test_explicit_split_version_allows_reads_but_not_collection_admission(tmp_path):
+    folder = foundation.initialize_fit_ap_split_test_site(tmp_path, 1)
+    view = _ReadOnlySite(folder, 1, Event(), site_schema=FIT_AP_SPLIT_STATIC_VERSION)
+    stores = tuple(folder / f"{domain}.sqlite3" for domain in ("static", "dynamic", "tasks", "history"))
+    before = {path: path.read_bytes() for path in stores}
+
+    for db_path in stores:
+        domain = db_path.stem
+        with closing(view._open(domain)) as db:
+            assert db.execute("SELECT site_id, domain, version FROM site_meta").fetchone() == (
+                1, domain, FIT_AP_SPLIT_STATIC_VERSION,
+            )
+    with pytest.raises(ValueError, match="persistent collection Tasks identity mismatch"):
+        admit_collection_task(
+            view, operation="AC_FIT_AP_RESOURCES", session_id=None, source_id=2, generation_id=3,
+            device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=30,
+        )
+    assert {path: path.read_bytes() for path in stores} == before
+
+
+def test_terminal_commit_rejects_split_history_replacement_without_writing(collection_site, tmp_path):
+    folder = collection_site.directory
+    view = _ReadOnlySite(folder, 1, Event())
+    admission = admit_collection_task(
+        view, operation="AC_FIT_AP_RESOURCES", session_id=None, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=30,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+
+    split_root = collection_site.root.parent / "split"
+    split_root.mkdir()
+    split_history = foundation.initialize_fit_ap_split_test_site(split_root, 1) / "history.sqlite3"
+    history = folder / "history.sqlite3"
+    original = tmp_path / "original-history.sqlite3"
+    history.rename(original)
+    split_history.rename(history)
+    stores = tuple(folder / f"{domain}.sqlite3" for domain in ("static", "dynamic", "tasks", "history"))
+    before = {path: path.read_bytes() for path in (*stores, original)}
+
+    def finish():
+        finish_collection_task(view, admission, outcome="FAILED", error_code="synthetic", observed_at_ns=31)
+
+    with pytest.raises(ValueError, match="persistent collection History identity changed before commit"):
+        finish()
+    assert {path: path.read_bytes() for path in (*stores, original)} == before
+    assert read_collection_task(view, admission.task_id).state == "RUNNING"
+
+    history.rename(split_history)
+    original.rename(history)
+    finish()
+    assert read_collection_task(view, admission.task_id).state == "FAILED"
+    page = read_collection_history(view, operation="AC_FIT_AP_RESOURCES", device_id=4, address_id=5)
+    assert [(entry.task_id, entry.outcome) for entry in page] == [(admission.task_id, "FAILED")]
 
 
 def test_terminal_retry_preserves_first_error_code_and_rejects_conflict(collection_site):
