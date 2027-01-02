@@ -28,8 +28,8 @@ function vuePlugin(): Plugin {
     ...transform,
     handler(code, id, options) {
       return transform.handler.call(this, code, id, {
-        moduleType: options?.moduleType ?? 'js',
         ...options,
+        moduleType: options?.moduleType ?? 'js',
         ssr: false,
       })
     },
