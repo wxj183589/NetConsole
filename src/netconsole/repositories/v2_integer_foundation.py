@@ -1156,6 +1156,27 @@ _FIT_AP_OPTICAL_DDL = """CREATE TABLE fit_ap_optical_current (
 ) STRICT"""
 
 
+_FIT_AP_SPLIT_OPTICAL_CURRENT_DDL = """CREATE TABLE fit_ap_split_optical_current (
+    ac_id INTEGER NOT NULL CHECK(ac_id > 0),
+    fit_ap_id INTEGER NOT NULL CHECK(fit_ap_id > 0),
+    interface TEXT NOT NULL CHECK(length(interface) BETWEEN 1 AND 80),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    observed_at_ns INTEGER NOT NULL CHECK(observed_at_ns > 0),
+    task_id INTEGER NOT NULL CHECK(task_id > 0),
+    session_id INTEGER NOT NULL CHECK(session_id > 0),
+    observation_ordinal INTEGER NOT NULL CHECK(observation_ordinal > 0),
+    raw_receipt_sha256 TEXT NOT NULL CHECK(length(raw_receipt_sha256) = 64
+        AND raw_receipt_sha256 NOT GLOB '*[^0-9a-f]*'),
+    rx_dbm REAL,
+    tx_dbm REAL,
+    module_status TEXT CHECK(module_status IS NULL OR length(module_status) BETWEEN 1 AND 80),
+    optical_status TEXT CHECK(optical_status IS NULL OR length(optical_status) BETWEEN 1 AND 80),
+    CHECK(rx_dbm IS NOT NULL OR tx_dbm IS NOT NULL OR module_status IS NOT NULL OR optical_status IS NOT NULL),
+    PRIMARY KEY(ac_id, fit_ap_id, interface)
+) STRICT, WITHOUT ROWID"""
+
+
 _FIT_AP_OPTICAL_PERIOD_DDL = """CREATE TABLE fit_ap_optical_current_periods (
     fit_ap_id INTEGER NOT NULL,
     address_id INTEGER NOT NULL,
@@ -3309,6 +3330,8 @@ def _build_integer_site(
                 from netconsole.repositories.v2_product_export_tasks import _check_product_export_tasks_schema
                 _check_product_export_tasks_schema(connection, create=True)
             if domain == "dynamic":
+                if split_fit_ap_static:
+                    connection.execute(_FIT_AP_SPLIT_OPTICAL_CURRENT_DDL)
                 connection.execute(_FIT_AP_OPTICAL_DDL)
                 connection.execute(_FIT_AP_RESOURCE_CURRENT_DDL)
                 connection.execute(_SWITCH_LLDP_CURRENT_DDL)
