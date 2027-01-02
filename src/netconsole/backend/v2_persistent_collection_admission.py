@@ -211,6 +211,8 @@ def run_catalog_collection(
                 admission=blocked.admission,
             ) from None
         except CancelledError:
-            if future is None or not future.cancelled():
+            # A dispatched ticket can be stopped during preflight, after its
+            # Future is marked running but before the native owner starts.
+            if future is None or owner_started:
                 raise
             raise CatalogCollectionNotStarted("collection admission stopped before start") from None
