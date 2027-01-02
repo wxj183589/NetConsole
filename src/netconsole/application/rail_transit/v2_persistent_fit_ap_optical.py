@@ -1,7 +1,7 @@
 """Publish verified pre-provisioned FIT-AP Raw into a separately approved Dynamic."""
 
 from collections.abc import Callable
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -22,8 +22,8 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample, decide_pressure
 from netconsole.core.v2_history_index_scope import _format_history_utc
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.repositories.v2_integer_foundation import read_fit_ap_assignment_periods
-from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
+from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION, read_fit_ap_assignment_periods
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission
 from netconsole.repositories.v2_persistent_fit_ap_optical import (
     _publish_verified_fit_ap_optical, commit_terminal_fit_ap_optical,
@@ -79,6 +79,22 @@ class NativeFitApOpticalDeferred(RuntimeError):
         self.projection = projection
 
 
+@contextmanager
+def _hold_legacy_optical_site(approval: ApprovedFitApOpticalSlot):
+    reservation = approval.target.reservation
+    enrollment = reservation.enrollment
+    if enrollment.site_schema != _SCHEMA_VERSION:
+        # The legacy IntegerFitApRequest is not a typed split target, and
+        # neither this reservation nor a legacy task admits a split write.
+        raise PermissionError("split FIT-AP optical requires an exact typed target and independent write admission")
+    with _reserve_persistent_v2_collector(reservation, approved_static_file_id=approval.static_file_id) as site:
+        if (type(site) is not _ReadOnlySite or not site.active()
+                or site.site_schema != enrollment.site_schema or site.site_id != enrollment.site_id
+                or site.directory != enrollment.root / str(enrollment.site_id)):
+            raise PermissionError("FIT-AP optical held site differs from its active legacy enrollment")
+        yield site
+
+
 def _pin_fit_ap_optical_folder(root, site, approval, held):
     layer = site.directory / "raw"
     domain = layer / "fit_ap_optical"
@@ -107,9 +123,7 @@ def capture_native_fit_ap_optical(
         raise InterruptedError("FIT-AP optical cancelled before capture")
     enrollment = approval.target.reservation.enrollment
     with (
-        _reserve_persistent_v2_collector(
-            approval.target.reservation, approved_static_file_id=approval.static_file_id,
-        ) as site,
+        _hold_legacy_optical_site(approval) as site,
         pin_persistent_windows_root(enrollment.root) as root,
         ExitStack() as held,
     ):
@@ -234,9 +248,7 @@ def publish_native_fit_ap_optical(
         raise PermissionError("FIT-AP optical receipt differs from the exact task admission")
     enrollment = approval.target.reservation.enrollment
     with (
-        _reserve_persistent_v2_collector(
-            approval.target.reservation, approved_static_file_id=approval.static_file_id,
-        ) as site,
+        _hold_legacy_optical_site(approval) as site,
         pin_persistent_windows_root(enrollment.root) as root,
         ExitStack() as held,
     ):
