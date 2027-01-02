@@ -230,7 +230,13 @@ class ProductHeartbeatBatch:
                 drained=owner.status()["drained"]
             except Exception:
                 drained=False
-            if drained and (row["run_id"] is None or self._record(row,owner)):
+            try:
+                recorded = drained and (row["run_id"] is None or self._record(row,owner))
+            except Exception:
+                # A failed Task read must not bypass parking before the
+                # scheduler releases this worker's original reservation.
+                recorded = False
+            if recorded:
                 with self._lock:
                     self._owners.pop(key,None)
                     if row["run_id"] is not None:self._drained_runs.add(int(row["run_id"]))
