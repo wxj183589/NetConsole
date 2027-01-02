@@ -452,8 +452,7 @@ def install_persistent_fit_ap_resources_route(
                    "from_ns", "before_ns", "after_ns", "after_task_id", "limit"}
         if len(keys) != len(set(keys)) or set(keys) - allowed:
             raise HTTPException(400, "invalid AC resource History event scope", headers=_NO_STORE)
-        if (after_ns is None) != (after_task_id is None):
-            raise HTTPException(400, "complete AC resource History cursor required", headers=_NO_STORE)
+        start, before, after = _connection_history_window(from_ns, before_ns, after_ns, after_task_id)
 
         from netconsole.application.rail_transit.v2_persistent_ac_resources import verify_ac_resource_history_snapshot
         from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import read_observed_fit_ap_assignments
@@ -468,8 +467,6 @@ def install_persistent_fit_ap_resources_route(
 
         try:
             ac, address = map(_id, (ac_id, address_id))
-            start, before = _history_timestamp(from_ns), _history_timestamp(before_ns)
-            after = None if after_ns is None else (_history_timestamp(after_ns), _id(after_task_id))
             captures = {}
             address_conflicts = {}
             identities = {}
