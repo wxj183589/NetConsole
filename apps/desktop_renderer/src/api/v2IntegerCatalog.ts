@@ -9,6 +9,8 @@ export interface IntegerRuntimeReady {
   launch_id: string
   status: 'ready'
   profile?: 'persistent-readonly'
+  /** Explicit pinned site version returned by the split read-only product. Not a write capability. */
+  site_schema?: number
   /** Diagnostic for this bound launch. It confers no capability. */
   launch_fallback_reason?: 'PRIOR_LAUNCH_CLOSE_PROOF_MISSING'
   write_enabled?: boolean
