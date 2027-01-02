@@ -111,6 +111,17 @@ def test_protected_target_is_held_and_leaves_static_unchanged(enrolled_fit_ap):
     assert path.read_bytes() == before
 
 
+def test_legacy_fit_ap_target_refuses_split_static(tmp_path):
+    request = fit_ap.IntegerFitApRequest(8, SourceDeviceKey(1, 1, 10), SourceDeviceKey(1, 1, 20), 1, 2, 1, "PRIMARY")
+    split = foundation.initialize_fit_ap_split_test_site(tmp_path, request.site_id)
+    view = _ReadOnlySite(split, request.site_id, Event(), site_schema=foundation.FIT_AP_SPLIT_SITE_VERSION)
+    static = split / "static.sqlite3"
+    before = static.read_bytes()
+    with pytest.raises(PermissionError, match="independent FIT-AP target binding"):
+        fit_ap._read_current_fit_ap_address(view, request)
+    assert static.read_bytes() == before
+
+
 @pytest.mark.parametrize("case", [
     "wrong_parent", "wrong_binding", "wrong_controller_binding", "wrong_role", "wrong_shared_ip", "wrong_address",
 ])

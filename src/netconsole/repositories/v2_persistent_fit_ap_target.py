@@ -4,6 +4,7 @@ from contextlib import closing
 from dataclasses import dataclass
 
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id
+from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_SITE_VERSION
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
 
@@ -37,6 +38,8 @@ class IntegerFitApRequest:
 def _read_current_fit_ap_address(site: _ReadOnlySite, request: IntegerFitApRequest) -> str | None:
     if type(site) is not _ReadOnlySite or not site.active() or site.site_id != request.site_id:
         raise PermissionError("FIT-AP Static scope is not active for this site")
+    if site.site_schema == FIT_AP_SPLIT_SITE_VERSION:
+        raise PermissionError("Split Static requires an independent FIT-AP target binding")
     source_id, generation_id = request.target.source_id, request.target.generation_id
     # A single statement observes the parent, both bindings and the address in
     # the same Static snapshot. A historical binding must not admit a new run.
