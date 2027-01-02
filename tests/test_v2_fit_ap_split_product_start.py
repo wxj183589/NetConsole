@@ -201,6 +201,21 @@ def fixture_preview(*args, **kwargs):
         yield offer, selected, raw, op, data, target
 first.first_empty_preview = fixture_preview
 """
+    check_write_boundary = """
+    from netconsole.backend.v2_product_native_launch_prepare import stage_fixed_product_native_launch
+
+    def unexpected_approval(*args):
+        raise AssertionError('split site reached native launch approval')
+
+    try:
+        stage_fixed_product_native_launch(Path(sys.argv[1]), review=unexpected_approval, confirm=unexpected_approval)
+    except ValueError as exc:
+        if str(exc) != 'operator Catalog receipt has invalid canonical fields':
+            raise
+    else:
+        raise AssertionError('read-only split site staged a native writer launch')
+    first._event(sys.stdout, 'split-writer-launch-rejected')
+""" if read_fit_ap else ""
     first = setup + failure + """
 code = first.main()
 if code == 0:
@@ -211,8 +226,7 @@ if code == 0:
     with pin_persistent_windows_root(Path(sys.argv[2])) as pinned:
         first._event(sys.stdout, 'fixture-data-identity', root=str(pinned.canonical_root),
                      volume_id=pinned.volume_id, file_id=pinned.file_id)
-raise SystemExit(code)
-"""
+""" + check_write_boundary + "\nraise SystemExit(code)\n"
     steps = [{"command": "preview-first-empty-fit-ap-split", "display_name": "Synthetic split site", "data_parent": str(business)},
              {"command": "confirm-first-import", "preview_id": _PREVIEW_ID}]
     root = business / "NetConsoleData-v2"
@@ -237,8 +251,11 @@ raise SystemExit(code)
                 messages.append(event)
             names = [event["event"] for event in messages]
             if success:
-                assert names == ["preview", "created", "fixture-data-identity"], names
-                return messages[-1]
+                expected = ["preview", "created", "fixture-data-identity"]
+                if read_fit_ap:
+                    expected.append("split-writer-launch-rejected")
+                assert names == expected, names
+                return messages[2]
             if fail_before_publish:
                 assert names == ["preview", "failed"], names
             else:
@@ -282,6 +299,9 @@ raise SystemExit(code)
 
     record_check("first-ready", domains=list(domains.values()), site_id=1, site_schema=4,
                  ready_marker_sha256=receipt.ready_marker_sha256)
+    if read_fit_ap:
+        assert not list(selection.location.directory.glob("product-native-launch*"))
+        record_check("split-writer-launch-rejected", approval_reached=False, launch_proof_created=False)
     baseline = snapshot()
     create("repeat-create", success=False)
     assert snapshot() == baseline
@@ -323,6 +343,10 @@ raise SystemExit(managed.serve_from_parent(""")
             assert _call(event, "POST", "/api/v2/integer/syslog/reopen")[0] == 404
             if read_fit_ap:
                 suffix = f"?site_id=1&requested_launch_id={launch_id}"
+                collect = "/api/v2/integer/catalog/ac-fit-ap-resources/collect" + suffix + "&ac_id=1&address_id=1"
+                code, rejection = _call(event, "POST", collect)
+                assert (code, rejection) == (404, {"detail": "Not Found"})
+                record_check("split-ac-collection-unmounted", launch_id=launch_id, http_status=code)
                 path = "/api/v2/integer/catalog/acs/1/fit-aps"
                 with closing(HTTPConnection("127.0.0.1", event["port"], timeout=3)) as connection:
                     connection.request("GET", path + suffix)
