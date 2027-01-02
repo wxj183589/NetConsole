@@ -16,7 +16,7 @@ import pytest
 from netconsole.core.v2_integer_identity import decode_id
 from netconsole.storage.v2_catalog_operator_receipt import read_approved_catalog_receipt, read_fixed_catalog_selection
 from netconsole.storage.v2_operator_evidence_profile import _create_native_directory
-from netconsole.storage.v2_persistent_bootstrap import pin_selected_windows_directory
+from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root, pin_selected_windows_directory
 from netconsole.storage.v2_windows_capture_acl import _PrivateCaptureAcl
 from test_v2_device_replacement_publication_recovery import _CHILD, _TOKEN, _call
 from test_v2_product_quick_ping_native_control import control_temp  # noqa: F401
@@ -241,15 +241,16 @@ first.first_empty_preview = fixture_preview
     selection = read_fixed_catalog_selection(operator)
     receipt = read_approved_catalog_receipt(selection.location, expected_site_id=1, expected_site_schema=4)
     assert receipt.root == root and (selection.site_id, receipt.site_id, receipt.site_schema) == (1, 1, 4)
-    raw = marker.read_bytes()
-    ready_marker = json.loads(raw)
-    assert ready_marker["state"] == "READY" and ready_marker["site_schema"] == 4
-    assert decode_id(ready_marker["site_id"]) == 1
-    assert sha256(raw).hexdigest() == receipt.ready_marker_sha256
-    for field in ("root_volume_id", "root_file_id", "static_snapshot_sha256"):
-        assert ready_marker[field] == getattr(receipt, field)
-    with pin_selected_windows_directory(root) as pinned_root:
+    with pin_persistent_windows_root(root) as pinned_root:
+        assert pinned_root.canonical_root == receipt.root
         assert (pinned_root.volume_id, pinned_root.file_id) == (receipt.root_volume_id, receipt.root_file_id)
+        raw = marker.read_bytes()
+        ready_marker = json.loads(raw)
+        assert ready_marker["state"] == "READY" and ready_marker["site_schema"] == 4
+        assert decode_id(ready_marker["site_id"]) == 1
+        assert sha256(raw).hexdigest() == receipt.ready_marker_sha256
+        for field in ("root_volume_id", "root_file_id", "static_snapshot_sha256"):
+            assert ready_marker[field] == getattr(receipt, field)
     site = root / "1"
     domains = {f"{name}.sqlite3": name for name in ("static", "dynamic", "tasks", "history")}
     assert {path.name for path in site.glob("*.sqlite3")} == domains.keys()
