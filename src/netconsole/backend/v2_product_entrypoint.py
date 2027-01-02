@@ -88,6 +88,10 @@ def main() -> int:
     result = dispatch_v2_product_command()
     if result is not None:
         return result
+    if sys.argv[1:2] == ["--fit-replay-xlsx-worker"]:
+        from netconsole.backend.v2_fit_ap_replay_launcher import worker_main as run_fit_replay_worker
+
+        return run_fit_replay_worker(sys.argv[2:])
     if sys.argv[1:2] == ["--export-worker"]:
         from netconsole.backend.v2_product_export_worker import main as run_export_worker
 
