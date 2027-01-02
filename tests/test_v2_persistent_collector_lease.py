@@ -1786,6 +1786,10 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
     monkeypatch.setattr(source_profile, "_protected_profile", protected)
     monkeypatch.setattr(resident_plan, "_protected_profile", protected)
     monkeypatch.setattr(source_profile, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    # This Driver returns Paths, not Win32 HANDLEs. Keep proof creation and
+    # identity/readback checks real while emulating only the native byte write.
+    from netconsole.backend import v2_product_runtime_heartbeat as heartbeat_proof
+    monkeypatch.setattr(heartbeat_proof, "_write_marker_handle", lambda path, data: path.write_bytes(data))
     selection = ApprovedCatalogSelection(
         TrustedCatalogReceiptLocation(control, enrollment.approved_root_volume_id, "c"*32), enrollment.site_id,
         additive=mode == "additive",
