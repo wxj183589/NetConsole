@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -125,6 +126,118 @@ def test_typed_worktree_has_fixed_detached_checkout_and_guarded_reuse(tmp_path: 
     with pytest.raises(RuntimeError, match="preserve it"):
         manage(repo, args)
     assert (tree / "local-evidence").is_file()
+
+
+@pytest.mark.parametrize("category", ["development", "verification", "build"])
+def test_typed_without_candidate_preserves_record_bytes(tmp_path: Path, category: str) -> None:
+    workspace, repo = _make_repo(tmp_path)
+    base = task_worktree.git(repo, "rev-parse", "HEAD")
+    args = _args(repo, category=category, base=base)
+    manage(repo, args)
+    tree = workspace / "worktrees" / category / args.task
+    record = workspace / "reports" / "maintenance" / f"worktree-{args.task}.json"
+    expected = {"task": args.task, "owner": args.owner, "scope": args.scope,
+                "worktree": str(tree), "category": category, "base": base, "status": "ACTIVE"}
+    expected_bytes = json.dumps(expected, ensure_ascii=False, indent=2).replace("\n", os.linesep).encode("utf-8")
+    assert record.read_bytes() == expected_bytes
+    manage(repo, args)
+    assert record.read_bytes() == expected_bytes
+    assert task_worktree.git(tree, "rev-parse", "HEAD") == base
+
+
+def test_verification_candidate_checkout_and_exact_reuse(tmp_path: Path) -> None:
+    workspace, repo = _make_repo(tmp_path)
+    base = task_worktree.git(repo, "rev-parse", "HEAD")
+    candidate = _commit(repo, "candidate.txt", "candidate\n", "candidate")
+    args = _args(repo, category="verification", base=base, candidate=candidate)
+    manage(repo, args)
+    tree = workspace / "worktrees" / "verification" / args.task
+    record = workspace / "reports" / "maintenance" / f"worktree-{args.task}.json"
+    state = json.loads(record.read_text(encoding="utf-8"))
+    assert state["base"] == base
+    assert state["candidate"] == candidate
+    assert task_worktree.git(tree, "rev-parse", "HEAD") == candidate
+    assert task_worktree.git(tree, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+    before = record.read_bytes()
+    manage(repo, args)
+    assert record.read_bytes() == before
+
+
+@pytest.mark.parametrize("problem", ["owner", "scope", "base", "candidate", "status",
+                                     "extra", "head", "attached", "dirty", "ignored"])
+def test_verification_candidate_reuse_preserves_mismatches(tmp_path: Path, problem: str) -> None:
+    workspace, repo = _make_repo(tmp_path)
+    base = task_worktree.git(repo, "rev-parse", "HEAD")
+    candidate = _commit(repo, "candidate.txt", "candidate\n", "candidate")
+    args = _args(repo, category="verification", base=base, candidate=candidate)
+    manage(repo, args)
+    tree = workspace / "worktrees" / "verification" / args.task
+    record = workspace / "reports" / "maintenance" / f"worktree-{args.task}.json"
+    if problem in {"owner", "scope", "base", "candidate", "status", "extra"}:
+        state = json.loads(record.read_text(encoding="utf-8"))
+        state[problem] = "different"
+        _write(record, json.dumps(state))
+    elif problem == "head":
+        task_worktree.git(tree, "checkout", "--detach", base)
+    elif problem == "attached":
+        task_worktree.git(tree, "checkout", "-b", "unexpected")
+    elif problem == "ignored":
+        _write(repo / ".git" / "info" / "exclude", "ignored-evidence\n")
+        _write(tree / "ignored-evidence")
+    else:
+        _write(tree / "untracked-evidence")
+    before = record.read_bytes()
+    head = task_worktree.git(tree, "rev-parse", "HEAD")
+    with pytest.raises(RuntimeError, match="preserve it"):
+        manage(repo, args)
+    assert record.read_bytes() == before
+    assert task_worktree.git(tree, "rev-parse", "HEAD") == head
+    assert tree.is_dir()
+
+
+@pytest.mark.parametrize("problem", ["short", "ref", "missing", "tree", "tag", "unrelated",
+                                     "base-short", "base-missing", "development", "build", "legacy"])
+def test_candidate_validation_happens_before_reservation(tmp_path: Path, problem: str) -> None:
+    workspace, repo = _make_repo(tmp_path)
+    base = task_worktree.git(repo, "rev-parse", "HEAD")
+    candidate = _commit(repo, "candidate.txt", "candidate\n", "candidate")
+    category = "verification"
+    if problem == "short":
+        candidate = candidate[:12]
+    elif problem == "ref":
+        candidate = "main"
+    elif problem == "missing":
+        candidate = "0" * 40
+    elif problem == "tree":
+        candidate = task_worktree.git(repo, "rev-parse", "HEAD^{tree}")
+    elif problem == "tag":
+        task_worktree.git(repo, "tag", "-a", "candidate-tag", "-m", "tag")
+        candidate = task_worktree.git(repo, "rev-parse", "candidate-tag")
+    elif problem == "unrelated":
+        task_worktree.git(repo, "checkout", "--orphan", "unrelated")
+        candidate = _commit(repo, "unrelated.txt", "other\n", "other root")
+    elif problem == "base-short":
+        base = base[:12]
+    elif problem == "base-missing":
+        base = "0" * 40
+    else:
+        category = None if problem == "legacy" else problem
+    with pytest.raises(RuntimeError):
+        manage(repo, _args(repo, category=category, base=base, candidate=candidate))
+    assert not (workspace / "worktrees").exists()
+    assert not (workspace / "reports").exists()
+
+
+def test_candidate_refuses_unregistered_checkout(tmp_path: Path) -> None:
+    workspace, repo = _make_repo(tmp_path)
+    base = task_worktree.git(repo, "rev-parse", "HEAD")
+    tree = workspace / "worktrees" / "verification" / "demo-task"
+    tree.parent.mkdir(parents=True)
+    task_worktree.git(repo, "worktree", "add", "--detach", str(tree), base)
+    with pytest.raises(RuntimeError, match="preserve it"):
+        manage(repo, _args(repo, category="verification", base=base, candidate=base))
+    assert not (workspace / "reports").exists()
+    assert tree.is_dir()
 
 
 def test_typed_worktree_rejects_moved_base_and_aliased_category(tmp_path: Path) -> None:
