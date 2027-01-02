@@ -2,6 +2,8 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, expect, it, vi } from 'vitest'
 import AcFitApCatalog from './AcFitApCatalog.vue'
+import { getFitApManagementAddresses } from '../../api/v2FitApManagementAddresses'
+vi.mock('../../api/v2FitApManagementAddresses', () => ({ getFitApManagementAddresses: vi.fn() }))
 import { getFitApCatalogDetail, listFitApCatalog } from '../../api/v2FitApCatalog'
 vi.mock('../../api/v2FitApSubresources', () => ({ listFitApSubresources: vi.fn().mockRejectedValue(new Error('unavailable')) }))
 vi.mock('../../api/v2FitApCatalog', () => ({ getFitApCatalogDetail: vi.fn(), listFitApCatalog: vi.fn() }))
@@ -16,6 +18,7 @@ function render() {
 }
 beforeEach(() => {
   vi.resetAllMocks()
+  vi.mocked(getFitApManagementAddresses).mockResolvedValue({ site_id:8, ac_id:1, fit_ap_id:1, launch_id:scope.launchId, entity_kind:'FIT_AP', items:[] })
   vi.mocked(listFitApCatalog).mockResolvedValue({ site_id: 8, launch_id: scope.launchId, items: [ap], next_after_fit_ap_id: null })
 })
 it('opens AP by AC plus AP, never by ordinary device identity', async () => {
@@ -23,6 +26,8 @@ it('opens AP by AC plus AP, never by ordinary device identity', async () => {
   const wrapper = render(); await flushPromises()
   await wrapper.findAll('button').find(button => button.text() === ap.name)!.trigger('click'); await flushPromises()
   expect(getFitApCatalogDetail).toHaveBeenCalledWith(scope, '1', expect.any(AbortSignal))
+  expect(getFitApManagementAddresses).toHaveBeenCalledWith(scope, '1', expect.any(AbortSignal))
+  expect(wrapper.get('[data-testid="fit-ap-management-addresses"]').text()).toContain('尚未登记独立')
   expect(wrapper.get('[data-testid="fit-ap-entity-detail"]').text()).toContain('FIT_AP')
   expect(wrapper.text()).toContain('等待对应的类型化业务接口')
   wrapper.unmount()
