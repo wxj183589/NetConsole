@@ -160,8 +160,22 @@ def _commit_collection_transaction(
             site.closed.wait(min(0.025, remaining))
 
 
+def _require_collection_write_version(site: _ReadOnlySite, version: int) -> None:
+    if version == _SCHEMA_VERSION:
+        return
+    from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_SITE_VERSION
+    from netconsole.repositories.v2_integer_foundation import _scoped
+
+    if (version != FIT_AP_SPLIT_SITE_VERSION or site.site_schema != version
+            or site.directory != _scoped(site.directory.parent) / str(site.site_id)):
+        raise PermissionError("split collection writes require the canonical TEST site")
+
+
 @contextmanager
-def _tasks_transaction(site: _ReadOnlySite, *, wait_for_readers: bool = False) -> Iterator[sqlite3.Connection]:
+def _tasks_transaction(
+    site: _ReadOnlySite, *, wait_for_readers: bool = False, _expected_version: int = _SCHEMA_VERSION,
+) -> Iterator[sqlite3.Connection]:
+    _require_collection_write_version(site, _expected_version)
     with site.transaction_guard():
         _require_collection_domains(site, "tasks")
         path = site.directory / "tasks.sqlite3"
@@ -173,7 +187,7 @@ def _tasks_transaction(site: _ReadOnlySite, *, wait_for_readers: bool = False) -
             if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
                 raise ValueError("persistent collection Tasks requires DELETE rollback journal mode")
             if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
-                (site.site_id, "tasks", _SCHEMA_VERSION),
+                (site.site_id, "tasks", _expected_version),
             ]:
                 raise ValueError("persistent collection Tasks identity mismatch")
             db.execute("BEGIN IMMEDIATE")
@@ -190,8 +204,10 @@ def _tasks_transaction(site: _ReadOnlySite, *, wait_for_readers: bool = False) -
 @contextmanager
 def _tasks_history_transaction(
     site: _ReadOnlySite, *, include_dynamic: bool = False, wait_for_readers: bool = False,
+    _expected_version: int = _SCHEMA_VERSION,
 ) -> Iterator[sqlite3.Connection]:
     """Commit the shared Tasks/History terminal state as one SQLite unit."""
+    _require_collection_write_version(site, _expected_version)
     with site.transaction_guard():
         _require_collection_domains(site, "tasks", "history")
         tasks_path = site.directory / "tasks.sqlite3"
@@ -199,6 +215,8 @@ def _tasks_history_transaction(
         _no_live_journals(tasks_path)
         _no_live_journals(history_path)
         if include_dynamic:
+            if _expected_version != _SCHEMA_VERSION:
+                raise ValueError("split FIT-AP Dynamic publication is unavailable")
             _require_collection_domains(site, "dynamic")
             dynamic_path = site.directory / "dynamic.sqlite3"
             _no_live_journals(dynamic_path)
@@ -209,7 +227,7 @@ def _tasks_history_transaction(
             if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
                 raise ValueError("persistent collection Tasks requires DELETE rollback journal mode")
             if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
-                (site.site_id, "tasks", _SCHEMA_VERSION),
+                (site.site_id, "tasks", _expected_version),
             ]:
                 raise ValueError("persistent collection Tasks identity mismatch")
             db.execute("ATTACH DATABASE ? AS history_db", (history_path.as_uri() + "?mode=rw",))
@@ -217,17 +235,17 @@ def _tasks_history_transaction(
                 if db.execute("PRAGMA history_db.journal_mode").fetchone() != ("delete",):
                     raise ValueError("persistent collection History requires DELETE rollback journal mode")
                 if db.execute("SELECT site_id,domain,version FROM history_db.site_meta LIMIT 2").fetchall() != [
-                    (site.site_id, "history", _SCHEMA_VERSION),
+                    (site.site_id, "history", _expected_version),
                 ]:
                     raise ValueError("persistent collection History identity changed before commit")
                 _verify_collection_schema(db, "history", schema="history_db")
+                db.execute("PRAGMA history_db.synchronous=FULL")
                 if include_dynamic:
                     # Callers opt in while holding a verified Dynamic pin.
                     # Keep on-disk Tasks as the SQLite main database.
                     db.execute("ATTACH DATABASE ? AS dynamic_db", (dynamic_path.as_uri() + "?mode=rw",))
                     if db.execute("PRAGMA dynamic_db.journal_mode").fetchone() != ("delete",):
                         raise ValueError("persistent collection Dynamic requires DELETE rollback journal mode")
-                    db.execute("PRAGMA history_db.synchronous=FULL")
                     db.execute("PRAGMA dynamic_db.synchronous=FULL")
                 db.execute("BEGIN IMMEDIATE")
                 try:

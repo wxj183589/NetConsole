@@ -3075,7 +3075,11 @@ def _create_fit_ap_subjects_schema(db: sqlite3.Connection, domain: str) -> None:
     db.execute(f"CREATE INDEX {FIT_AP_SUBJECTS_TABLE}_by_ap ON {FIT_AP_SUBJECTS_TABLE}(ac_id, fit_ap_id, task_id)")
 
 
-def _verify_fit_ap_subjects_for_site_schema(db: sqlite3.Connection, domain: str, *, version: int) -> None:
+def _verify_fit_ap_subjects_for_site_schema(
+    db: sqlite3.Connection, domain: str, *, version: int, schema: str = "main",
+) -> None:
+    if schema != "main" and (schema, domain) != ("history_db", "history"):
+        raise ValueError("unsupported FIT-AP subject schema")
     if type(version) is not int:
         raise ValueError("unrecognized Catalog site schema")
     if version == _SCHEMA_VERSION:
@@ -3092,7 +3096,7 @@ def _verify_fit_ap_subjects_for_site_schema(db: sqlite3.Connection, domain: str,
     if domain == "tasks":
         names.append("sessions_task_session")
     query = (
-        "SELECT type,name,tbl_name,sql FROM main.sqlite_schema WHERE name IN ("
+        "SELECT type,name,tbl_name,sql FROM {schema}.sqlite_schema WHERE name IN ("
         + ",".join("?" for _ in names) + ") ORDER BY name"
     )
     with closing(sqlite3.connect(":memory:")) as expected:
@@ -3102,7 +3106,8 @@ def _verify_fit_ap_subjects_for_site_schema(db: sqlite3.Connection, domain: str,
         else:
             expected.execute("CREATE TABLE collection_history_index(task_id,session_id,raw_receipt_sha256)")
         _create_fit_ap_subjects_schema(expected, domain)
-        if db.execute(query, names).fetchall() != expected.execute(query, names).fetchall():
+        actual = db.execute(query.format(schema=schema), names).fetchall()
+        if actual != expected.execute(query.format(schema="main"), names).fetchall():
             raise ValueError(f"split FIT-AP {domain} subject schema mismatch")
 
 
