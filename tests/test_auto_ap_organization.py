@@ -97,6 +97,93 @@ def test_exact_mac_relation_is_persisted_and_idempotent(tmp_path: Path) -> None:
     assert readback[0]["switch_name"] == "S1"
 
 
+def test_interface_aliases_share_one_stable_physical_relation(tmp_path: Path) -> None:
+    database, _entity, switch, _other = _fixture(tmp_path)
+    with database.connect() as conn:
+        conn.execute(
+            "INSERT INTO device_lldp_neighbors(device_uuid,local_interface,neighbor_mac,chassis_id,"
+            "neighbor_device_uuid,collected_at,updated_at,neighbor_present) "
+            "VALUES ('switch-1','XGE1/0/1','0011-2233-4455','0011-2233-4455','ap-1',?,?,1)",
+            ("2026-12-10T00:01:00Z", "2026-12-10T00:01:00Z"),
+        )
+        conn.commit()
+
+    service = AutomaticApOrganizationService(database)
+    result = service.sync("hzl10", device_uuid=switch, complete_snapshot=True)
+
+    assert result.current_relations == 1
+    assert result.pending == 0
+    assert result.conflicts == 0
+    assert _history_count(database) == 1
+    assert _state(database)["interface_name"] == "Ten-GigabitEthernet1/0/1"
+
+
+def test_physical_relation_is_hidden_when_ap_identity_is_retired(tmp_path: Path) -> None:
+    database, _entity, switch, _other = _fixture(tmp_path)
+    service = AutomaticApOrganizationService(database)
+    service.sync("hzl10", device_uuid=switch, complete_snapshot=True)
+
+    with database.connect() as conn:
+        conn.execute("DELETE FROM ap_identity_entities WHERE entity_id='entity-1'")
+        conn.commit()
+
+    assert RailInfrastructureRepository(database).ap_physical_relations(
+        statuses={"current"}
+    ) == []
+
+
+def test_current_physical_relation_is_hidden_when_switch_is_missing(tmp_path: Path) -> None:
+    database, _entity, switch, _other = _fixture(tmp_path)
+    service = AutomaticApOrganizationService(database)
+    service.sync("hzl10", device_uuid=switch, complete_snapshot=True)
+
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE rail_infra_relation_state SET target_uid='missing-switch' "
+            "WHERE relation_type='ap_physical'"
+        )
+        conn.commit()
+
+    assert RailInfrastructureRepository(database).ap_physical_relations(
+        statuses={"current"}
+    ) == []
+
+
+def test_current_physical_relation_is_hidden_when_identity_is_unconfirmed(tmp_path: Path) -> None:
+    database, _entity, switch, _other = _fixture(tmp_path)
+    service = AutomaticApOrganizationService(database)
+    service.sync("hzl10", device_uuid=switch, complete_snapshot=True)
+
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE ap_identity_entities SET identity_status='ambiguous' WHERE entity_id='entity-1'"
+        )
+        conn.commit()
+
+    assert RailInfrastructureRepository(database).ap_physical_relations(
+        statuses={"current"}
+    ) == []
+
+
+def test_missing_lldp_local_interface_stays_pending(tmp_path: Path) -> None:
+    database, _entity, switch, _other = _fixture(tmp_path)
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE device_lldp_neighbors SET local_interface='' WHERE device_uuid=?",
+            (switch,),
+        )
+        conn.commit()
+
+    result = AutomaticApOrganizationService(database).sync(
+        "hzl10", device_uuid=switch, complete_snapshot=True
+    )
+
+    assert result.pending == 1
+    state = _state(database)
+    assert state["status"] == "pending"
+    assert state["conflict_reason"] == "LOCAL_INTERFACE_MISSING"
+
+
 def test_depot_lldp_is_included_in_physical_relation_scope(tmp_path: Path) -> None:
     database, _entity, _switch, other = _fixture(tmp_path)
     now = "2026-12-10T00:00:00Z"

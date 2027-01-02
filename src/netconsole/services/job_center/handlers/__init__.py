@@ -19,7 +19,6 @@ def builtin_handlers() -> dict[str, JobHandler]:
         site_jobs,
         system_maintenance_jobs,
         traffic_jobs,
-        wireless_scan_legacy_jobs,
     )
 
     registry: dict[str, JobHandler] = {}
@@ -38,7 +37,6 @@ def builtin_handlers() -> dict[str, JobHandler]:
         site_jobs.HANDLERS,
         system_maintenance_jobs.HANDLERS,
         traffic_jobs.HANDLERS,
-        wireless_scan_legacy_jobs.HANDLERS,
     ):
         duplicates = registry.keys() & handlers.keys()
         if duplicates:

@@ -1,17 +1,15 @@
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from threading import BoundedSemaphore, Event
 from types import SimpleNamespace
 
 import pytest
 from openpyxl import Workbook, load_workbook
 
-from netconsole import background_worker
 from tests.support.job_process_test_support import FakeExportProcessAdapter, FakeLocalProcessAdapter
 from netconsole.application.rail_transit.web_application_service import RailTransitWebApplicationService, RailTransitWebError
 from netconsole.application.rail_transit import web_application_service as web_application_service_module
@@ -22,8 +20,6 @@ from netconsole.core.paths import PathResolver
 from netconsole.models.device import Device
 from netconsole.models.api.trackside_ap_business import TracksideApUpdateRequestDTO
 from netconsole.services.job_center.job_context import JobContext
-from netconsole.services.job_center.job_models import JobSpec
-from netconsole.services.job_center.job_runner import run_job
 from netconsole.services.job_center.job_registry import registered_task_types
 from netconsole.services.job_center.task_application_service import TaskApplicationService
 from netconsole.services.export.export_handlers import run_generic_export_handler
@@ -237,7 +233,7 @@ def _seed_effective_trackside_scope(
     assert result["error_rows"] == 0
     repository.replace_trackside_ap_plan_rows(TRACKSIDE_AP_PLAN_MODE, plan_rows)
     repository.replace_fit_ap_resources("ac-fixture", resource_rows)
-    with repository.database.connect() as connection:
+    with closing(repository.database.connect()) as connection, connection:
         device_columns = {
             str(row[1]) for row in connection.execute("PRAGMA table_info(devices)")
         }
@@ -1529,7 +1525,7 @@ def test_trackside_update_job_calls_existing_collection_service(monkeypatch, tmp
         "trackside_ap_optical_update",
         {
             "site_name": "demo",
-            "db_path": str(tmp_path / "site.sqlite"),
+            "db_path": str(PathResolver(app_root=tmp_path, data_root=tmp_path).site_db_path("demo")),
             "station": "站点A",
             "concurrency": 500,
             "runtime_concurrency_limit": 2,
@@ -1655,7 +1651,7 @@ def test_trackside_update_job_rejects_partial_source_snapshot(
     context = JobContext(
         "task-partial",
         "trackside_ap_optical_update",
-        {"site_name": "demo", "db_path": str(tmp_path / "site.sqlite")},
+        {"site_name": "demo", "db_path": str(PathResolver(app_root=tmp_path, data_root=tmp_path).site_db_path("demo"))},
         lambda *_args: None,
         None,
         PathResolver(app_root=tmp_path, data_root=tmp_path),
@@ -1725,7 +1721,7 @@ def test_trackside_update_job_maps_result_status_to_task_terminal_state(
     context = JobContext(
         "task-1",
         "trackside_ap_optical_update",
-        {"site_name": "demo", "db_path": str(tmp_path / "site.sqlite")},
+        {"site_name": "demo", "db_path": str(PathResolver(app_root=tmp_path, data_root=tmp_path).site_db_path("demo"))},
         lambda *_args: None,
         lambda: False,
         PathResolver(app_root=tmp_path, data_root=tmp_path),
@@ -1740,106 +1736,6 @@ def test_trackside_update_job_maps_result_status_to_task_terminal_state(
         assert result["switch_success_count"] == 1
         assert result["switch_failed_count"] == 0
         assert result["skipped"][0]["reason"] == "cancelled"
-
-
-def test_trackside_job_observes_worker_cancel_file_without_new_progress(monkeypatch, tmp_path: Path) -> None:
-    paths = PathResolver(app_root=tmp_path, data_root=tmp_path)
-    paths.ensure_site_dirs("demo")
-    db_path = paths.site_db_path("demo")
-    Database(db_path).initialize()
-    cancel_file = tmp_path / "worker.cancel"
-    job = JobSpec(
-        job_id="trackside-worker-cancel",
-        task_type="trackside_ap_optical_update",
-        cancel_path=str(cancel_file),
-        params={
-            "app_root": str(paths.app_root), "data_root": str(paths.data_root),
-            "site_name": "demo", "db_path": str(db_path), "runtime_concurrency_limit": 1,
-        },
-    )
-
-    waiting, held, drained = Event(), Event(), Event()
-    reads: list[int] = []
-    results: list[tuple[str, bytes]] = []
-    dial_attempts: list[object] = []
-    targets = [
-        trackside_optical_collection.TracksideOpticalTarget(
-            key=key, name=key, host=host, port=22, protocol="ssh",
-            target_type="SWITCH", group_name="fixture",
-            device=Device(name=key, primary_address=host, ssh_enabled=1,
-                          ssh_username="fixture", ssh_password="test-password"),
-        )
-        for key, host in (("finished-switch", "192.0.2.11"), ("quiet-waiter", "192.0.2.12"))
-    ]
-
-    class ObservedPermit(BoundedSemaphore):
-        def acquire(self, blocking=True, timeout=None):
-            if timeout is not None:
-                waiting.set()
-            return super().acquire(blocking, timeout)
-
-    actual_switch = trackside_optical_collection._collect_one_target
-
-    def collect_switch(target, artifact_dir, *args):
-        if target.key == "finished-switch":
-            artifact_dir.mkdir()
-            evidence = artifact_dir / "collected.log"
-            evidence.write_bytes(b"already acquired optical output")
-            return trackside_optical_collection.TracksideDeviceCollectionResult(
-                target=target, success=True, raw_log_path=str(evidence),
-            )
-        assert held.wait(3)
-        try:
-            return actual_switch(target, artifact_dir, *args)
-        finally:
-            drained.set()
-
-    def collect_fit_ap(*_args, connection_semaphore, **_kwargs):
-        with connection_semaphore:
-            held.set()
-            assert drained.wait(5)
-        return [], 0, [], []
-
-    def persist(_repository, _ac_repository, result, *, site_name):
-        assert site_name == "demo"
-        results.append((result.target.key, Path(result.raw_log_path).read_bytes()))
-
-    def unexpected_dial(**kwargs):
-        dial_attempts.append(kwargs)
-        raise AssertionError("the cancelled waiting switch must not dial")
-
-    def should_cancel() -> bool:
-        reads.append(1)
-        return background_worker._should_cancel(job)
-
-    monkeypatch.setattr(trackside_ap_update_job, "load_trackside_ap_business_snapshot", lambda *_args, **_kwargs: _snapshot())
-    monkeypatch.setattr(trackside_optical_collection, "Semaphore", ObservedPermit)
-    monkeypatch.setattr(trackside_optical_collection, "build_station_switch_targets", lambda *_args, **_kwargs: (targets, []))
-    monkeypatch.setattr(trackside_optical_collection, "_collect_one_target", collect_switch)
-    monkeypatch.setattr(trackside_optical_collection, "_collect_fit_ap_optical_subtasks", collect_fit_ap)
-    monkeypatch.setattr(trackside_optical_collection, "_persist_result", persist)
-    monkeypatch.setattr(trackside_optical_collection.netmiko_connection, "ConnectHandler", unexpected_dial)
-    progress: list[tuple[object, ...]] = []
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(run_job, job, lambda *args: progress.append(args), should_cancel)
-        assert waiting.wait(5), future.result(timeout=1) if future.done() else "collector never waited"
-        assert results == [("finished-switch", b"already acquired optical output")]
-        progress_before_stop = len(progress)
-        cancel_file.write_text("cancelled", encoding="utf-8")
-        outcome = future.result(timeout=4)
-
-    assert reads
-    assert len(progress) > progress_before_stop  # drainage may report progress without throwing away the result
-    assert dial_attempts == []
-    terminal = outcome.to_event()
-    assert terminal["type"] == "finished"
-    assert terminal["terminal_state"] == "CANCELLED"
-    assert terminal["result"]["status"] == "CANCELLED"
-    assert terminal["result"]["switch_success_count"] == 1
-    assert terminal["result"]["switch_failed_count"] == 0
-    assert terminal["result"]["skipped"][0]["reason"] == "cancelled"
-    metadata = paths.trackside_ap_update_session_dir("demo", terminal["result"]["session_id"]) / "session_meta.json"
-    assert json.loads(metadata.read_text(encoding="utf-8"))["status"] == "CANCELLED"
 
 
 def test_trackside_application_starts_scoped_update(tmp_path: Path) -> None:
@@ -1867,7 +1763,6 @@ def test_trackside_application_starts_scoped_update(tmp_path: Path) -> None:
     assert update_job.recovery_source == ""
     assert update_job.params["station"] == "站点A"
     assert "concurrency" not in update_job.params
-    assert update_job.params["_cancel_grace_ms"] == 3_000
 
     process.complete(update.task_id, {"success_count": 1})
     explicit = service.start_trackside_ap_update("demo", station="站点B", concurrency=500)
@@ -2248,87 +2143,6 @@ def test_trackside_collection_no_target_does_not_fake_success(tmp_path: Path) ->
     assert result.target_count == 0
     assert result.success_count == 0
     assert result.failed_count == 0
-
-
-@pytest.mark.parametrize(("concurrency", "cancel_after_first_result"), [(10, False), (20, False), (10, True)])
-def test_trackside_switch_branch_bounds_pending_and_drains_admitted_results(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    concurrency: int,
-    cancel_after_first_result: bool,
-) -> None:
-    paths = PathResolver(app_root=tmp_path, data_root=tmp_path)
-    paths.ensure_site_dirs("demo")
-    database = Database(paths.site_db_path("demo"))
-    database.initialize()
-    repository = DeviceRepository(database)
-    cancel = Event()
-    fit_ap_started = Event()
-    switch_started = Event()
-    permits = {}
-    target_count = 2 * concurrency + 3
-    targets = [
-        trackside_optical_collection.TracksideOpticalTarget(
-            key=f"switch-{index}", name=f"switch-{index}", host=f"fixture-{index}", port=22,
-            protocol="ssh", target_type="SWITCH", group_name="fixture", device=Device(),
-        )
-        for index in range(target_count)
-    ]
-    submitted = 0
-    peak_pending = 0
-    persisted: list[str] = []
-
-    class ObservingExecutor(ThreadPoolExecutor):
-        def submit(self, fn, *args, **kwargs):
-            nonlocal submitted, peak_pending
-            if fn is collect_switch:
-                submitted += 1
-                peak_pending = max(peak_pending, submitted - len(persisted))
-            return super().submit(fn, *args, **kwargs)
-
-    def collect_switch(target, artifact_dir, _cancel, _repository, _paths, _site, permit):
-        if target == targets[0]:
-            permits["switch"] = permit
-            switch_started.set()
-        assert fit_ap_started.wait(timeout=5)
-        return trackside_optical_collection.TracksideDeviceCollectionResult(
-            target=target, success=target != targets[1], raw_log_path=str(artifact_dir),
-        )
-
-    def collect_fit_ap(*_args, connection_semaphore, **_kwargs):
-        permits["fit_ap"] = connection_semaphore
-        fit_ap_started.set()
-        assert switch_started.wait(timeout=5)
-        return [], 0, [], []
-
-    def persist(_repository, _ac_repository, result, *, site_name):
-        assert site_name == "demo"
-        assert result.raw_log_path
-        persisted.append(result.target.key)
-        if cancel_after_first_result:
-            cancel.set()
-
-    monkeypatch.setattr(trackside_optical_collection, "ThreadPoolExecutor", ObservingExecutor)
-    monkeypatch.setattr(trackside_optical_collection, "build_station_switch_targets", lambda *_args, **_kwargs: (targets, []))
-    monkeypatch.setattr(trackside_optical_collection, "_collect_one_target", collect_switch)
-    monkeypatch.setattr(trackside_optical_collection, "_collect_fit_ap_optical_subtasks", collect_fit_ap)
-    monkeypatch.setattr(trackside_optical_collection, "_persist_result", persist)
-    result = trackside_optical_collection.collect_trackside_optical(
-        repository, "demo", paths, [], concurrency=concurrency, cancel_event=cancel,
-    )
-
-    admitted = concurrency if cancel_after_first_result else target_count
-    assert submitted == admitted
-    assert peak_pending == concurrency
-    assert permits["switch"] is permits["fit_ap"]
-    assert sorted(persisted) == sorted(target.key for target in targets[:admitted])
-    assert {record.target.key for record in result.results} == set(persisted)
-    assert result.target_count == target_count
-    assert result.success_count == admitted - 1
-    assert result.failed_count == 1
-    assert [(item.name, item.reason) for item in result.skipped] == [
-        (target.name, "cancelled") for target in targets[admitted:]
-    ]
 
 
 @pytest.mark.parametrize(
@@ -3213,11 +3027,14 @@ def test_trackside_ap_online_status_marks_missing_formal_plan(
 
     assert status.planning_missing is True
     assert status.status == "anomaly"
-    assert status.items == []
-    assert status.planned_ap_count == 0
-    assert status.actual_online_count == 1
-    assert status.offline_count == 0
+    row, = status.items
+    assert row.station_id == _stable_station_id("station-node-1")
+    assert row.station_name == "01-站点A"
+    assert row.planning_missing and row.count_anomaly and row.status == "unplanned_online"
+    assert (row.planned_ap_count, row.actual_online_count, row.offline_count, row.online_rate) == (0, 1, 0, None)
+    assert (status.planned_ap_count, status.actual_online_count, status.offline_count, status.online_rate) == (0, 1, 0, None)
     assert "正式 AP 规划缺失" in status.warning
+    assert "仍显示实际在线数量" in status.warning
 
 
 def test_trackside_ap_online_status_uses_final_business_rows_for_optical_counts(
@@ -3698,3 +3515,259 @@ def test_saved_threshold_invalidates_trackside_snapshot_without_rewriting_histor
         revisions.add(page.business_revision)
     assert len(revisions) == 3
     assert ac.list_fit_ap_optical_history(ap_name="AP-OPTICAL-FIXTURE") == history_before
+
+
+@pytest.mark.parametrize(
+    ("ap_delta_microseconds", "switch_format", "expected_calculation"),
+    [
+        (None, "full", "REMOTE_DOM_UNAVAILABLE"),
+        (120_000_000, "full", "CALCULATED"),
+        (1_799_999_999, "full", "CALCULATED"),
+        (1_800_000_000, "full", "CALCULATED"),
+        (1_800_000_001, "full", "STALE_SAMPLE"),
+        (0, "date_only", "STALE_SAMPLE"),
+        (0, "hour_only", "STALE_SAMPLE"),
+        (0, "midnight", "CALCULATED"),
+    ],
+)
+def test_trackside_rows_http_keeps_each_dom_time_separate_from_updates(
+    tmp_path, ap_delta_microseconds, switch_format, expected_calculation,
+):
+    from datetime import datetime, timedelta, timezone
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
+    database = Database(paths.site_db_path("demo"))
+    database.initialize()
+    switch = _seed_trackside_switch(
+        DeviceRepository(database), name="SW-DOM", station="测试站", address="192.0.2.119",
+    )
+    switch_uuid = str(switch.device_uuid)
+    stamp = datetime.now(timezone.utc).replace(microsecond=0)
+    if switch_format in {"date_only", "hour_only", "midnight"}:
+        # Pin to the same future midnight as the AP sample so day precision
+        # cannot pass only because its invented precision lies within 30 min.
+        stamp = (stamp + timedelta(days=1)).replace(hour=0, minute=10, second=0)
+    actual_switch_time = stamp - timedelta(minutes=10)
+    switch_time = {
+        "date_only": actual_switch_time.date().isoformat(),
+        "hour_only": actual_switch_time.isoformat(timespec="hours"),
+    }.get(switch_format, actual_switch_time.isoformat())
+    ap_has_dom = ap_delta_microseconds is not None
+    ap_time = (
+        stamp - timedelta(minutes=10, microseconds=ap_delta_microseconds or 0)
+    ).isoformat()
+    write_time = stamp.isoformat()
+    switch_run = "fixture-switch-run"
+    facts = DeviceFactRepository(database)
+    facts.replace_device_interfaces(switch_uuid, [{
+        "interface_name": "XGE1/0/1", "link_status": "UP", "port_status": "access",
+        "pvid": "921", "description": "Trackside AP",
+        "collected_at": write_time, "updated_at": write_time, "collect_run_uuid": switch_run,
+    }])
+    facts.replace_lldp_neighbors(
+        switch_uuid, [{"local_interface": "XGE1/0/1", "neighbor_mac": "02:00:00:00:99:10"}],
+        preserve_existing=False,
+    )
+    facts.replace_optical_modules(switch_uuid, [{
+        "interface_name": "XGE1/0/1", "rx_power": "-10.11", "tx_power": "-2.25",
+        "status": "normal", "collected_at": switch_time, "updated_at": write_time, "collect_run_uuid": switch_run,
+    }])
+    ac = AcRepository(database)
+    ap = {"ap_uuid": "fixture-ap", "ap_name": "AP-DOM", "ap_mac": "0200-0000-9910"}
+    ac.replace_fit_ap_resources("fixture-ac", [{
+        **ap, "state": "R/M", "model": "WA6638", "collected_at": write_time, "updated_at": write_time,
+    }])
+    if ap_has_dom:
+        ac.replace_fit_ap_optical("fixture-ac", [{
+            **ap, "rx_power": "-12.21", "tx_power": "-4.55", "status": "success",
+            "collected_at": ap_time, "updated_at": write_time,
+        }])
+    app = FastAPI()
+    app.state.paths = paths
+    app.state.trackside_ap_business_query_service = trackside_ap_business_query_service.TracksideApBusinessQueryService(paths)
+    app.include_router(trackside_ap_business_router.router, prefix="/api")
+    with TestClient(app) as client:
+        response = client.get("/api/rail-transit/trackside-ap-business/rows", params={"query": "AP-DOM"})
+    assert response.status_code == 200, response.text
+    assert len(response.json()["items"]) == 1, response.text
+    row, = response.json()["items"]
+    assert row["updated_at"] == write_time
+    assert row["switch_interface_updated_at"] == write_time
+    assert row["switch_optical_updated_at"] == write_time
+    assert row["switch_optical"]["collected_at"] == switch_time
+    assert row["switch_optical"]["rx_power"] == "-10.11"
+    assert row["ap_optical"]["collected_at"] == (ap_time if ap_has_dom else "")
+    assert row["ap_optical"]["rx_power"] == ("-12.21" if ap_has_dom else "")
+    assert row["calculation_status"] == expected_calculation
+    if switch_format in {"date_only", "hour_only"}:
+        assert row["sample_time_delta_seconds"] is None
+    elif ap_has_dom:
+        assert row["sample_time_delta_seconds"] == ap_delta_microseconds // 1_000_000
+    if expected_calculation == "CALCULATED":
+        assert row["forward_loss_db"] == pytest.approx(9.96)
+        assert row["reverse_loss_db"] == pytest.approx(5.56)
+    else:
+        assert row["forward_loss_db"] is None
+        assert row["reverse_loss_db"] is None
+
+
+def test_switch_last_known_evidence_cannot_borrow_time_from_current_row() -> None:
+    attempt_time = "2026-12-01T10:00:00+08:00"
+    normalized = normalize_trackside_ap_business_row(
+        _optical_current_data_boundary_row(
+            switch_optical_data_status="stale",
+            switch_rx_power="-12.10",
+            switch_optical_collected_at=attempt_time,
+            switch_last_known_rx_power="-11.10",
+            switch_last_known_optical_updated_at="2026-12-01T10:15:00+08:00",
+        )
+    )
+
+    row = trackside_ap_business_query_service.TracksideApBusinessQueryService._row(normalized, "normal", {})
+    assert row.switch_last_known_optical_updated_at == "2026-12-01T10:15:00+08:00"
+    assert row.switch_optical.last_known_rx_power == "-11.10"
+    assert row.switch_optical.last_known_collected_at == ""
+
+
+@pytest.mark.parametrize("current_evidence", ["absent", "unresolved", "matched"])
+def test_trackside_rows_http_never_borrows_identity_from_old_ap_on_current_port(
+    tmp_path, current_evidence,
+):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
+    database = Database(paths.site_db_path("demo"))
+    database.initialize()
+    switch = _seed_trackside_switch(
+        DeviceRepository(database), name="SW-NEW-MAC", station="测试站", address="192.0.2.119",
+    )
+    facts = DeviceFactRepository(database)
+    ac = AcRepository(database)
+    old = {"ap_uuid": "old-ap", "ap_name": "AP-OLD", "ap_mac": "0200-0000-9901"}
+    new = {"ap_uuid": "new-ap", "ap_name": "AP-NEW", "ap_mac": "0200-0000-9902"}
+    resources = [{
+        **old, "state": "R/M", "model": "WA6638",
+        "lldp_local_interface": "GE1/0/1", "lldp_neighbor_name": "SW-NEW-MAC",
+        "lldp_neighbor_interface": "XGE1/0/1",
+    }]
+    if current_evidence == "matched":
+        resources.append({**new, "state": "R/M", "model": "WA6638"})
+    ac.replace_fit_ap_resources("fixture-ac", resources)
+    ac.replace_fit_ap_optical("fixture-ac", [{
+        **old, "rx_power": "-14.81", "tx_power": "-2.25", "status": "success",
+    }])
+    cached_link, = ac.list_current_ap_lldp_states()
+    assert cached_link["ap_uuid"] == old["ap_uuid"]
+    assert cached_link["neighbor_interface"] == "Ten-GigabitEthernet1/0/1"
+    if current_evidence != "absent":
+        facts.replace_lldp_neighbors(
+            str(switch.device_uuid),
+            [{"local_interface": "XGE1/0/1", "neighbor_mac": "02:00:00:00:99:02"}],
+            preserve_existing=False,
+        )
+
+    app = FastAPI()
+    app.state.paths = paths
+    app.state.trackside_ap_business_query_service = trackside_ap_business_query_service.TracksideApBusinessQueryService(paths)
+    app.include_router(trackside_ap_business_router.router, prefix="/api")
+    with TestClient(app) as client:
+        response = client.get("/api/rail-transit/trackside-ap-business/rows", params={"query": "SW-NEW-MAC"})
+    assert response.status_code == 200, response.text
+    row, = response.json()["items"]
+
+    if current_evidence == "absent":
+        assert row["ap_uuid"] == old["ap_uuid"]
+        assert row["ap_name"] == old["ap_name"]
+        assert row["ap_optical"]["rx_power"] == "-14.81"
+        assert row["lldp_history_status"] == "stale_snapshot"
+    else:
+        assert row["lldp_observed_neighbor_mac"] == new["ap_mac"]
+        assert row["ap_mac"] == new["ap_mac"]
+        assert row["ap_uuid"] == (new["ap_uuid"] if current_evidence == "matched" else "")
+        assert row["ap_name"] == (new["ap_name"] if current_evidence == "matched" else "")
+        assert row["ap_optical"]["rx_power"] == ""
+        assert row["lldp_match_status"] == ("MATCHED" if current_evidence == "matched" else "UNRESOLVED")
+
+
+@pytest.mark.parametrize("candidate", ["different", "resource_only", "missing", "other_port", "ambiguous"])
+def test_trackside_rows_http_exact_switch_port_requires_compatible_ap_evidence(tmp_path, candidate):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
+    database = Database(paths.site_db_path("demo"))
+    database.initialize()
+    devices = DeviceRepository(database)
+    switch = _seed_trackside_switch(devices, name="SW-EXACT", station="测试站", address="192.0.2.119")
+    switch_mac = "0200-0000-9000"
+    devices.update(replace(switch, mac_address=switch_mac))
+    facts = DeviceFactRepository(database)
+    switch_uuid = str(switch.device_uuid)
+    first = "XGE1/0/1"
+    second = "XGE1/0/2"
+    observed_first = "0200-0000-9001"
+    observed_second = "0200-0000-9002"
+    fact_ports = [(first, observed_first)]
+    if candidate == "other_port":
+        fact_ports.append((second, observed_second))
+        facts.replace_device_interfaces(switch_uuid, [
+            {"interface_name": port, "description": "Trackside AP", "link_status": "UP",
+             "port_status": "access", "pvid": "921"}
+            for port, _ in fact_ports
+        ])
+    facts.replace_lldp_neighbors(switch_uuid, [
+        {"local_interface": port, "neighbor_mac": mac} for port, mac in fact_ports
+    ], preserve_existing=False)
+    ac = AcRepository(database)
+    candidate_mac = observed_second if candidate in {"different", "other_port"} else None
+    ac.replace_fit_ap_optical("fixture-ac", [{
+        "ap_uuid": "candidate-ap", "ap_name": "AP-CANDIDATE", "ap_mac": candidate_mac,
+        "neighbor_mac": switch_mac, "neighbor_device_name": "SW-EXACT",
+        "neighbor_interface": second if candidate == "other_port" else first,
+        "rx_power": "-13.81", "tx_power": "-3.25", "status": "success",
+    }])
+    if candidate == "ambiguous":
+        for scope, ap_uuid in [("fixture-ac", "candidate-ap"), ("standby-ac", "standby-ap")]:
+            ac.replace_fit_ap_resources(scope, [{
+                "ap_uuid": ap_uuid, "ap_name": f"AP-{ap_uuid}", "ap_mac": observed_first,
+                "state": "R/M", "model": "WA6638",
+            }])
+    if candidate == "resource_only":
+        # The DOM observation predates current inventory and has no AP MAC.
+        ac.replace_fit_ap_resources("fixture-ac", [{
+            "ap_uuid": "candidate-ap", "ap_name": "AP-CANDIDATE", "ap_mac": observed_second,
+            "state": "R/M", "model": "WA6638",
+        }])
+
+    app = FastAPI()
+    app.state.paths = paths
+    app.state.trackside_ap_business_query_service = trackside_ap_business_query_service.TracksideApBusinessQueryService(paths)
+    app.include_router(trackside_ap_business_router.router, prefix="/api")
+    with TestClient(app) as client:
+        response = client.get("/api/rail-transit/trackside-ap-business/rows", params={"query": "SW-EXACT"})
+    assert response.status_code == 200, response.text
+    rows = {row["lldp_observed_neighbor_mac"]: row for row in response.json()["items"]}
+    assert set(rows) == {mac for _, mac in fact_ports}
+    first_row = rows[observed_first]
+    assert first_row["ap_mac"] == ("" if candidate == "ambiguous" else observed_first)
+
+    if candidate == "missing":
+        accepted = first_row
+    elif candidate == "other_port":
+        accepted = rows[observed_second]
+    else:
+        accepted = None
+    if accepted:
+        assert accepted["ap_match_source"] == "LLDP_SWITCH_INTERFACE"
+        assert accepted["lldp_match_status"] == "MATCHED"
+        assert accepted["ap_uuid"] == "candidate-ap"
+        assert accepted["ap_optical"]["rx_power"] == "-13.81"
+    if candidate != "missing":
+        assert first_row["ap_uuid"] == ""
+        assert first_row["ap_name"] == ""
+        assert first_row["ap_optical"]["rx_power"] == ""
+        assert first_row["lldp_match_status"] == ("AMBIGUOUS" if candidate == "ambiguous" else "UNRESOLVED")

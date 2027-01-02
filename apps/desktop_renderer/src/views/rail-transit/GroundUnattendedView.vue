@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import GroundArchiveOutcomeNotice from '../../components/ground-unattended/GroundArchiveOutcomeNotice.vue'
 import EngineeringContextPanel from '../../components/rail-transit/EngineeringContextPanel.vue'
-import { defineAsyncComponent, ref, watch, watchEffect } from 'vue'
+import { computed, defineAsyncComponent, ref, watch, watchEffect } from 'vue'
 import GroundSyslogDetail from './GroundSyslogDetail.vue'
 import { isFeatureVisible, isFeatureEnabled } from '../../features'
 import { GROUND_TAB_FEATURES } from './groundFeatures'
@@ -18,7 +19,23 @@ const SettingsPage = defineAsyncComponent(() => import('./SettingsPage.vue'))
 const props = defineProps<{ initialTab?: string }>()
 const groundContext = provideGroundContext()
 defineExpose(groundContext)
-const { Box, CopyDocument, Delete, Refresh, SwitchButton, VideoPause, VideoPlay, pauseGroundRun, resumeGroundRun, startGroundRun, GroundPingChart, NcFloatingWindow, t, groundDisplayNameSourceLabel, groundEventLabel, groundOperationStageLabel, groundRunModeLabel, groundSeverityLabel, groundStopTriggerLabel, groundSourceLabel, groundStatusLabel, groundTransitionContextLabel, activeTab, pageVisible, pageActivated, quickContextRevision, loading, action, status, profile, trains, positionRendererTiming, pingTargets, selectedDeepCollector, deepRecords, deepWindowOpen, deepRecordsLoading, deepCategory, deepKeyword, deepPaused, deepAutoRefresh, acMeshSummary, acMeshLinks, acMeshMrs, acMeshSnapshots, acMeshRawTail, acMeshLoading, acControllers, selectedAcControllerId, acControllersLoading, acControllersError, runs, selectedRunId, runHistoryDeleteLoading, pingSeries, selectedPingTarget, pingWindowOpen, pingSeriesLoading, pingIncrementalLoading, includeWarmup, pingRange, pingCustomRange, pingAutoRefresh, pingPaused, pingFollowLatest, pingInitialLoadSucceeded, pingBackendState, pingRequestId, pingErrorCode, selectedSyslogRecord, syslogDetailDrawer, selectedArchive, archiveDetailTab, selectedTrain, archiveDialog, trainDialog, openingSessionId, trainFilter, pingFilter, generalLoadIssues, pingIssue, loadIssueDescription, running, operationActive, visibleOperation, selectedRun, historicalRun, runHistoryDeleteBlocked, selectedPingHistorical, runScopedTab, archiveRecordCount, selectedTrainCollection, trainTableMaxHeight, pingTableMaxHeight, startBlockedReason, pingAvailability, pingEmptyDescription, pingLiveStats, locationStats, trainColumns, pingColumns, refreshAcMesh, dismissOperation, loadAll, runAction, submitStop, showPingSeries, openPingBackendLogs, togglePriority, syncInventory, updatePolicy, checkConfigs, confirmTargetPortChange, showTrain, showTrainPing, showTrainTimeline, openDeepSession, deleteSelectedRunHistory, downloadArchiveSummary, downloadArchiveZip, verifyArchive, endpoint, groundControlSourceLabel, endpointRadioTooltip, duration, metric, bytes, statusType, useFullPingRange, togglePingPaused, returnPingToLive, copyPingDiagnostics, handlePingDialogClosed, loadDeepRecords, toggleDeepPaused, handleDeepWindowClosed, copyDeepRecords } = groundContext
+const { Box, CopyDocument, Delete, Refresh, SwitchButton, VideoPause, VideoPlay, pauseGroundRun, resumeGroundRun, startGroundRun, GroundPingChart, NcFloatingWindow, t, groundDisplayNameSourceLabel, groundEventLabel, groundOperationStageLabel, groundRunModeLabel, groundSeverityLabel, groundStopTriggerLabel, groundSourceLabel, groundStatusLabel, groundTransitionContextLabel, activeTab, pageVisible, pageActivated, quickContextRevision, loading, action, status, profile, trains, positionRendererTiming, pingTargets, selectedDeepCollector, deepRecords, deepWindowOpen, deepRecordsLoading, deepCategory, deepKeyword, deepPaused, deepAutoRefresh, acMeshSummary, acMeshLinks, acMeshMrs, acMeshSnapshots, acMeshRawTail, acMeshLoading, acControllers, selectedAcControllerId, acControllersLoading, acControllersError, runs, selectedRunId, runHistoryDeleteLoading, pingSeries, selectedPingTarget, pingWindowOpen, pingSeriesLoading, pingIncrementalLoading, includeWarmup, pingRange, pingCustomRange, pingAutoRefresh, pingPaused, pingFollowLatest, pingInitialLoadSucceeded, pingBackendState, pingRequestId, pingErrorCode, selectedSyslogRecord, syslogDetailDrawer, selectedArchive, archiveDetailTab, selectedTrain, archiveDialog, trainDialog, openingSessionId, trainFilter, pingFilter, generalLoadIssues, pingIssue, loadIssueDescription, running, operationActive, visibleOperation, visibleScheduledArchiveIncident, selectedRun, historicalRun, runHistoryDeleteBlocked, selectedPingHistorical, runScopedTab, archiveRecordCount, selectedTrainCollection, trainTableMaxHeight, pingTableMaxHeight, startBlockedReason, pingAvailability, pingEmptyDescription, pingLiveStats, locationStats, trainColumns, pingColumns, refreshAcMesh, dismissOperation, loadAll, runAction, submitStop, showPingSeries, openPingBackendLogs, togglePriority, syncInventory, updatePolicy, checkConfigs, confirmTargetPortChange, showTrain, showTrainPing, showTrainTimeline, openDeepSession, deleteSelectedRunHistory, downloadArchiveSummary, downloadArchiveZip, verifyArchive, endpoint, groundControlSourceLabel, endpointRadioTooltip, duration, metric, bytes, statusType, useFullPingRange, togglePingPaused, returnPingToLive, copyPingDiagnostics, handlePingDialogClosed, loadDeepRecords, toggleDeepPaused, handleDeepWindowClosed, copyDeepRecords } = groundContext
+const additionalStopWarnings = computed(() => {
+  const operation = visibleOperation.value
+  const kind = operation?.archive_outcome?.kind
+  if (operation?.operation_state !== 'FAILED' || (kind !== 'RAW_INCOMPLETE' && kind !== 'PROJECTION_DEFERRED')) return []
+  const failures = operation.result_summary?.stop_failures
+  if (!Array.isArray(failures)) return []
+  const components = [
+    { component: 'ac_resident_poller', code: 'AC_POLLER_STOP_TIMEOUT', label: 'AC 常驻轮询未确认停止' },
+    { component: 'deep_collection', code: 'DEEP_COLLECTION_STOP_TIMEOUT', label: '深度采集未在停止预算内终结' },
+  ]
+  return components.filter(({ component, code }) => failures.some((failure: unknown) =>
+    !!failure && typeof failure === 'object'
+    && 'component' in failure && failure.component === component
+    && 'code' in failure && failure.code === code,
+  ))
+})
 if (props.initialTab === 'syslog') activeTab.value = 'syslog'
 const quickPingMrId = ref('')
 watch(quickContextRevision, () => { quickPingMrId.value = '' })
@@ -41,6 +58,7 @@ function openQuickPing(mrId: string) {
         <h1>{{ t('ground.live_title', '地面无人值守 · 实时采集') }}</h1>
       </div>
       <div class="heading-actions">
+        <RouterLink :to="{ name: 'ground-unattended', query: { tab: 'execution' } }">执行模式</RouterLink>
         <RouterLink v-if="tabVisible('archives') && tabEnabled('archives')" :to="{ name: 'ground-unattended-replay' }">{{ t('ground.replay_title', '归档回放') }}</RouterLink>
         <RouterLink v-if="isFeatureVisible('module.online_mr') && isFeatureEnabled('module.online_mr')" :to="{ name: 'online-mr-realtime' }">{{ t('ground.vehicle_mr_link', '车载 MR') }}</RouterLink>
         <el-button :icon="Refresh" circle :title="t('common.refresh', '刷新')" @click="loadAll()" />
@@ -65,7 +83,7 @@ function openQuickPing(mrId: string) {
     <section v-if="visibleOperation" class="operation-band" :class="`operation-${visibleOperation.operation_state.toLocaleLowerCase()}`">
       <div class="operation-heading">
         <div>
-          <b>{{ visibleOperation.operation_type === 'STOP_AND_ARCHIVE' ? '停止并归档' : '运行停止' }}</b>
+          <b>{{ visibleScheduledArchiveIncident ? '上次自动日终记录' : visibleOperation.operation_type === 'STOP_AND_ARCHIVE' ? '停止并归档' : '运行停止' }}</b>
           <span>{{ groundOperationStageLabel(visibleOperation.operation_stage) }}</span>
         </div>
         <div class="row-actions">
@@ -76,7 +94,15 @@ function openQuickPing(mrId: string) {
         </div>
       </div>
       <el-progress :percentage="visibleOperation.progress_percent" :status="visibleOperation.operation_state === 'FAILED' ? 'exception' : visibleOperation.operation_state === 'COMPLETED' ? 'success' : undefined" />
-      <p>{{ visibleOperation.message }}<span v-if="visibleOperation.failure_reason">：{{ visibleOperation.failure_reason }}</span></p>
+      <div v-if="additionalStopWarnings.length" data-testid="ground-additional-stop-warning" role="status">
+        <strong>{{ visibleScheduledArchiveIncident
+          ? '该次日终结束时，部分采集组件未确认安全停机'
+          : '运行已结束，但部分采集组件未确认安全停机' }}</strong>
+        <p>下方原文状态仅指 Syslog，不代表所有采集组件已停稳。</p>
+        <ul><li v-for="warning in additionalStopWarnings" :key="warning.code">{{ warning.label }}</li></ul>
+      </div>
+      <GroundArchiveOutcomeNotice v-if="visibleOperation.archive_outcome" :outcome="visibleOperation.archive_outcome" :run-id="visibleOperation.run_id" :historical-schedule="visibleScheduledArchiveIncident" />
+      <p v-else>{{ visibleOperation.message }}<span v-if="visibleOperation.failure_reason">：{{ visibleOperation.failure_reason }}</span></p>
       <details>
         <summary>{{ t('ground.operation_details', '操作详情') }}</summary>
         <small>触发原因 {{ visibleOperation.stop_reason || groundStopTriggerLabel(visibleOperation.stop_trigger) }} · 触发时间 {{ visibleOperation.triggered_at || visibleOperation.started_at }}</small>
@@ -178,7 +204,7 @@ function openQuickPing(mrId: string) {
     <NcFloatingWindow
       v-model="pingWindowOpen"
       :title="selectedPingTarget ? `${selectedPingTarget.train_no || selectedPingTarget.train_id} · ${selectedPingTarget.mr_name || selectedPingTarget.mr_position_code} · ${selectedPingTarget.target_ip}` : t('ground.v2.heartbeat_packet_chart', '心跳检测逐包曲线')"
-      :subtitle="selectedPingTarget ? `运行日期 ${selectedPingTarget.run_date || selectedRun?.run_date || '—'} · ${selectedPingHistorical ? '历史静态数据' : !pingInitialLoadSucceeded ? '首次查询未完成' : pingPaused ? '实时刷新已暂停' : '实时增量'} · ${groundStatusLabel(pingAvailability)}` : ''"
+      :subtitle="selectedPingTarget ? `运行日期 ${selectedPingTarget.run_date || selectedRun?.run_date || '—'} · ${selectedPingHistorical ? '历史静态数据' : !pingInitialLoadSucceeded ? '首次查询未完成' : pingPaused ? '实时刷新已暂停' : !pingAutoRefresh ? t('ground.heartbeat_auto_refresh_off', '自动刷新已关闭') : '实时增量'} · ${groundStatusLabel(pingAvailability)}` : ''"
       window-id="ground-ping-series"
       route-key="rail-ground-unattended"
       @close="handlePingDialogClosed"

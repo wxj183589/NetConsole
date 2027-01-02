@@ -1,0 +1,2466 @@
+{
+  "experiment": "E02_Ground_History_V2_HTTP",
+  "product_base": "1a7c3619e8ed4cfb2ce4037a7635602b2e2ae0e6",
+  "baseline_module_sha256": "ce86ce95bd2b30bacebce711fbff32862edac5090ced2981658927b66cc96cde",
+  "candidate_module_sha256": "ded06f6f3220851a9e8ed85087ce7ac9b566692f5bc939b811e20fd83ba0fbc8",
+  "arm_order": [
+    "old2",
+    "new2",
+    "old3",
+    "new3"
+  ],
+  "metrics_notes": "fresh isolated processes, 100 requests per state and window per arm; nearest-rank; wall from send to fully materialized ASGI HTTP response; CPU whole process; measured outside assertions; throughput sequential service rate; Linux ru_maxrss whole pytest process KiB; not physical cold/network/GUI",
+  "diagnostic_notes": "Separate single sample per state with exclusive sequential wall measurement outside service and inclusive query/phase times inside. SQL count is traced SELECTs after opening immutable connection and query_only PRAGMA, not fs I/O or lock latency.",
+  "runs": {
+    "old2": {
+      "db_unchanged": true,
+      "input_bytes": 552960,
+      "input_sha256": "86bfde7cc1a08c7c43ea5b3d6b7abbb2c36f695ef54e66beb0067bbe84d328d6",
+      "request_samples_per_window_and_cache_state": 100,
+      "rss_peak_process_kib_linux": 275432,
+      "runtime": {
+        "fastapi": "0.139.2",
+        "httpx": "0.28.1",
+        "machine": "x86_64",
+        "python": "3.13.5",
+        "sqlite": "3.46.1",
+        "system": "Linux"
+      },
+      "schema": 1,
+      "windows_hours": {
+        "24": {
+          "diagnostic": {
+            "hit": {
+              "http_ms": 8.9913,
+              "inclusive_ms": {
+                "_query_cache_get": 1.4443,
+                "query": 1.4632
+              },
+              "outside_service_ms": 7.5281,
+              "sql_statements": {}
+            },
+            "miss": {
+              "http_ms": 28.6991,
+              "inclusive_ms": {
+                "_events": 0.6003,
+                "_mesh_points": 1.1827,
+                "_ping_points_for_metrics": 16.9307,
+                "_query_cache_get": 0.0032,
+                "_query_cache_set": 1.545,
+                "_state_points": 1.4496,
+                "query": 22.2247
+              },
+              "outside_service_ms": 6.4744,
+              "sql_statements": {
+                "SELECT": 4
+              }
+            }
+          },
+          "hit": {
+            "cpu_ms": {
+              "p50": 8.001,
+              "p95": 9.827,
+              "p99": 10.742
+            },
+            "output_bytes": 124212,
+            "raw_sha256": "9dcc928b02a5606cfb538f7389292bdbbd23b5e8e333b5a4e38012334029aef7",
+            "requests_per_s": 122.28,
+            "wall_ms": {
+              "p50": 8.048,
+              "p95": 10.203,
+              "p99": 10.918
+            }
+          },
+          "miss": {
+            "cpu_ms": {
+              "p50": 26.51,
+              "p95": 30.887,
+              "p99": 32.204
+            },
+            "output_bytes": 124213,
+            "raw_sha256": "3fba01724e493bd23331bc4682f47cfbf9864f0bce485546880f666d63fdf1a6",
+            "requests_per_s": 33.51,
+            "wall_ms": {
+              "p50": 26.542,
+              "p95": 31.081,
+              "p99": 34.382
+            }
+          },
+          "semantics": {
+            "events": 97,
+            "nulls": 85,
+            "points": 332,
+            "sha256_excluding_only_cache_marker": "d62297f8a04fb36805ae5b76df2d54a107705b50d3eacb4bc701f7ef082e850f",
+            "states": {
+              "GAP": 38,
+              "OFFLINE": 39,
+              "ONLINE": 39,
+              "UNKNOWN": 42
+            }
+          }
+        },
+        "72": {
+          "diagnostic": {
+            "hit": {
+              "http_ms": 13.6527,
+              "inclusive_ms": {
+                "_query_cache_get": 2.4167,
+                "query": 2.4433
+              },
+              "outside_service_ms": 11.2094,
+              "sql_statements": {}
+            },
+            "miss": {
+              "http_ms": 81.9309,
+              "inclusive_ms": {
+                "_events": 1.8021,
+                "_mesh_points": 1.7333,
+                "_ping_points_for_metrics": 63.1516,
+                "_query_cache_get": 0.0029,
+                "_query_cache_set": 2.5775,
+                "_state_points": 2.319,
+                "query": 72.089
+              },
+              "outside_service_ms": 9.8418,
+              "sql_statements": {
+                "SELECT": 4
+              }
+            }
+          },
+          "hit": {
+            "cpu_ms": {
+              "p50": 12.915,
+              "p95": 17.08,
+              "p99": 30.614
+            },
+            "output_bytes": 194067,
+            "raw_sha256": "0e1aea3eff22f4af5272434905f1a6460feeca1bb4b9363e31bb41ac5fca5ad5",
+            "requests_per_s": 60.27,
+            "wall_ms": {
+              "p50": 12.942,
+              "p95": 17.103,
+              "p99": 32.128
+            }
+          },
+          "miss": {
+            "cpu_ms": {
+              "p50": 65.983,
+              "p95": 82.868,
+              "p99": 374.762
+            },
+            "output_bytes": 194068,
+            "raw_sha256": "cf8ed3bbc4af481958fab7e6120b1d057aa4ac93bd492d1ab0e41e93de61cd71",
+            "requests_per_s": 12.95,
+            "wall_ms": {
+              "p50": 66.01,
+              "p95": 84.509,
+              "p99": 374.8
+            }
+          },
+          "semantics": {
+            "events": 289,
+            "nulls": 76,
+            "points": 333,
+            "sha256_excluding_only_cache_marker": "0f5d6d324dc2e93f878b5a91b4feb3b5faf2d0a50fe8ddab9b6575f0e55c4061",
+            "states": {
+              "GAP": 36,
+              "OFFLINE": 52,
+              "ONLINE": 36,
+              "UNKNOWN": 36
+            }
+          }
+        }
+      }
+    },
+    "new2": {
+      "db_unchanged": true,
+      "input_bytes": 552960,
+      "input_sha256": "86bfde7cc1a08c7c43ea5b3d6b7abbb2c36f695ef54e66beb0067bbe84d328d6",
+      "request_samples_per_window_and_cache_state": 100,
+      "rss_peak_process_kib_linux": 287076,
+      "runtime": {
+        "fastapi": "0.139.2",
+        "httpx": "0.28.1",
+        "machine": "x86_64",
+        "python": "3.13.5",
+        "sqlite": "3.46.1",
+        "system": "Linux"
+      },
+      "schema": 1,
+      "windows_hours": {
+        "24": {
+          "diagnostic": {
+            "hit": {
+              "http_ms": 7.0948,
+              "inclusive_ms": {
+                "_query_cache_get": 1.4471,
+                "query": 1.4654
+              },
+              "outside_service_ms": 5.6294,
+              "sql_statements": {}
+            },
+            "miss": {
+              "http_ms": 14.968,
+              "inclusive_ms": {
+                "_events": 0.5258,
+                "_mesh_points": 0.8016,
+                "_ping_points_for_metrics": 5.1838,
+                "_query_cache_get": 0.0027,
+                "_query_cache_set": 1.3924,
+                "_state_points": 1.1764,
+                "query": 9.3283
+              },
+              "outside_service_ms": 5.6396,
+              "sql_statements": {
+                "SELECT": 4
+              }
+            }
+          },
+          "hit": {
+            "cpu_ms": {
+              "p50": 7.974,
+              "p95": 9.832,
+              "p99": 11.496
+            },
+            "output_bytes": 124212,
+            "raw_sha256": "9dcc928b02a5606cfb538f7389292bdbbd23b5e8e333b5a4e38012334029aef7",
+            "requests_per_s": 121.61,
+            "wall_ms": {
+              "p50": 8.001,
+              "p95": 9.863,
+              "p99": 13.252
+            }
+          },
+          "miss": {
+            "cpu_ms": {
+              "p50": 16.242,
+              "p95": 23.692,
+              "p99": 181.481
+            },
+            "output_bytes": 124213,
+            "raw_sha256": "3fba01724e493bd23331bc4682f47cfbf9864f0bce485546880f666d63fdf1a6",
+            "requests_per_s": 44.83,
+            "wall_ms": {
+              "p50": 16.286,
+              "p95": 23.721,
+              "p99": 181.604
+            }
+          },
+          "semantics": {
+            "events": 97,
+            "nulls": 85,
+            "points": 332,
+            "sha256_excluding_only_cache_marker": "d62297f8a04fb36805ae5b76df2d54a107705b50d3eacb4bc701f7ef082e850f",
+            "states": {
+              "GAP": 38,
+              "OFFLINE": 39,
+              "ONLINE": 39,
+              "UNKNOWN": 42
+            }
+          }
+        },
+        "72": {
+          "diagnostic": {
+            "hit": {
+              "http_ms": 15.5349,
+              "inclusive_ms": {
+                "_query_cache_get": 3.4178,
+                "query": 3.4813
+              },
+              "outside_service_ms": 12.0537,
+              "sql_statements": {}
+            },
+            "miss": {
+              "http_ms": 41.8022,
+              "inclusive_ms": {
+                "_events": 2.018,
+                "_mesh_points": 3.1286,
+                "_ping_points_for_metrics": 16.3201,
+                "_query_cache_get": 0.0041,
+                "_query_cache_set": 3.666,
+                "_state_points": 3.6425,
+                "query": 29.271
+              },
+              "outside_service_ms": 12.5312,
+              "sql_statements": {
+                "SELECT": 4
+              }
+            }
+          },
+          "hit": {
+            "cpu_ms": {
+              "p50": 12.015,
+              "p95": 15.467,
+              "p99": 21.69
+            },
+            "output_bytes": 194067,
+            "raw_sha256": "0e1aea3eff22f4af5272434905f1a6460feeca1bb4b9363e31bb41ac5fca5ad5",
+            "requests_per_s": 77.93,
+            "wall_ms": {
+              "p50": 12.047,
+              "p95": 16.373,
+              "p99": 21.723
+            }
+          },
+          "miss": {
+            "cpu_ms": {
+              "p50": 29.77,
+              "p95": 36.964,
+              "p99": 326.319
+            },
+            "output_bytes": 194068,
+            "raw_sha256": "cf8ed3bbc4af481958fab7e6120b1d057aa4ac93bd492d1ab0e41e93de61cd71",
+            "requests_per_s": 26.88,
+            "wall_ms": {
+              "p50": 29.825,
+              "p95": 37.007,
+              "p99": 327.175
+            }
+          },
+          "semantics": {
+            "events": 289,
+            "nulls": 76,
+            "points": 333,
+            "sha256_excluding_only_cache_marker": "0f5d6d324dc2e93f878b5a91b4feb3b5faf2d0a50fe8ddab9b6575f0e55c4061",
+            "states": {
+              "GAP": 36,
+              "OFFLINE": 52,
+              "ONLINE": 36,
+              "UNKNOWN": 36
+            }
+          }
+        }
+      }
+    },
+    "old3": {
+      "db_unchanged": true,
+      "input_bytes": 552960,
+      "input_sha256": "86bfde7cc1a08c7c43ea5b3d6b7abbb2c36f695ef54e66beb0067bbe84d328d6",
+      "request_samples_per_window_and_cache_state": 100,
+      "rss_peak_process_kib_linux": 275888,
+      "runtime": {
+        "fastapi": "0.139.2",
+        "httpx": "0.28.1",
+        "machine": "x86_64",
+        "python": "3.13.5",
+        "sqlite": "3.46.1",
+        "system": "Linux"
+      },
+      "schema": 1,
+      "windows_hours": {
+        "24": {
+          "diagnostic": {
+            "hit": {
+              "http_ms": 7.6661,
+              "inclusive_ms": {
+                "_query_cache_get": 1.4387,
+                "query": 1.4585
+              },
+              "outside_service_ms": 6.2076,
+              "sql_statements": {}
+            },
+            "miss": {
+              "http_ms": 24.8022,
+              "inclusive_ms": {
+                "_events": 0.5229,
+                "_mesh_points": 0.7847,
+                "_ping_points_for_metrics": 14.9179,
+                "_query_cache_get": 0.0034,
+                "_query_cache_set": 1.3997,
+                "_state_points": 1.1621,
+                "query": 19.208
+              },
+              "outside_service_ms": 5.5943,
+              "sql_statements": {
+                "SELECT": 4
+              }
+            }
+          },
+          "hit": {
+            "cpu_ms": {
+              "p50": 7.963,
+              "p95": 9.933,
+              "p99": 11.213
+            },
+            "output_bytes": 124212,
+            "raw_sha256": "9dcc928b02a5606cfb538f7389292bdbbd23b5e8e333b5a4e38012334029aef7",
+            "requests_per_s": 119.84,
+            "wall_ms": {
+              "p50": 8.007,
+              "p95": 9.954,
+              "p99": 11.221
+            }
+          },
+          "miss": {
+            "cpu_ms": {
+              "p50": 26.535,
+              "p95": 31.689,
+              "p99": 34.596
+            },
+            "output_bytes": 124213,
+            "raw_sha256": "3fba01724e493bd23331bc4682f47cfbf9864f0bce485546880f666d63fdf1a6",
+            "requests_per_s": 32.85,
+            "wall_ms": {
+              "p50": 26.576,
+              "p95": 31.724,
+              "p99": 34.61
+            }
+          },
+          "semantics": {
+            "events": 97,
+            "nulls": 85,
+            "points": 332,
+            "sha256_excluding_only_cache_marker": "d62297f8a04fb36805ae5b76df2d54a107705b50d3eacb4bc701f7ef082e850f",
+            "states": {
+              "GAP": 38,
+              "OFFLINE": 39,
+              "ONLINE": 39,
+              "UNKNOWN": 42
+            }
+          }
+        },
+        "72": {
+          "diagnostic": {
+            "hit": {
+              "http_ms": 12.0016,
+              "inclusive_ms": {
+                "_query_cache_get": 2.5422,
+                "query": 2.5647
+              },
+              "outside_service_ms": 9.4368,
+              "sql_statements": {}
+            },
+            "miss": {
+              "http_ms": 61.9126,
+              "inclusive_ms": {
+                "_events": 1.3844,
+                "_mesh_points": 1.4514,
+                "_ping_points_for_metrics": 45.3022,
+                "_query_cache_get": 0.0041,
+                "_query_cache_set": 2.3941,
+                "_state_points": 1.5825,
+                "query": 52.4575
+              },
+              "outside_service_ms": 9.4551,
+              "sql_statements": {
+                "SELECT": 4
+              }
+            }
+          },
+          "hit": {
+            "cpu_ms": {
+              "p50": 12.82,
+              "p95": 17.435,
+              "p99": 20.498
+            },
+            "output_bytes": 194067,
+            "raw_sha256": "0e1aea3eff22f4af5272434905f1a6460feeca1bb4b9363e31bb41ac5fca5ad5",
+            "requests_per_s": 60.87,
+            "wall_ms": {
+              "p50": 12.838,
+              "p95": 17.659,
+              "p99": 20.522
+            }
+          },
+          "miss": {
+            "cpu_ms": {
+              "p50": 66.458,
+              "p95": 81.528,
+              "p99": 391.896
+            },
+            "output_bytes": 194068,
+            "raw_sha256": "cf8ed3bbc4af481958fab7e6120b1d057aa4ac93bd492d1ab0e41e93de61cd71",
+            "requests_per_s": 12.97,
+            "wall_ms": {
+              "p50": 66.481,
+              "p95": 81.621,
+              "p99": 393.255
+            }
+          },
+          "semantics": {
+            "events": 289,
+            "nulls": 76,
+            "points": 333,
+            "sha256_excluding_only_cache_marker": "0f5d6d324dc2e93f878b5a91b4feb3b5faf2d0a50fe8ddab9b6575f0e55c4061",
+            "states": {
+              "GAP": 36,
+              "OFFLINE": 52,
+              "ONLINE": 36,
+              "UNKNOWN": 36
+            }
+          }
+        }
+      }
+    },
+    "new3": {
+      "db_unchanged": true,
+      "input_bytes": 552960,
+      "input_sha256": "86bfde7cc1a08c7c43ea5b3d6b7abbb2c36f695ef54e66beb0067bbe84d328d6",
+      "request_samples_per_window_and_cache_state": 100,
+      "rss_peak_process_kib_linux": 287100,
+      "runtime": {
+        "fastapi": "0.139.2",
+        "httpx": "0.28.1",
+        "machine": "x86_64",
+        "python": "3.13.5",
+        "sqlite": "3.46.1",
+        "system": "Linux"
+      },
+      "schema": 1,
+      "windows_hours": {
+        "24": {
+          "diagnostic": {
+            "hit": {
+              "http_ms": 7.2223,
+              "inclusive_ms": {
+                "_query_cache_get": 1.3902,
+                "query": 1.4085
+              },
+              "outside_service_ms": 5.8138,
+              "sql_statements": {}
+            },
+            "miss": {
+              "http_ms": 15.074,
+              "inclusive_ms": {
+                "_events": 0.4948,
+                "_mesh_points": 0.7958,
+                "_ping_points_for_metrics": 5.1289,
+                "_query_cache_get": 0.003,
+                "_query_cache_set": 1.3858,
+                "_state_points": 1.2123,
+                "query": 9.2815
+              },
+              "outside_service_ms": 5.7926,
+              "sql_statements": {
+                "SELECT": 4
+              }
+            }
+          },
+          "hit": {
+            "cpu_ms": {
+              "p50": 7.8,
+              "p95": 10.364,
+              "p99": 11.4
+            },
+            "output_bytes": 124212,
+            "raw_sha256": "9dcc928b02a5606cfb538f7389292bdbbd23b5e8e333b5a4e38012334029aef7",
+            "requests_per_s": 121.75,
+            "wall_ms": {
+              "p50": 7.848,
+              "p95": 10.398,
+              "p99": 11.434
+            }
+          },
+          "miss": {
+            "cpu_ms": {
+              "p50": 16.414,
+              "p95": 21.102,
+              "p99": 28.188
+            },
+            "output_bytes": 124213,
+            "raw_sha256": "3fba01724e493bd23331bc4682f47cfbf9864f0bce485546880f666d63fdf1a6",
+            "requests_per_s": 49.54,
+            "wall_ms": {
+              "p50": 16.463,
+              "p95": 21.141,
+              "p99": 28.246
+            }
+          },
+          "semantics": {
+            "events": 97,
+            "nulls": 85,
+            "points": 332,
+            "sha256_excluding_only_cache_marker": "d62297f8a04fb36805ae5b76df2d54a107705b50d3eacb4bc701f7ef082e850f",
+            "states": {
+              "GAP": 38,
+              "OFFLINE": 39,
+              "ONLINE": 39,
+              "UNKNOWN": 42
+            }
+          }
+        },
+        "72": {
+          "diagnostic": {
+            "hit": {
+              "http_ms": 12.8767,
+              "inclusive_ms": {
+                "_query_cache_get": 2.4865,
+                "query": 2.5132
+              },
+              "outside_service_ms": 10.3635,
+              "sql_statements": {}
+            },
+            "miss": {
+              "http_ms": 35.9153,
+              "inclusive_ms": {
+                "_events": 1.6382,
+                "_mesh_points": 1.5757,
+                "_ping_points_for_metrics": 16.0724,
+                "_query_cache_get": 0.0047,
+                "_query_cache_set": 2.6279,
+                "_state_points": 2.0094,
+                "query": 24.353
+              },
+              "outside_service_ms": 11.5624,
+              "sql_statements": {
+                "SELECT": 4
+              }
+            }
+          },
+          "hit": {
+            "cpu_ms": {
+              "p50": 11.669,
+              "p95": 14.515,
+              "p99": 16.319
+            },
+            "output_bytes": 194067,
+            "raw_sha256": "0e1aea3eff22f4af5272434905f1a6460feeca1bb4b9363e31bb41ac5fca5ad5",
+            "requests_per_s": 83.58,
+            "wall_ms": {
+              "p50": 11.715,
+              "p95": 14.59,
+              "p99": 16.353
+            }
+          },
+          "miss": {
+            "cpu_ms": {
+              "p50": 29.831,
+              "p95": 34.461,
+              "p99": 313.988
+            },
+            "output_bytes": 194068,
+            "raw_sha256": "cf8ed3bbc4af481958fab7e6120b1d057aa4ac93bd492d1ab0e41e93de61cd71",
+            "requests_per_s": 27.9,
+            "wall_ms": {
+              "p50": 29.879,
+              "p95": 34.507,
+              "p99": 313.622
+            }
+          },
+          "semantics": {
+            "events": 289,
+            "nulls": 76,
+            "points": 333,
+            "sha256_excluding_only_cache_marker": "0f5d6d324dc2e93f878b5a91b4feb3b5faf2d0a50fe8ddab9b6575f0e55c4061",
+            "states": {
+              "GAP": 36,
+              "OFFLINE": 52,
+              "ONLINE": 36,
+              "UNKNOWN": 36
+            }
+          }
+        }
+      }
+    }
+  },
+  "decision": "HOLD_DEFAULT: benchmark and evidence may integrate on main development branch; implementation kept in separate private proposal ref; no production or default activation",
+  "exploration_not_in_headline": {
+    "baseline-run": {
+      "db_unchanged": true,
+      "input_bytes": 552960,
+      "input_sha256": "86bfde7cc1a08c7c43ea5b3d6b7abbb2c36f695ef54e66beb0067bbe84d328d6",
+      "request_samples_per_window_and_cache_state": 100,
+      "rss_peak_process_kib_linux": 275904,
+      "runtime": {
+        "fastapi": "0.139.2",
+        "httpx": "0.28.1",
+        "machine": "x86_64",
+        "python": "3.13.5",
+        "sqlite": "3.46.1",
+        "system": "Linux"
+      },
+      "schema": 1,
+      "windows_hours": {
+        "24": {
+          "diagnostic": {
+            "hit": {
+              "http_ms": 14.6794,
+              "inclusive_ms": {
+                "_query_cache_get": 2.3128,
+                "query": 2.5086
+              },
+              "outside_service_ms": 12.1708,
+              "sql_statements": {}
+            },
+            "miss": {
+              "http_ms": 34.1088,
+              "inclusive_ms": {
+                "_events": 0.7836,
+                "_mesh_points": 1.2152,
+                "_ping_points_for_metrics": 19.0355,
+                "_query_cache_get": 0.0062,
+                "_query_cache_set": 1.6552,
+                "_state_points": 1.5681,
+                "query": 24.838
+              },
+              "outside_service_ms": 9.2708,
+              "sql_statements": {
+                "SELECT": 4
+              }
+            }
+          },
+          "hit": {
+            "cpu_ms": {
+              "p50": 11.712,
+              "p95": 17.218,
+              "p99": 26.928
+            },
+            "output_bytes": 124212,
+            "requests_per_s": 77.3,
+            "wall_ms": {
+              "p50": 11.755,
+              "p95": 19.833,
+              "p99": 28.614
+            }
+          },
+          "miss": {
+            "cpu_ms": {
+              "p50": 37.278,
+              "p95": 54.152,
+              "p99": 68.451
+            },
+            "output_bytes": 124213,
+            "requests_per_s": 23.01,
+            "wall_ms": {
+              "p50": 38.214,
+              "p95": 56.683,
+              "p99": 68.461
+            }
+          },
+          "semantics": {
+            "events": 97,
+            "nulls": 85,
+            "points": 332,
+            "sha256_excluding_only_cache_marker": "d62297f8a04fb36805ae5b76df2d54a107705b50d3eacb4bc701f7ef082e850f",
+            "states": {
+              "GAP": 38,
+              "OFFLINE": 39,
+              "ONLINE": 39,
+              "UNKNOWN": 42
+            }
+          }
+        },
+        "72": {
+          "diagnostic": {
+            "hit": {
+              "http_ms": 15.8606,
+              "inclusive_ms": {
+                "_query_cache_get": 3.2419,
+                "query": 3.2773
+              },
+              "outside_service_ms": 12.5833,
+              "sql_statements": {}
+            },
+            "miss": {
+              "http_ms": 78.4995,
+              "inclusive_ms": {
+                "_events": 1.6031,
+                "_mesh_points": 1.5213,
+                "_ping_points_for_metrics": 56.177,
+                "_query_cache_get": 0.0045,
+                "_query_cache_set": 3.6215,
+                "_state_points": 1.915,
+                "query": 65.2854
+              },
+              "outside_service_ms": 13.2141,
+              "sql_statements": {
+                "SELECT": 4
+              }
+            }
+          },
+          "hit": {
+            "cpu_ms": {
+              "p50": 18.294,
+              "p95": 25.67,
+              "p99": 31.736
+            },
+            "output_bytes": 194067,
+            "requests_per_s": 43.91,
+            "wall_ms": {
+              "p50": 18.773,
+              "p95": 31.813,
+              "p99": 42.335
+            }
+          },
+          "miss": {
+            "cpu_ms": {
+              "p50": 89.022,
+              "p95": 131.063,
+              "p99": 444.968
+            },
+            "output_bytes": 194068,
+            "requests_per_s": 9.33,
+            "wall_ms": {
+              "p50": 90.617,
+              "p95": 143.952,
+              "p99": 443.782
+            }
+          },
+          "semantics": {
+            "events": 289,
+            "nulls": 76,
+            "points": 333,
+            "sha256_excluding_only_cache_marker": "0f5d6d324dc2e93f878b5a91b4feb3b5faf2d0a50fe8ddab9b6575f0e55c4061",
+            "states": {
+              "GAP": 36,
+              "OFFLINE": 52,
+              "ONLINE": 36,
+              "UNKNOWN": 36
+            }
+          }
+        }
+      }
+    },
+    "candidate-run": {
+      "db_unchanged": true,
+      "input_bytes": 552960,
+      "input_sha256": "86bfde7cc1a08c7c43ea5b3d6b7abbb2c36f695ef54e66beb0067bbe84d328d6",
+      "request_samples_per_window_and_cache_state": 100,
+      "rss_peak_process_kib_linux": 272752,
+      "runtime": {
+        "fastapi": "0.139.2",
+        "httpx": "0.28.1",
+        "machine": "x86_64",
+        "python": "3.13.5",
+        "sqlite": "3.46.1",
+        "system": "Linux"
+      },
+      "schema": 1,
+      "windows_hours": {
+        "24": {
+          "diagnostic": {
+            "hit": {
+              "http_ms": 9.5694,
+              "inclusive_ms": {
+                "_query_cache_get": 2.4579,
+                "query": 2.488
+              },
+              "outside_service_ms": 7.0814,
+              "sql_statements": {}
+            },
+            "miss": {
+              "http_ms": 22.9826,
+              "inclusive_ms": {
+                "_events": 1.0521,
+                "_mesh_points": 1.3228,
+                "_ping_points_for_metrics": 9.0226,
+                "_query_cache_get": 0.0034,
+                "_query_cache_set": 2.4302,
+                "_state_points": 2.0604,
+                "query": 16.4494
+              },
+              "outside_service_ms": 6.5332,
+              "sql_statements": {
+                "SELECT": 4
+              }
+            }
+          },
+          "hit": {
+            "cpu_ms": {
+              "p50": 10.284,
+              "p95": 14.108,
+              "p99": 16.819
+            },
+            "output_bytes": 124212,
+            "requests_per_s": 92.91,
+            "wall_ms": {
+              "p50": 10.334,
+              "p95": 14.163,
+              "p99": 16.859
+            }
+          },
+          "miss": {
+            "cpu_ms": {
+              "p50": 20.495,
+              "p95": 28.31,
+              "p99": 41.77
+            },
+            "output_bytes": 124213,
+            "requests_per_s": 40.94,
+            "wall_ms": {
+              "p50": 20.506,
+              "p95": 28.368,
+              "p99": 42.184
+            }
+          },
+          "semantics": {
+            "events": 97,
+            "nulls": 85,
+            "points": 332,
+            "sha256_excluding_only_cache_marker": "d62297f8a04fb36805ae5b76df2d54a107705b50d3eacb4bc701f7ef082e850f",
+            "states": {
+              "GAP": 38,
+              "OFFLINE": 39,
+              "ONLINE": 39,
+              "UNKNOWN": 42
+            }
+          }
+        },
+        "72": {
+          "diagnostic": {
+            "hit": {
+              "http_ms": 20.7635,
+              "inclusive_ms": {
+                "_query_cache_get": 3.0203,
+                "query": 3.059
+              },
+              "outside_service_ms": 17.7045,
+              "sql_statements": {}
+            },
+            "miss": {
+              "http_ms": 38.9083,
+              "inclusive_ms": {
+                "_events": 1.5365,
+                "_mesh_points": 1.4538,
+                "_ping_points_for_metrics": 13.3015,
+                "_query_cache_get": 0.0044,
+                "_query_cache_set": 2.9006,
+                "_state_points": 1.7001,
+                "query": 21.2985
+              },
+              "outside_service_ms": 17.6097,
+              "sql_statements": {
+                "SELECT": 4
+              }
+            }
+          },
+          "hit": {
+            "cpu_ms": {
+              "p50": 19.025,
+              "p95": 29.435,
+              "p99": 33.336
+            },
+            "output_bytes": 194067,
+            "requests_per_s": 48.51,
+            "wall_ms": {
+              "p50": 19.066,
+              "p95": 29.511,
+              "p99": 33.345
+            }
+          },
+          "miss": {
+            "cpu_ms": {
+              "p50": 48.597,
+              "p95": 72.907,
+              "p99": 414.172
+            },
+            "output_bytes": 194068,
+            "requests_per_s": 17.16,
+            "wall_ms": {
+              "p50": 49.023,
+              "p95": 72.871,
+              "p99": 413.474
+            }
+          },
+          "semantics": {
+            "events": 289,
+            "nulls": 76,
+            "points": 333,
+            "sha256_excluding_only_cache_marker": "0f5d6d324dc2e93f878b5a91b4feb3b5faf2d0a50fe8ddab9b6575f0e55c4061",
+            "states": {
+              "GAP": 36,
+              "OFFLINE": 52,
+              "ONLINE": 36,
+              "UNKNOWN": 36
+            }
+          }
+        }
+      }
+    },
+    "old1": {
+      "db_unchanged": true,
+      "input_bytes": 552960,
+      "input_sha256": "86bfde7cc1a08c7c43ea5b3d6b7abbb2c36f695ef54e66beb0067bbe84d328d6",
+      "request_samples_per_window_and_cache_state": 100,
+      "rss_peak_process_kib_linux": 292932,
+      "runtime": {
+        "fastapi": "0.139.2",
+        "httpx": "0.28.1",
+        "machine": "x86_64",
+        "python": "3.13.5",
+        "sqlite": "3.46.1",
+        "system": "Linux"
+      },
+      "schema": 1,
+      "windows_hours": {
+        "24": {
+          "diagnostic": {
+            "hit": {
+              "http_ms": 8.8917,
+              "inclusive_ms": {
+                "_query_cache_get": 1.4749,
+                "query": 1.4975
+              },
+              "outside_service_ms": 7.3942,
+              "sql_statements": {}
+            },
+            "miss": {
+              "http_ms": 28.089,
+              "inclusive_ms": {
+                "_events": 0.6165,
+                "_mesh_points": 0.8869,
+                "_ping_points_for_metrics": 17.0341,
+                "_query_cache_get": 0.0039,
+                "_query_cache_set": 1.4572,
+                "_state_points": 1.3356,
+                "query": 21.7871
+              },
+              "outside_service_ms": 6.3018,
+              "sql_statements": {
+                "SELECT": 4
+              }
+            }
+          },
+          "hit": {
+            "cpu_ms": {
+              "p50": 8.57,
+              "p95": 10.333,
+              "p99": 14.272
+            },
+            "output_bytes": 124212,
+            "raw_sha256": "9dcc928b02a5606cfb538f7389292bdbbd23b5e8e333b5a4e38012334029aef7",
+            "requests_per_s": 112.61,
+            "wall_ms": {
+              "p50": 8.594,
+              "p95": 10.362,
+              "p99": 14.299
+            }
+          },
+          "miss": {
+            "cpu_ms": {
+              "p50": 27.718,
+              "p95": 35.226,
+              "p99": 44.549
+            },
+            "output_bytes": 124213,
+            "raw_sha256": "3fba01724e493bd23331bc4682f47cfbf9864f0bce485546880f666d63fdf1a6",
+            "requests_per_s": 31.63,
+            "wall_ms": {
+              "p50": 27.8,
+              "p95": 34.121,
+              "p99": 44.567
+            }
+          },
+          "semantics": {
+            "events": 97,
+            "nulls": 85,
+            "points": 332,
+            "sha256_excluding_only_cache_marker": "d62297f8a04fb36805ae5b76df2d54a107705b50d3eacb4bc701f7ef082e850f",
+            "states": {
+              "GAP": 38,
+              "OFFLINE": 39,
+              "ONLINE": 39,
+              "UNKNOWN": 42
+            }
+          }
+        },
+        "72": {
+          "diagnostic": {
+            "hit": {
+              "http_ms": 11.729,
+              "inclusive_ms": {
+                "_query_cache_get": 2.4301,
+                "query": 2.4521
+              },
+              "outside_service_ms": 9.2768,
+              "sql_statements": {}
+            },
+            "miss": {
+              "http_ms": 61.4099,
+              "inclusive_ms": {
+                "_events": 1.4258,
+                "_mesh_points": 1.4395,
+                "_ping_points_for_metrics": 45.2875,
+                "_query_cache_get": 0.0038,
+                "_query_cache_set": 2.5905,
+                "_state_points": 1.5738,
+                "query": 52.8095
+              },
+              "outside_service_ms": 8.6004,
+              "sql_statements": {
+                "SELECT": 4
+              }
+            }
+          },
+          "hit": {
+            "cpu_ms": {
+              "p50": 12.574,
+              "p95": 17.503,
+              "p99": 44.432
+            },
+            "output_bytes": 194067,
+            "raw_sha256": "0e1aea3eff22f4af5272434905f1a6460feeca1bb4b9363e31bb41ac5fca5ad5",
+            "requests_per_s": 61.07,
+            "wall_ms": {
+              "p50": 12.621,
+              "p95": 17.882,
+              "p99": 44.466
+            }
+          },
+          "miss": {
+            "cpu_ms": {
+              "p50": 63.778,
+              "p95": 74.89,
+              "p99": 357.337
+            },
+            "output_bytes": 194068,
+            "raw_sha256": "cf8ed3bbc4af481958fab7e6120b1d057aa4ac93bd492d1ab0e41e93de61cd71",
+            "requests_per_s": 13.49,
+            "wall_ms": {
+              "p50": 63.843,
+              "p95": 74.913,
+              "p99": 357.426
+            }
+          },
+          "semantics": {
+            "events": 289,
+            "nulls": 76,
+            "points": 333,
+            "sha256_excluding_only_cache_marker": "0f5d6d324dc2e93f878b5a91b4feb3b5faf2d0a50fe8ddab9b6575f0e55c4061",
+            "states": {
+              "GAP": 36,
+              "OFFLINE": 52,
+              "ONLINE": 36,
+              "UNKNOWN": 36
+            }
+          }
+        }
+      }
+    },
+    "new1": {
+      "db_unchanged": true,
+      "input_bytes": 552960,
+      "input_sha256": "86bfde7cc1a08c7c43ea5b3d6b7abbb2c36f695ef54e66beb0067bbe84d328d6",
+      "request_samples_per_window_and_cache_state": 100,
+      "rss_peak_process_kib_linux": 269328,
+      "runtime": {
+        "fastapi": "0.139.2",
+        "httpx": "0.28.1",
+        "machine": "x86_64",
+        "python": "3.13.5",
+        "sqlite": "3.46.1",
+        "system": "Linux"
+      },
+      "schema": 1,
+      "windows_hours": {
+        "24": {
+          "diagnostic": {
+            "hit": {
+              "http_ms": 7.1477,
+              "inclusive_ms": {
+                "_query_cache_get": 1.3978,
+                "query": 1.4147
+              },
+              "outside_service_ms": 5.7329,
+              "sql_statements": {}
+            },
+            "miss": {
+              "http_ms": 15.161,
+              "inclusive_ms": {
+                "_events": 0.5302,
+                "_mesh_points": 0.7811,
+                "_ping_points_for_metrics": 4.9688,
+                "_query_cache_get": 0.0032,
+                "_query_cache_set": 1.3947,
+                "_state_points": 1.1405,
+                "query": 9.0739
+              },
+              "outside_service_ms": 6.0872,
+              "sql_statements": {
+                "SELECT": 4
+              }
+            }
+          },
+          "hit": {
+            "cpu_ms": {
+              "p50": 8.493,
+              "p95": 11.989,
+              "p99": 14.06
+            },
+            "output_bytes": 124212,
+            "raw_sha256": "9dcc928b02a5606cfb538f7389292bdbbd23b5e8e333b5a4e38012334029aef7",
+            "requests_per_s": 111.67,
+            "wall_ms": {
+              "p50": 8.532,
+              "p95": 12.026,
+              "p99": 14.115
+            }
+          },
+          "miss": {
+            "cpu_ms": {
+              "p50": 16.982,
+              "p95": 24.643,
+              "p99": 31.347
+            },
+            "output_bytes": 124213,
+            "raw_sha256": "3fba01724e493bd23331bc4682f47cfbf9864f0bce485546880f666d63fdf1a6",
+            "requests_per_s": 47.15,
+            "wall_ms": {
+              "p50": 17.025,
+              "p95": 24.7,
+              "p99": 32.738
+            }
+          },
+          "semantics": {
+            "events": 97,
+            "nulls": 85,
+            "points": 332,
+            "sha256_excluding_only_cache_marker": "d62297f8a04fb36805ae5b76df2d54a107705b50d3eacb4bc701f7ef082e850f",
+            "states": {
+              "GAP": 38,
+              "OFFLINE": 39,
+              "ONLINE": 39,
+              "UNKNOWN": 42
+            }
+          }
+        },
+        "72": {
+          "diagnostic": {
+            "hit": {
+              "http_ms": 13.4718,
+              "inclusive_ms": {
+                "_query_cache_get": 2.9988,
+                "query": 3.122
+              },
+              "outside_service_ms": 10.3498,
+              "sql_statements": {}
+            },
+            "miss": {
+              "http_ms": 35.5613,
+              "inclusive_ms": {
+                "_events": 1.796,
+                "_mesh_points": 1.6738,
+                "_ping_points_for_metrics": 14.1373,
+                "_query_cache_get": 0.0045,
+                "_query_cache_set": 2.7229,
+                "_state_points": 1.9667,
+                "query": 22.7633
+              },
+              "outside_service_ms": 12.7981,
+              "sql_statements": {
+                "SELECT": 4
+              }
+            }
+          },
+          "hit": {
+            "cpu_ms": {
+              "p50": 11.96,
+              "p95": 15.148,
+              "p99": 15.929
+            },
+            "output_bytes": 194067,
+            "raw_sha256": "0e1aea3eff22f4af5272434905f1a6460feeca1bb4b9363e31bb41ac5fca5ad5",
+            "requests_per_s": 80.76,
+            "wall_ms": {
+              "p50": 12.005,
+              "p95": 15.276,
+              "p99": 15.955
+            }
+          },
+          "miss": {
+            "cpu_ms": {
+              "p50": 29.675,
+              "p95": 37.801,
+              "p99": 318.342
+            },
+            "output_bytes": 194068,
+            "raw_sha256": "cf8ed3bbc4af481958fab7e6120b1d057aa4ac93bd492d1ab0e41e93de61cd71",
+            "requests_per_s": 27.31,
+            "wall_ms": {
+              "p50": 29.607,
+              "p95": 37.827,
+              "p99": 318.269
+            }
+          },
+          "semantics": {
+            "events": 289,
+            "nulls": 76,
+            "points": 333,
+            "sha256_excluding_only_cache_marker": "0f5d6d324dc2e93f878b5a91b4feb3b5faf2d0a50fe8ddab9b6575f0e55c4061",
+            "states": {
+              "GAP": 36,
+              "OFFLINE": 52,
+              "ONLINE": 36,
+              "UNKNOWN": 36
+            }
+          }
+        }
+      }
+    }
+  },
+  "exploration_notes": "First explorations overlapped unrelated gate/setup or used pre-final helper; preserved for provenance, not pooled. Formal first pair labels start at 2. No samples discarded from any latency distribution.",
+  "balanced_loader_check": {
+    "old": {
+      "db_unchanged": true,
+      "input_bytes": 552960,
+      "input_sha256": "86bfde7cc1a08c7c43ea5b3d6b7abbb2c36f695ef54e66beb0067bbe84d328d6",
+      "request_samples_per_window_and_cache_state": 100,
+      "rss_peak_process_kib_linux": 275676,
+      "rss_pre_requests_highwater_kib_linux": 253532,
+      "runtime": {
+        "fastapi": "0.139.2",
+        "httpx": "0.28.1",
+        "machine": "x86_64",
+        "python": "3.13.5",
+        "sqlite": "3.46.1",
+        "system": "Linux"
+      },
+      "schema": 1,
+      "windows_hours": {
+        "24": {
+          "diagnostic": {
+            "hit": {
+              "http_ms": 9.374,
+              "inclusive_ms": {
+                "_query_cache_get": 1.4765,
+                "query": 1.4993
+              },
+              "outside_service_ms": 7.8748,
+              "sql_statements": {}
+            },
+            "miss": {
+              "http_ms": 42.8067,
+              "inclusive_ms": {
+                "_events": 3.2352,
+                "_mesh_points": 2.1813,
+                "_ping_points_for_metrics": 24.0687,
+                "_query_cache_get": 0.0046,
+                "_query_cache_set": 1.6991,
+                "_state_points": 3.1201,
+                "query": 35.6858
+              },
+              "outside_service_ms": 7.1209,
+              "sql_statements": {
+                "SELECT": 4
+              }
+            }
+          },
+          "hit": {
+            "cpu_ms": {
+              "p50": 8.07,
+              "p95": 10.435,
+              "p99": 12.737
+            },
+            "output_bytes": 124212,
+            "raw_sha256": "9dcc928b02a5606cfb538f7389292bdbbd23b5e8e333b5a4e38012334029aef7",
+            "requests_per_s": 117.69,
+            "wall_ms": {
+              "p50": 8.099,
+              "p95": 10.331,
+              "p99": 13.521
+            }
+          },
+          "miss": {
+            "cpu_ms": {
+              "p50": 27.033,
+              "p95": 33.91,
+              "p99": 62.199
+            },
+            "output_bytes": 124213,
+            "raw_sha256": "3fba01724e493bd23331bc4682f47cfbf9864f0bce485546880f666d63fdf1a6",
+            "requests_per_s": 32.16,
+            "wall_ms": {
+              "p50": 27.045,
+              "p95": 33.954,
+              "p99": 62.25
+            }
+          },
+          "semantics": {
+            "events": 97,
+            "nulls": 85,
+            "points": 332,
+            "sha256_excluding_only_cache_marker": "d62297f8a04fb36805ae5b76df2d54a107705b50d3eacb4bc701f7ef082e850f",
+            "states": {
+              "GAP": 38,
+              "OFFLINE": 39,
+              "ONLINE": 39,
+              "UNKNOWN": 42
+            }
+          }
+        },
+        "72": {
+          "diagnostic": {
+            "hit": {
+              "http_ms": 12.5794,
+              "inclusive_ms": {
+                "_query_cache_get": 2.4248,
+                "query": 2.4494
+              },
+              "outside_service_ms": 10.13,
+              "sql_statements": {}
+            },
+            "miss": {
+              "http_ms": 70.5449,
+              "inclusive_ms": {
+                "_events": 1.4914,
+                "_mesh_points": 1.5629,
+                "_ping_points_for_metrics": 52.7433,
+                "_query_cache_get": 0.0045,
+                "_query_cache_set": 2.7518,
+                "_state_points": 1.9474,
+                "query": 61.0404
+              },
+              "outside_service_ms": 9.5045,
+              "sql_statements": {
+                "SELECT": 4
+              }
+            }
+          },
+          "hit": {
+            "cpu_ms": {
+              "p50": 13.38,
+              "p95": 16.741,
+              "p99": 37.954
+            },
+            "output_bytes": 194067,
+            "raw_sha256": "0e1aea3eff22f4af5272434905f1a6460feeca1bb4b9363e31bb41ac5fca5ad5",
+            "requests_per_s": 58.14,
+            "wall_ms": {
+              "p50": 13.394,
+              "p95": 16.787,
+              "p99": 43.653
+            }
+          },
+          "miss": {
+            "cpu_ms": {
+              "p50": 69.798,
+              "p95": 89.449,
+              "p99": 386.053
+            },
+            "output_bytes": 194068,
+            "raw_sha256": "cf8ed3bbc4af481958fab7e6120b1d057aa4ac93bd492d1ab0e41e93de61cd71",
+            "requests_per_s": 12.4,
+            "wall_ms": {
+              "p50": 69.821,
+              "p95": 89.492,
+              "p99": 385.411
+            }
+          },
+          "semantics": {
+            "events": 289,
+            "nulls": 76,
+            "points": 333,
+            "sha256_excluding_only_cache_marker": "0f5d6d324dc2e93f878b5a91b4feb3b5faf2d0a50fe8ddab9b6575f0e55c4061",
+            "states": {
+              "GAP": 36,
+              "OFFLINE": 52,
+              "ONLINE": 36,
+              "UNKNOWN": 36
+            }
+          }
+        }
+      }
+    },
+    "new": {
+      "db_unchanged": true,
+      "input_bytes": 552960,
+      "input_sha256": "86bfde7cc1a08c7c43ea5b3d6b7abbb2c36f695ef54e66beb0067bbe84d328d6",
+      "request_samples_per_window_and_cache_state": 100,
+      "rss_peak_process_kib_linux": 269712,
+      "rss_pre_requests_highwater_kib_linux": 253456,
+      "runtime": {
+        "fastapi": "0.139.2",
+        "httpx": "0.28.1",
+        "machine": "x86_64",
+        "python": "3.13.5",
+        "sqlite": "3.46.1",
+        "system": "Linux"
+      },
+      "schema": 1,
+      "windows_hours": {
+        "24": {
+          "diagnostic": {
+            "hit": {
+              "http_ms": 7.1856,
+              "inclusive_ms": {
+                "_query_cache_get": 1.3921,
+                "query": 1.4121
+              },
+              "outside_service_ms": 5.7735,
+              "sql_statements": {}
+            },
+            "miss": {
+              "http_ms": 17.5083,
+              "inclusive_ms": {
+                "_events": 0.6683,
+                "_mesh_points": 0.9346,
+                "_ping_points_for_metrics": 5.7756,
+                "_query_cache_get": 0.0036,
+                "_query_cache_set": 1.3304,
+                "_state_points": 2.0622,
+                "query": 11.0316
+              },
+              "outside_service_ms": 6.4767,
+              "sql_statements": {
+                "SELECT": 4
+              }
+            }
+          },
+          "hit": {
+            "cpu_ms": {
+              "p50": 8.56,
+              "p95": 14.266,
+              "p99": 17.287
+            },
+            "output_bytes": 124212,
+            "raw_sha256": "9dcc928b02a5606cfb538f7389292bdbbd23b5e8e333b5a4e38012334029aef7",
+            "requests_per_s": 104.62,
+            "wall_ms": {
+              "p50": 8.586,
+              "p95": 14.468,
+              "p99": 17.326
+            }
+          },
+          "miss": {
+            "cpu_ms": {
+              "p50": 17.689,
+              "p95": 28.81,
+              "p99": 41.814
+            },
+            "output_bytes": 124213,
+            "raw_sha256": "3fba01724e493bd23331bc4682f47cfbf9864f0bce485546880f666d63fdf1a6",
+            "requests_per_s": 43.28,
+            "wall_ms": {
+              "p50": 17.723,
+              "p95": 29.076,
+              "p99": 41.895
+            }
+          },
+          "semantics": {
+            "events": 97,
+            "nulls": 85,
+            "points": 332,
+            "sha256_excluding_only_cache_marker": "d62297f8a04fb36805ae5b76df2d54a107705b50d3eacb4bc701f7ef082e850f",
+            "states": {
+              "GAP": 38,
+              "OFFLINE": 39,
+              "ONLINE": 39,
+              "UNKNOWN": 42
+            }
+          }
+        },
+        "72": {
+          "diagnostic": {
+            "hit": {
+              "http_ms": 11.2565,
+              "inclusive_ms": {
+                "_query_cache_get": 2.3184,
+                "query": 2.3417
+              },
+              "outside_service_ms": 8.9149,
+              "sql_statements": {}
+            },
+            "miss": {
+              "http_ms": 30.19,
+              "inclusive_ms": {
+                "_events": 1.4298,
+                "_mesh_points": 1.446,
+                "_ping_points_for_metrics": 13.8263,
+                "_query_cache_get": 0.0033,
+                "_query_cache_set": 2.4506,
+                "_state_points": 1.6465,
+                "query": 21.1417
+              },
+              "outside_service_ms": 9.0483,
+              "sql_statements": {
+                "SELECT": 4
+              }
+            }
+          },
+          "hit": {
+            "cpu_ms": {
+              "p50": 12.181,
+              "p95": 15.854,
+              "p99": 17.303
+            },
+            "output_bytes": 194067,
+            "raw_sha256": "0e1aea3eff22f4af5272434905f1a6460feeca1bb4b9363e31bb41ac5fca5ad5",
+            "requests_per_s": 78.21,
+            "wall_ms": {
+              "p50": 12.215,
+              "p95": 15.879,
+              "p99": 17.331
+            }
+          },
+          "miss": {
+            "cpu_ms": {
+              "p50": 31.045,
+              "p95": 40.084,
+              "p99": 320.785
+            },
+            "output_bytes": 194068,
+            "raw_sha256": "cf8ed3bbc4af481958fab7e6120b1d057aa4ac93bd492d1ab0e41e93de61cd71",
+            "requests_per_s": 26.41,
+            "wall_ms": {
+              "p50": 31.069,
+              "p95": 40.151,
+              "p99": 320.596
+            }
+          },
+          "semantics": {
+            "events": 289,
+            "nulls": 76,
+            "points": 333,
+            "sha256_excluding_only_cache_marker": "0f5d6d324dc2e93f878b5a91b4feb3b5faf2d0a50fe8ddab9b6575f0e55c4061",
+            "states": {
+              "GAP": 36,
+              "OFFLINE": 52,
+              "ONLINE": 36,
+              "UNKNOWN": 36
+            }
+          }
+        }
+      }
+    }
+  },
+  "balanced_loader_notes": "Same typed pytest module-finder plugin in both fresh-process arms; file selected by arm, base/candidate SHA above. Existing registered history fixture owns seed transaction. Same real route, 100/cache state/window, no GC instrumentation in this pair. RSS pre_requests is high-water immediately after app creation; not a point-in-time sample.",
+  "extra_gc_diagnostic": {
+    "new": {
+      "benchmark": {
+        "db_unchanged": true,
+        "input_bytes": 552960,
+        "input_sha256": "86bfde7cc1a08c7c43ea5b3d6b7abbb2c36f695ef54e66beb0067bbe84d328d6",
+        "request_samples_per_window_and_cache_state": 100,
+        "rss_peak_process_kib_linux": 273184,
+        "runtime": {
+          "fastapi": "0.139.2",
+          "httpx": "0.28.1",
+          "machine": "x86_64",
+          "python": "3.13.5",
+          "sqlite": "3.46.1",
+          "system": "Linux"
+        },
+        "schema": 1,
+        "windows_hours": {
+          "24": {
+            "diagnostic": {
+              "hit": {
+                "http_ms": 7.7804,
+                "inclusive_ms": {
+                  "_query_cache_get": 1.4449,
+                  "query": 1.4637
+                },
+                "outside_service_ms": 6.3167,
+                "sql_statements": {}
+              },
+              "miss": {
+                "http_ms": 16.0796,
+                "inclusive_ms": {
+                  "_events": 0.5701,
+                  "_mesh_points": 0.7882,
+                  "_ping_points_for_metrics": 5.4365,
+                  "_query_cache_get": 0.004,
+                  "_query_cache_set": 1.4344,
+                  "_state_points": 1.1527,
+                  "query": 9.6747
+                },
+                "outside_service_ms": 6.4048,
+                "sql_statements": {
+                  "SELECT": 4
+                }
+              }
+            },
+            "hit": {
+              "cpu_ms": {
+                "p50": 8.899,
+                "p95": 11.908,
+                "p99": 14.925
+              },
+              "output_bytes": 124212,
+              "raw_sha256": "9dcc928b02a5606cfb538f7389292bdbbd23b5e8e333b5a4e38012334029aef7",
+              "requests_per_s": 106.81,
+              "wall_ms": {
+                "p50": 8.935,
+                "p95": 11.934,
+                "p99": 15.008
+              }
+            },
+            "miss": {
+              "cpu_ms": {
+                "p50": 17.678,
+                "p95": 22.286,
+                "p99": 68.736
+              },
+              "output_bytes": 124213,
+              "raw_sha256": "3fba01724e493bd23331bc4682f47cfbf9864f0bce485546880f666d63fdf1a6",
+              "requests_per_s": 45.95,
+              "wall_ms": {
+                "p50": 17.72,
+                "p95": 22.335,
+                "p99": 69.838
+              }
+            },
+            "semantics": {
+              "events": 97,
+              "nulls": 85,
+              "points": 332,
+              "sha256_excluding_only_cache_marker": "d62297f8a04fb36805ae5b76df2d54a107705b50d3eacb4bc701f7ef082e850f",
+              "states": {
+                "GAP": 38,
+                "OFFLINE": 39,
+                "ONLINE": 39,
+                "UNKNOWN": 42
+              }
+            }
+          },
+          "72": {
+            "diagnostic": {
+              "hit": {
+                "http_ms": 14.6912,
+                "inclusive_ms": {
+                  "_query_cache_get": 4.5587,
+                  "query": 4.5939
+                },
+                "outside_service_ms": 10.0973,
+                "sql_statements": {}
+              },
+              "miss": {
+                "http_ms": 36.5454,
+                "inclusive_ms": {
+                  "_events": 1.5179,
+                  "_mesh_points": 1.4533,
+                  "_ping_points_for_metrics": 18.0749,
+                  "_query_cache_get": 0.0067,
+                  "_query_cache_set": 2.562,
+                  "_state_points": 1.747,
+                  "query": 25.8273
+                },
+                "outside_service_ms": 10.7181,
+                "sql_statements": {
+                  "SELECT": 4
+                }
+              }
+            },
+            "hit": {
+              "cpu_ms": {
+                "p50": 12.71,
+                "p95": 15.717,
+                "p99": 18.287
+              },
+              "output_bytes": 194067,
+              "raw_sha256": "0e1aea3eff22f4af5272434905f1a6460feeca1bb4b9363e31bb41ac5fca5ad5",
+              "requests_per_s": 61.59,
+              "wall_ms": {
+                "p50": 12.754,
+                "p95": 15.752,
+                "p99": 20.31
+              }
+            },
+            "miss": {
+              "cpu_ms": {
+                "p50": 31.018,
+                "p95": 36.537,
+                "p99": 39.902
+              },
+              "output_bytes": 194068,
+              "raw_sha256": "cf8ed3bbc4af481958fab7e6120b1d057aa4ac93bd492d1ab0e41e93de61cd71",
+              "requests_per_s": 28.98,
+              "wall_ms": {
+                "p50": 31.128,
+                "p95": 36.564,
+                "p99": 39.914
+              }
+            },
+            "semantics": {
+              "events": 289,
+              "nulls": 76,
+              "points": 333,
+              "sha256_excluding_only_cache_marker": "0f5d6d324dc2e93f878b5a91b4feb3b5faf2d0a50fe8ddab9b6575f0e55c4061",
+              "states": {
+                "GAP": 36,
+                "OFFLINE": 52,
+                "ONLINE": 36,
+                "UNKNOWN": 36
+              }
+            }
+          }
+        }
+      },
+      "tail": {
+        "24h_miss": {
+          "n": 100,
+          "top_slowest_three": [
+            {
+              "wall_ms": 329.873,
+              "cpu_ms": 331.087,
+              "gc": [
+                [
+                  2,
+                  313.601
+                ]
+              ]
+            },
+            {
+              "wall_ms": 69.229,
+              "cpu_ms": 68.129,
+              "gc": [
+                [
+                  0,
+                  0.274
+                ]
+              ]
+            },
+            {
+              "wall_ms": 25.128,
+              "cpu_ms": 25.102,
+              "gc": [
+                [
+                  0,
+                  0.273
+                ]
+              ]
+            }
+          ],
+          "wall_p99_ms": 69.229,
+          "cpu_p99_ms": 68.129,
+          "requests_overlapping_generation_2": 1
+        },
+        "24h_hit": {
+          "n": 100,
+          "top_slowest_three": [
+            {
+              "wall_ms": 15.212,
+              "cpu_ms": 15.166,
+              "gc": []
+            },
+            {
+              "wall_ms": 14.269,
+              "cpu_ms": 14.23,
+              "gc": []
+            },
+            {
+              "wall_ms": 14.144,
+              "cpu_ms": 14.064,
+              "gc": []
+            }
+          ],
+          "wall_p99_ms": 14.269,
+          "cpu_p99_ms": 14.23,
+          "requests_overlapping_generation_2": 0
+        },
+        "72h_miss": {
+          "n": 100,
+          "top_slowest_three": [
+            {
+              "wall_ms": 312.635,
+              "cpu_ms": 313.368,
+              "gc": [
+                [
+                  1,
+                  0.32
+                ],
+                [
+                  2,
+                  280.941
+                ],
+                [
+                  0,
+                  0.062
+                ],
+                [
+                  0,
+                  0.058
+                ],
+                [
+                  0,
+                  0.06
+                ],
+                [
+                  0,
+                  0.044
+                ],
+                [
+                  0,
+                  0.07
+                ]
+              ]
+            },
+            {
+              "wall_ms": 38.93,
+              "cpu_ms": 38.92,
+              "gc": [
+                [
+                  0,
+                  2.184
+                ],
+                [
+                  0,
+                  0.086
+                ],
+                [
+                  0,
+                  0.051
+                ],
+                [
+                  0,
+                  0.133
+                ],
+                [
+                  0,
+                  0.062
+                ],
+                [
+                  0,
+                  0.099
+                ]
+              ]
+            },
+            {
+              "wall_ms": 37.607,
+              "cpu_ms": 37.587,
+              "gc": [
+                [
+                  0,
+                  0.543
+                ],
+                [
+                  0,
+                  0.056
+                ],
+                [
+                  0,
+                  0.057
+                ],
+                [
+                  0,
+                  0.057
+                ],
+                [
+                  0,
+                  0.067
+                ],
+                [
+                  0,
+                  0.04
+                ],
+                [
+                  0,
+                  0.047
+                ],
+                [
+                  0,
+                  0.256
+                ]
+              ]
+            }
+          ],
+          "wall_p99_ms": 38.93,
+          "cpu_p99_ms": 38.92,
+          "requests_overlapping_generation_2": 1
+        },
+        "72h_hit": {
+          "n": 100,
+          "top_slowest_three": [
+            {
+              "wall_ms": 321.455,
+              "cpu_ms": 322.35,
+              "gc": [
+                [
+                  2,
+                  308.721
+                ]
+              ]
+            },
+            {
+              "wall_ms": 19.331,
+              "cpu_ms": 16.873,
+              "gc": [
+                [
+                  0,
+                  0.212
+                ]
+              ]
+            },
+            {
+              "wall_ms": 17.297,
+              "cpu_ms": 17.538,
+              "gc": [
+                [
+                  0,
+                  0.194
+                ]
+              ]
+            }
+          ],
+          "wall_p99_ms": 19.331,
+          "cpu_p99_ms": 17.538,
+          "requests_overlapping_generation_2": 1
+        }
+      }
+    },
+    "old": {
+      "benchmark": {
+        "db_unchanged": true,
+        "input_bytes": 552960,
+        "input_sha256": "86bfde7cc1a08c7c43ea5b3d6b7abbb2c36f695ef54e66beb0067bbe84d328d6",
+        "request_samples_per_window_and_cache_state": 100,
+        "rss_peak_process_kib_linux": 275708,
+        "runtime": {
+          "fastapi": "0.139.2",
+          "httpx": "0.28.1",
+          "machine": "x86_64",
+          "python": "3.13.5",
+          "sqlite": "3.46.1",
+          "system": "Linux"
+        },
+        "schema": 1,
+        "windows_hours": {
+          "24": {
+            "diagnostic": {
+              "hit": {
+                "http_ms": 9.085,
+                "inclusive_ms": {
+                  "_query_cache_get": 1.3998,
+                  "query": 1.4219
+                },
+                "outside_service_ms": 7.6631,
+                "sql_statements": {}
+              },
+              "miss": {
+                "http_ms": 30.0552,
+                "inclusive_ms": {
+                  "_events": 0.594,
+                  "_mesh_points": 0.9141,
+                  "_ping_points_for_metrics": 18.2045,
+                  "_query_cache_get": 0.0033,
+                  "_query_cache_set": 1.5393,
+                  "_state_points": 1.22,
+                  "query": 22.8416
+                },
+                "outside_service_ms": 7.2136,
+                "sql_statements": {
+                  "SELECT": 4
+                }
+              }
+            },
+            "hit": {
+              "cpu_ms": {
+                "p50": 9.682,
+                "p95": 13.456,
+                "p99": 16.186
+              },
+              "output_bytes": 124212,
+              "raw_sha256": "9dcc928b02a5606cfb538f7389292bdbbd23b5e8e333b5a4e38012334029aef7",
+              "requests_per_s": 96.37,
+              "wall_ms": {
+                "p50": 9.727,
+                "p95": 13.477,
+                "p99": 16.241
+              }
+            },
+            "miss": {
+              "cpu_ms": {
+                "p50": 29.913,
+                "p95": 43.283,
+                "p99": 62.039
+              },
+              "output_bytes": 124213,
+              "raw_sha256": "3fba01724e493bd23331bc4682f47cfbf9864f0bce485546880f666d63fdf1a6",
+              "requests_per_s": 28.69,
+              "wall_ms": {
+                "p50": 29.932,
+                "p95": 43.4,
+                "p99": 62.078
+              }
+            },
+            "semantics": {
+              "events": 97,
+              "nulls": 85,
+              "points": 332,
+              "sha256_excluding_only_cache_marker": "d62297f8a04fb36805ae5b76df2d54a107705b50d3eacb4bc701f7ef082e850f",
+              "states": {
+                "GAP": 38,
+                "OFFLINE": 39,
+                "ONLINE": 39,
+                "UNKNOWN": 42
+              }
+            }
+          },
+          "72": {
+            "diagnostic": {
+              "hit": {
+                "http_ms": 13.4678,
+                "inclusive_ms": {
+                  "_query_cache_get": 2.7978,
+                  "query": 2.8271
+                },
+                "outside_service_ms": 10.6407,
+                "sql_statements": {}
+              },
+              "miss": {
+                "http_ms": 73.3161,
+                "inclusive_ms": {
+                  "_events": 1.6886,
+                  "_mesh_points": 1.8812,
+                  "_ping_points_for_metrics": 54.8495,
+                  "_query_cache_get": 0.0037,
+                  "_query_cache_set": 2.5348,
+                  "_state_points": 1.834,
+                  "query": 63.191
+                },
+                "outside_service_ms": 10.1251,
+                "sql_statements": {
+                  "SELECT": 4
+                }
+              }
+            },
+            "hit": {
+              "cpu_ms": {
+                "p50": 13.646,
+                "p95": 16.148,
+                "p99": 21.188
+              },
+              "output_bytes": 194067,
+              "raw_sha256": "0e1aea3eff22f4af5272434905f1a6460feeca1bb4b9363e31bb41ac5fca5ad5",
+              "requests_per_s": 57.5,
+              "wall_ms": {
+                "p50": 13.681,
+                "p95": 16.322,
+                "p99": 21.215
+              }
+            },
+            "miss": {
+              "cpu_ms": {
+                "p50": 67.523,
+                "p95": 80.095,
+                "p99": 370.029
+              },
+              "output_bytes": 194068,
+              "raw_sha256": "cf8ed3bbc4af481958fab7e6120b1d057aa4ac93bd492d1ab0e41e93de61cd71",
+              "requests_per_s": 12.74,
+              "wall_ms": {
+                "p50": 67.629,
+                "p95": 80.62,
+                "p99": 369.452
+              }
+            },
+            "semantics": {
+              "events": 289,
+              "nulls": 76,
+              "points": 333,
+              "sha256_excluding_only_cache_marker": "0f5d6d324dc2e93f878b5a91b4feb3b5faf2d0a50fe8ddab9b6575f0e55c4061",
+              "states": {
+                "GAP": 36,
+                "OFFLINE": 52,
+                "ONLINE": 36,
+                "UNKNOWN": 36
+              }
+            }
+          }
+        }
+      },
+      "tail": {
+        "24h_miss": {
+          "n": 100,
+          "top_slowest_three": [
+            {
+              "wall_ms": 321.065,
+              "cpu_ms": 320.986,
+              "gc": [
+                [
+                  2,
+                  293.475
+                ],
+                [
+                  0,
+                  0.003
+                ],
+                [
+                  0,
+                  0.001
+                ],
+                [
+                  0,
+                  0.054
+                ]
+              ]
+            },
+            {
+              "wall_ms": 61.29,
+              "cpu_ms": 61.255,
+              "gc": [
+                [
+                  0,
+                  1.522
+                ],
+                [
+                  0,
+                  0.001
+                ],
+                [
+                  1,
+                  0.163
+                ]
+              ]
+            },
+            {
+              "wall_ms": 46.3,
+              "cpu_ms": 46.278,
+              "gc": [
+                [
+                  0,
+                  0.33
+                ],
+                [
+                  0,
+                  0.003
+                ],
+                [
+                  0,
+                  0.003
+                ]
+              ]
+            }
+          ],
+          "wall_p99_ms": 61.29,
+          "cpu_p99_ms": 61.255,
+          "requests_overlapping_generation_2": 1
+        },
+        "24h_hit": {
+          "n": 100,
+          "top_slowest_three": [
+            {
+              "wall_ms": 16.322,
+              "cpu_ms": 16.255,
+              "gc": []
+            },
+            {
+              "wall_ms": 15.494,
+              "cpu_ms": 15.442,
+              "gc": []
+            },
+            {
+              "wall_ms": 15.176,
+              "cpu_ms": 15.169,
+              "gc": []
+            }
+          ],
+          "wall_p99_ms": 15.494,
+          "cpu_p99_ms": 15.442,
+          "requests_overlapping_generation_2": 0
+        },
+        "72h_miss": {
+          "n": 100,
+          "top_slowest_three": [
+            {
+              "wall_ms": 406.81,
+              "cpu_ms": 406.777,
+              "gc": [
+                [
+                  0,
+                  0.346
+                ],
+                [
+                  0,
+                  0.172
+                ],
+                [
+                  0,
+                  0.059
+                ],
+                [
+                  0,
+                  0.04
+                ],
+                [
+                  0,
+                  0.002
+                ],
+                [
+                  0,
+                  0.001
+                ],
+                [
+                  0,
+                  0.001
+                ],
+                [
+                  0,
+                  0.001
+                ],
+                [
+                  0,
+                  0.002
+                ],
+                [
+                  1,
+                  0.778
+                ],
+                [
+                  2,
+                  333.023
+                ],
+                [
+                  0,
+                  0.04
+                ],
+                [
+                  0,
+                  0.097
+                ]
+              ]
+            },
+            {
+              "wall_ms": 368.496,
+              "cpu_ms": 369.077,
+              "gc": [
+                [
+                  0,
+                  0.396
+                ],
+                [
+                  0,
+                  0.066
+                ],
+                [
+                  0,
+                  0.058
+                ],
+                [
+                  0,
+                  0.042
+                ],
+                [
+                  0,
+                  0.002
+                ],
+                [
+                  0,
+                  0.001
+                ],
+                [
+                  0,
+                  0.001
+                ],
+                [
+                  0,
+                  0.001
+                ],
+                [
+                  1,
+                  0.408
+                ],
+                [
+                  2,
+                  298.871
+                ],
+                [
+                  0,
+                  0.004
+                ],
+                [
+                  0,
+                  0.036
+                ],
+                [
+                  0,
+                  0.093
+                ]
+              ]
+            },
+            {
+              "wall_ms": 358.74,
+              "cpu_ms": 358.765,
+              "gc": [
+                [
+                  0,
+                  0.278
+                ],
+                [
+                  0,
+                  0.05
+                ],
+                [
+                  0,
+                  0.046
+                ],
+                [
+                  0,
+                  0.031
+                ],
+                [
+                  0,
+                  0.001
+                ],
+                [
+                  0,
+                  0.001
+                ],
+                [
+                  0,
+                  0.001
+                ],
+                [
+                  0,
+                  0.001
+                ],
+                [
+                  0,
+                  0.001
+                ],
+                [
+                  0,
+                  0.001
+                ],
+                [
+                  1,
+                  0.414
+                ],
+                [
+                  2,
+                  294.626
+                ],
+                [
+                  0,
+                  0.086
+                ]
+              ]
+            }
+          ],
+          "wall_p99_ms": 368.496,
+          "cpu_p99_ms": 369.077,
+          "requests_overlapping_generation_2": 3
+        },
+        "72h_hit": {
+          "n": 100,
+          "top_slowest_three": [
+            {
+              "wall_ms": 348.709,
+              "cpu_ms": 349.282,
+              "gc": [
+                [
+                  2,
+                  324.883
+                ]
+              ]
+            },
+            {
+              "wall_ms": 20.217,
+              "cpu_ms": 20.193,
+              "gc": [
+                [
+                  0,
+                  0.495
+                ]
+              ]
+            },
+            {
+              "wall_ms": 17.442,
+              "cpu_ms": 17.43,
+              "gc": [
+                [
+                  0,
+                  0.242
+                ]
+              ]
+            }
+          ],
+          "wall_p99_ms": 20.217,
+          "cpu_p99_ms": 20.193,
+          "requests_overlapping_generation_2": 1
+        }
+      }
+    }
+  },
+  "extra_gc_notes": "Additional fresh new → old balanced-loader pass, same opt-in CPython gc.callbacks instrumentation. Top three/100 in every state/window with per-request CPU, wall and overlapping GC generation/duration. Timed request elapsed before extra diagnostic response decoding; not pooled with headline. Warmup and separate diagnostic pair excluded, no outlier dropped."
+}

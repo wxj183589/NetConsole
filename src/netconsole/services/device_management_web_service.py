@@ -1734,7 +1734,9 @@ class DeviceManagementWebService:
         site = self.current_site_id()
         devices, _groups, _facts = self._repositories(site)
         selected = sorted(self._unique_ids(payload.device_uuids))
-        preview = devices.deletion_preview(selected)
+        preview = devices.deletion_preview(
+            selected, require_optical_history_retention=payload.require_optical_history_retention,
+        )
         preview_items: list[DeviceDeletePreviewDTO] = []
         totals = DeviceDeleteHistoryCountsDTO()
         for raw in list(preview.get("items") or []):
@@ -1774,6 +1776,7 @@ class DeviceManagementWebService:
                 "site": site,
                 "device_uuids": tuple(selected),
                 "base_revision": str(preview["base_revision"]),
+                "require_optical_history_retention": payload.require_optical_history_retention,
                 "expires": expires.timestamp(),
                 "result": None,
                 "history_counts": {
@@ -1792,18 +1795,19 @@ class DeviceManagementWebService:
         )
 
     def delete_devices(self, payload: DeviceDeleteRequestDTO) -> DeviceDeleteDTO:
-        site = self.current_site_id()
         selected = sorted(self._unique_ids(payload.device_uuids))
         token = str(payload.confirmation_token or "")
         with self._mutation_lock:
+            site = self.current_site_id()
             confirmation = self._delete_tokens.get(token)
             if not confirmation:
                 raise DeviceDeletionConflictError("设备删除确认令牌无效或已使用")
             if (
                 confirmation.get("site") != site
                 or tuple(confirmation.get("device_uuids") or ()) != tuple(selected)
+                or bool(confirmation.get("require_optical_history_retention")) != payload.require_optical_history_retention
             ):
-                raise DeviceDeletionConflictError("设备删除确认令牌与当前局点或设备集合不匹配")
+                raise DeviceDeletionConflictError("设备删除确认令牌与当前局点、设备集合或历史保护选项不匹配")
             cached = confirmation.get("result")
             if isinstance(cached, DeviceDeleteDTO):
                 return cached
@@ -1814,8 +1818,9 @@ class DeviceManagementWebService:
             staged_config_files: list[tuple[Path, Path]] = []
             task_history_transaction = None
             try:
-                staged_config_files = self._stage_device_config_files(site, selected)
-                current_preview = devices.deletion_preview(selected)
+                current_preview = devices.deletion_preview(
+                    selected, require_optical_history_retention=payload.require_optical_history_retention,
+                )
                 expected_counts = confirmation.get("history_counts") or {}
                 current_counts = {
                     str(item["device_uuid"]): {
@@ -1837,6 +1842,7 @@ class DeviceManagementWebService:
                                 "设备关联历史已变化，请重新预览删除",
                                 device_uuids=selected,
                             )
+                staged_config_files = self._stage_device_config_files(site, selected)
                 task_repository = self.task_service.repository(site)
                 task_history_transaction = task_repository.begin_device_history_delete(
                     selected[0], additional_device_uuids=selected[1:]
@@ -1846,6 +1852,7 @@ class DeviceManagementWebService:
                     expected_revision=str(confirmation["base_revision"]),
                     deleted_by="local-desktop",
                     site_id=site,
+                    require_optical_history_retention=payload.require_optical_history_retention,
                 )
                 task_history_transaction.commit()
             except TaskDeviceDeletionBlockedError as exc:

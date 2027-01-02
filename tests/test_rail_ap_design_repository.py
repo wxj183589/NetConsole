@@ -695,3 +695,61 @@ def test_legacy_ap_schema_stays_pending_until_explicit_baseline_confirmation(sto
         version_id=published.version.id, explicit_confirmation=True,
     ))
     assert repo.list_projects()[0].baseline_status == "CURRENT"
+
+
+def test_phase_one_upload_rejects_ambiguous_required_worksheet_without_writing(storage):
+    from io import BytesIO
+    from openpyxl import Workbook
+
+    from netconsole.core.runtime_mode import RuntimeMode
+    from netconsole.services.site_manager import SiteManager
+    from netconsole.services.site_storage import SiteRecord, SiteRegistryRepository
+
+    paths, _, repository = storage
+    project = repository.create_project("一期测试设计", DesignData())
+    other = Database(paths.site_db_path("other"))
+    other.initialize()
+    ApDesignRepository(other).create_project("另一局点设计", DesignData())
+    registry = SiteRegistryRepository(paths)
+    for site, label in (("demo", "本局点"), ("other", "另一局点")):
+        registry.register(SiteRecord(site, label, paths.site_dir(site)))
+    SiteManager(paths).set_current_site_reference("demo", site_id="demo")
+    app = create_app(RuntimeMode.TEST, paths=paths, frontend_dist=paths.app_root / "missing")
+    app.state.feature_gate.features["module.rail_ap_design"] = dict(visible=True, enabled=True)
+    endpoint = f"/api/rail-transit/ap-design/projects/{project.project.id}"
+
+    def book(names):
+        workbook = Workbook()
+        workbook.active.title = names[0]
+        for name in names[1:]:
+            workbook.create_sheet(name)
+        with BytesIO() as buffer:
+            workbook.save(buffer)
+            return buffer.getvalue()
+
+    optional = {"engineering_plan": ("plan.xlsx", book(["other sheet"]))}
+    ambiguous = book(["一期区间AP编号", " 一期区间AP编号 "])
+    with TestClient(app) as client:
+        found = client.post(
+            endpoint + "/workbook-preview", params={"site_id": "other"},
+            files={"file": ("numbering.xlsx", ambiguous), **optional},
+        )
+        assert found.status_code == 404, found.text
+        assert found.json()["detail"]["code"] == "AP_DESIGN_PROJECT_NOT_FOUND"
+        baseline = client.get(endpoint, params={"site_id": "demo"})
+        assert baseline.status_code == 200, baseline.text
+        rejected = client.post(
+            endpoint + "/workbook-preview", params={"site_id": "demo"},
+            files={"file": ("numbering.xlsx", ambiguous), **optional},
+        )
+        assert rejected.status_code == 422, rejected.text
+        assert rejected.json()["detail"] == "一期资料包含名称重复的工作表：一期区间AP编号"
+        padded = client.post(
+            endpoint + "/workbook-preview", params={"site_id": "demo"},
+            files={"file": ("numbering.xlsx", book([" 一期区间AP编号 "])), **optional},
+        )
+        assert padded.status_code == 422, padded.text
+        assert padded.json()["detail"].startswith("一期资料缺少工作表：")
+        final = client.get(endpoint, params={"site_id": "demo"})
+        assert final.status_code == 200, final.text
+        assert final.json() == baseline.json()

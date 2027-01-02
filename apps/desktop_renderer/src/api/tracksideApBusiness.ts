@@ -85,14 +85,14 @@ export function updateTracksideApMaintenanceScope(
 }
 
 export function listTracksideApBusiness(params: {
-  project_id?: string; station?: string; stations?: string[]; query?: string; optical_anomaly_only?: boolean; page?: number; page_size?: number; expected_revision?: string
-} = {}): Promise<TracksideApBusinessPage> {
+  project_id?: string; station?: string; stations?: string[]; query?: string; optical_anomaly_only?: boolean; page?: number; page_size?: number; expected_revision?: string; expected_site?: string
+} = {}, signal?: AbortSignal): Promise<TracksideApBusinessPage> {
   const query = new URLSearchParams()
   for (const [key, value] of Object.entries(params)) {
     if (Array.isArray(value)) value.forEach((entry) => query.append(key, entry))
     else if (value !== undefined && value !== '') query.set(key, String(value))
   }
-  return apiRequest(`${root}/rows?${query}`)
+  return apiRequest(`${root}/rows?${query}`, signal ? { signal } : undefined)
 }
 
 export function getTracksideApConcurrency(): Promise<TracksideApConcurrency> {
@@ -263,9 +263,12 @@ export function getTracksideApPlan(signal?: AbortSignal): Promise<TracksideApPla
   return apiRequest(`${root}/plan`, signal ? { signal } : undefined)
 }
 
-export function getTracksideApOnlineStatus(projectId = ''): Promise<TracksideApOnlineStatus> {
-  const query = projectId ? `?${new URLSearchParams({ project_id: projectId })}` : ''
-  return apiRequest(`${root}/plan/online-status${query}`)
+export function getTracksideApOnlineStatus(projectId = '', expectedSite = '', signal?: AbortSignal): Promise<TracksideApOnlineStatus> {
+  const params = new URLSearchParams()
+  if (projectId) params.set('project_id', projectId)
+  if (expectedSite) params.set('expected_site', expectedSite)
+  const query = params.toString()
+  return apiRequest(`${root}/plan/online-status${query ? `?${query}` : ''}`, signal ? { signal } : undefined)
 }
 
 export function listTracksideApOnlineExcluded(page = 1, pageSize = 50, projectId = ''): Promise<TracksideApScopeExcludedPage> {

@@ -249,4 +249,16 @@ def _isolate_test_data_root(tmp_path, monkeypatch):
     resolved = validate_data_root(Path(tmp_path).resolve(), mode=RuntimeMode.TEST)
     monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(resolved))
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    # In-process maintenance CLIs may directly set the write grant. Record it
+    # in the fixture so pytest restores it even when such a CLI exits early.
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
     assert Path(os.environ["NETCONSOLE_DATA_ROOT"]).resolve() == resolved
+
+
+@pytest.fixture
+def finite_catalog_scheduler():
+    """Actual bounded product scheduler for direct approved-owner route fixtures."""
+    from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
+
+    with open_catalog_collection_scheduler() as scheduler:
+        yield scheduler

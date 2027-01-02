@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -83,7 +84,7 @@ class DeviceBulkImportService:
             for line, values in enumerate(rows[1:], start=2)
             if any(str(value).strip() for value in values)
         ]
-        with self.repository.database.connect() as conn:
+        with closing(self.repository.database.connect()) as conn, conn:
             plan = self._build_plan(conn, mapped_rows, strategy, mode)
         return self._preview_result(
             plan,
@@ -116,7 +117,7 @@ class DeviceBulkImportService:
         updated = 0
         unchanged = 0
         groups_created = 0
-        with self.repository.database.connect() as conn:
+        with closing(self.repository.database.connect()) as conn, conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 plan = self._build_plan(conn, mapped_rows, strategy, mode)

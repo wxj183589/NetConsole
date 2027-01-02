@@ -68,7 +68,7 @@ describe('App layout foundation', () => {
   it('keeps workspace routes alive by isolated tab cache keys', () => {
     expect(routesSource).toMatch(/name: 'mesh-analysis'.*identity: 'singleton'/)
     expect(source).toContain('<AppRouteView />')
-    expect(source).toContain('<WorkspaceTabBar />')
+    expect(source).toContain('<WorkspaceTabBar :v2-product="v2Product" />')
     expect(routeViewSource).toContain(':include="cachedWorkspaceComponentNames"')
     expect(routeViewSource).toContain(':key="routeRenderKey(viewRoute.fullPath, viewRoute.name)"')
     expect(routeViewSource).toContain('`${String(routeName)}:${workspace.routeCacheKey(fullPath)}`')

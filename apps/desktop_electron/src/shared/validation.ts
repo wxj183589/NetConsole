@@ -1,6 +1,7 @@
 import { DEVICE_PANE_LIMITS, UI_PREFERENCE_KEYS } from './bridge'
 import type {
   BackendDownloadRequest,
+  V2ConfigSaveForceRequest,
   ChooseSavePathOptions,
   RendererHostReport,
   RendererWorkloadReport,
@@ -14,6 +15,7 @@ import type {
   WorkspaceWindowSnapshot,
   WorkspaceTabSnapshot,
   UiPreferenceKey,
+  V2MeshPreviewCheckpoint,
   SettingsActionId, SettingsDirectoryId, SettingsToolId,
   SiteStorageRestartRequest,
   ExternalToolCreateRequest,
@@ -28,6 +30,20 @@ import type {
   ExternalToolSystemReferenceCreateRequest,
   ExternalToolSystemSettingKey,
 } from './bridge'
+
+export const v2MrAcRawDownloadPath = /^\/api\/v2\/integer\/history-index\/(?:mr-mesh|ac-mesh|mr-mesh-switch-history|mr-channel-busy|mr-radio-statistics)\/([1-9][0-9]{0,18})\/result\/raw$/
+export const v2SwitchHistoryReportDownloadPath = /^\/api\/v2\/integer\/tasks\/history\/([1-9][0-9]{0,18})\/(?:switch-lldp-neighbors|switch-port-facts)$/
+
+export function validateV2ConfigSaveForceRequest(value: unknown): V2ConfigSaveForceRequest {
+  const validId = (id: unknown): id is string => typeof id === 'string'
+    && /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
+  if (!value || typeof value !== 'object' || Object.keys(value).sort().join(',') !== 'addressId,deviceId') {
+    throw new Error('Invalid V2 configuration save request')
+  }
+  const { addressId, deviceId } = value as Record<string, unknown>
+  if (!validId(addressId) || !validId(deviceId)) throw new Error('Invalid V2 configuration save target')
+  return { deviceId, addressId }
+}
 
 const MAX_FILTERS = 20
 const MAX_EXTENSIONS = 32
@@ -106,7 +122,15 @@ const OPENABLE_ARTIFACT_SUFFIXES = [
 ]
 const DOWNLOAD_SEGMENT = String.raw`(?:[A-Za-z0-9._~-]|%[0-9A-Fa-f]{2})+`
 const GROUND_ARCHIVE_ID = String.raw`[A-Za-z0-9][A-Za-z0-9_-]{0,159}`
+export const v2LocalMeshReportDownloadPath = /^\/api\/v2\/integer\/local-mesh-log\/inspect\/reports\/[a-f0-9]{32}$/
+export const v2LocalMeshRawDownloadPath = /^\/api\/v2\/integer\/local-mesh-log\/inspect\/history\/([1-9][0-9]{0,18})\/raw$/
+const localMeshRawQuery = new Set(['site_id', 'requested_launch_id', 'session_id', 'origin_launch_id', 'raw_sha256'])
+export const v2VehicleQualityExportPath = /^\/api\/v2\/integer\/vehicle-quality\/exports\/([1-9][0-9]{0,18})\/artifacts\/\1$/
 const DOWNLOAD_ENDPOINTS = [
+  { pattern: v2LocalMeshReportDownloadPath, query: new Set(['site_id', 'requested_launch_id']), required: new Set(['site_id', 'requested_launch_id']) },
+  { pattern: v2LocalMeshRawDownloadPath, query: localMeshRawQuery, required: localMeshRawQuery },
+  { pattern: v2VehicleQualityExportPath, query: new Set(['site_id', 'requested_launch_id']), required: new Set(['site_id', 'requested_launch_id']) },
+  { pattern: new RegExp('^/api/v2/integer/catalog/devices/batch-create/template$'), query: new Set(['site_id','requested_launch_id']), required: new Set(['site_id','requested_launch_id']) },
   { pattern: /^\/api\/file-management\/workspace\/files\/[a-f0-9]{32}$/, query: new Set<string>(), required: new Set<string>() },
   { pattern: /^\/api\/terminal\/quick-buttons\/export$/, query: new Set<string>(), required: new Set<string>() },
   { pattern: /^\/api\/terminal\/rules\/(?:highlight|dangerous)\/export$/, query: new Set<string>(), required: new Set<string>() },
@@ -122,6 +146,25 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: new RegExp(`^/api/ac-management/fit-aps/artifacts/${DOWNLOAD_SEGMENT}/download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: new RegExp(`^/api/rail-transit/mesh-analysis/sessions/${DOWNLOAD_SEGMENT}/artifacts/${DOWNLOAD_SEGMENT}/download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: new RegExp(`^/api/rail-transit/trackside-ap-business/artifacts/${DOWNLOAD_SEGMENT}/download$`), query: new Set<string>(), required: new Set<string>() },
+  { pattern: /^\/api\/v2\/integer\/catalog\/device-archive\/export$/, query: new Set(['site_id', 'requested_launch_id', 'search', 'org_id', 'unassigned', 'kind', 'mode', 'format', 'selected_ids']), required: new Set(['site_id', 'requested_launch_id']) },
+  { pattern: /^\/api\/v2\/integer\/history-index\/mesh-observation-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format','include_raw_only']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format']) },
+  { pattern: /^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/, query: new Set(['site_id','requested_launch_id']), required: new Set(['site_id','requested_launch_id']) },
+  { pattern: /^\/api\/v2\/integer\/heartbeat\/history$/, query: new Set(['site_id','launch_id','prior_launch_id','run_id','sequence']), required: new Set(['site_id','launch_id','prior_launch_id','run_id','sequence']) },
+  { pattern: /^\/api\/v2\/integer\/syslog\/history\/raw$/, query: new Set(['site_id','requested_launch_id','capture_launch_id','run_id','session_id','raw_stream_id','segment_id','raw_sha256']), required: new Set(['site_id','requested_launch_id','capture_launch_id','run_id','session_id','raw_stream_id','segment_id','raw_sha256']) },
+  { pattern: /^\/api\/v2\/integer\/history-index\/syslog-facts$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','source_ip','mapping_state','received_from_ns','received_before_ns','run_id','session_id','after_received_ns','after_session_id','after_raw_stream_id','after_sequence','limit','transport','keyword','raw_run_id','raw_segment_id','raw_session_id','raw_stream_id','raw_sequence','raw_received_ns','raw_origin','raw_sha256','segment_receipt_sha256']), required: new Set(['site_id','requested_launch_id','received_from_ns','received_before_ns','raw_run_id','raw_segment_id','raw_session_id','raw_stream_id','raw_sequence','raw_received_ns','raw_origin','raw_sha256','segment_receipt_sha256']) },
+  { pattern: /^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/, query:new Set(['site_id','requested_launch_id','session_id','receipt_sha256']),required:new Set(['site_id','requested_launch_id','session_id','receipt_sha256']) },
+  { pattern: v2SwitchHistoryReportDownloadPath, query: new Set(['site_id', 'requested_launch_id', 'session_id', 'receipt_sha256']), required: new Set(['site_id', 'requested_launch_id', 'session_id', 'receipt_sha256']) },
+  { pattern: /^\/api\/v2\/integer\/quick-ping\/history\/[1-9][0-9]{0,18}\/raw$/, query:new Set(['site_id','launch_id','session_id','probe_sequence','receipt_sha256','prior_launch_id']),required:new Set(['site_id','launch_id','session_id','probe_sequence','receipt_sha256']) },
+  { pattern: v2MrAcRawDownloadPath, query:new Set(['site_id','requested_launch_id','device_id','address_id','role','session_id','receipt_sha256']),required:new Set(['site_id','requested_launch_id','device_id','address_id','role','session_id','receipt_sha256']) },
+  { pattern: /^\/api\/v2\/integer\/catalog\/ac-fit-ap-resources\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','address_id','role','address','source_id','generation_id','observed_at_ns','evidence']), required: new Set(['site_id','requested_launch_id','ac_id','address_id','role','address','source_id','generation_id','observed_at_ns','evidence']) },
+  { pattern: /^\/api\/v2\/integer\/catalog\/trackside-ap\/export$/,query:new Set(['site_id','requested_launch_id','mode','selected_ids','ap_name','station','station_id','organization_id','include_descendants','optical_state','association_state','planning_state','query','optical_anomaly_only','expected_optical_settings_version']),required:new Set(['site_id','requested_launch_id','mode']) },
+  { pattern: /^\/api\/v2\/integer\/catalog\/switch-port-inventory\/optical-history\/export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','interface','from_ns','before_ns','task_ids','session_ids','receipt_sha256s']), required: new Set(['site_id','requested_launch_id','device_id','address_id','interface','from_ns','before_ns','task_ids','session_ids','receipt_sha256s']) },
+  { pattern: /^\/api\/v2\/integer\/local-diagnostic\/wireless-export$/, query: new Set(['site_id','requested_launch_id','scan_ref','rows','format']), required: new Set(['site_id','requested_launch_id','scan_ref','rows','format']) },
+  { pattern: /^\/api\/v2\/integer\/catalog\/rail-base-data\/export$/, query: new Set(['site_id','requested_launch_id','category']), required: new Set(['site_id','requested_launch_id','category']) },
+  { pattern: /^\/api\/v2\/integer\/catalog\/fit-ap-inventory\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','mode','search','org_id','unassigned','selected_ids']), required: new Set(['site_id','requested_launch_id','ac_id','mode']) },
+  { pattern: /^\/api\/v2\/integer\/history-index\/syslog-unassociated-export$/, query: new Set(['site_id','requested_launch_id','source_ip','mapping_state','from_at','before_at','format']), required: new Set(['site_id','requested_launch_id','source_ip','mapping_state','from_at','before_at','format']) },
+  { pattern: /^\/api\/v2\/integer\/history-index\/wmesh-event-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','mac','mac_field','keyword','format']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','format']) },
+  { pattern: /^\/api\/v2\/integer\/unattended\/history\/export$/, query: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format', 'device_id', 'address_id', 'targets', 'collection_id', 'role']), required: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format']) },
   { pattern: new RegExp(`^/api/rail-transit/ground-unattended/artifacts/${GROUND_ARCHIVE_ID}/download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: new RegExp(`^/api/rail-transit/ground-unattended/artifacts/${GROUND_ARCHIVE_ID}/summary-download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: /^\/api\/rail-transit\/base-data\/station-template$/, query: new Set(['site_id']), required: new Set<string>() },
@@ -360,8 +403,30 @@ export function validateUiPreferenceKey(value: unknown): UiPreferenceKey {
     throw new TypeError('restart settings and results are managed by Main')
   }
   if (value === 'console.sftp-download-directory') throw new TypeError('SFTP directory is private to Main')
-  if (!UI_PREFERENCE_KEYS.includes(value as UiPreferenceKey)) throw new TypeError('UI preference key is invalid')
+  if (!UI_PREFERENCE_KEYS.includes(value as typeof UI_PREFERENCE_KEYS[number])) throw new TypeError('UI preference key is invalid')
   return value as UiPreferenceKey
+}
+
+export function validateV2MeshPreviewCheckpoint(value: unknown): V2MeshPreviewCheckpoint | null {
+  if (value === null) return null
+  const record = asRecord(value, 'V2 MESH preview checkpoint')
+  rejectUnknownKeys(record, [
+    'version', 'expiresAt', 'gzip', 'raw_sha256', 'content_sha256', 'raw_size', 'expanded_size', 'next_preview_offset',
+  ])
+  const { version, expiresAt, gzip, raw_sha256, content_sha256, raw_size, expanded_size, next_preview_offset } = record
+  const digest = /^[a-f0-9]{64}$/
+  const byteLimit = 100 * 1024 * 1024
+  if (version !== 1 || typeof gzip !== 'boolean'
+    || typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt) || expiresAt <= 0
+    || typeof raw_sha256 !== 'string' || !digest.test(raw_sha256)
+    || typeof content_sha256 !== 'string' || !digest.test(content_sha256)
+    || typeof raw_size !== 'number' || !Number.isSafeInteger(raw_size) || raw_size <= 0 || raw_size > byteLimit
+    || typeof expanded_size !== 'number' || !Number.isSafeInteger(expanded_size) || expanded_size > byteLimit
+    || typeof next_preview_offset !== 'number' || !Number.isSafeInteger(next_preview_offset)
+    || next_preview_offset < 0 || next_preview_offset >= expanded_size) {
+    throw new TypeError('invalid V2 MESH preview checkpoint')
+  }
+  return { version, expiresAt, gzip, raw_sha256, content_sha256, raw_size, expanded_size, next_preview_offset }
 }
 
 export function validateDailyRestartSettings(value: unknown): { enabled: boolean; time: string } {
@@ -772,6 +837,8 @@ export function validateBackendDownloadRequest(value: unknown): BackendDownloadR
     ...(record.filters === undefined ? {} : { filters: record.filters }),
   })
   const apiPath = validateBackendApiPath(record.apiPath)
+  const isLocalMeshReport = v2LocalMeshReportDownloadPath.test(apiPath)
+  const isLocalMeshRaw = v2LocalMeshRawDownloadPath.test(apiPath)
   const query = record.query === undefined ? undefined : validateQuery(record.query)
   const expectedSizeBytes = record.expectedSizeBytes === undefined
     ? undefined
@@ -779,11 +846,54 @@ export function validateBackendDownloadRequest(value: unknown): BackendDownloadR
   const expectedSha256 = record.expectedSha256 === undefined
     ? undefined
     : validateExpectedSha256(record.expectedSha256)
-  if ((expectedSizeBytes === undefined) !== (expectedSha256 === undefined)) {
+  if ((expectedSizeBytes === undefined) !== (expectedSha256 === undefined)
+    || (isLocalMeshReport && expectedSizeBytes === undefined)) {
     throw new TypeError('download integrity metadata must include size and SHA-256')
   }
   validateArtifactEndpoint(apiPath, query ?? {})
-  validateArtifactFileName(saveOptions.suggestedName)
+  const artifactSuffix = validateArtifactFileName(saveOptions.suggestedName)
+  const vehicleQualityExport = v2VehicleQualityExportPath.exec(apiPath)
+  if (vehicleQualityExport && (artifactSuffix !== '.xlsx' || expectedSizeBytes === undefined
+    || expectedSizeBytes < 1 || expectedSizeBytes > 16 * 1024 * 1024
+    || BigInt(vehicleQualityExport[1]) > 9223372036854775807n
+    || !/^[1-9][0-9]{0,18}$/.test(query?.site_id ?? '') || !/^[a-f0-9]{32}$/.test(query?.requested_launch_id ?? ''))) {
+    throw new TypeError('车辆探测质量 XLSX 需要精确任务身份、长度和摘要')
+  }
+  if (apiPath === '/api/v2/integer/history-index/syslog-facts'
+    && (artifactSuffix !== '.raw' || record.destinationPath !== undefined
+      || expectedSizeBytes === undefined || expectedSizeBytes > 65535
+      || expectedSha256 !== query?.raw_sha256)) {
+    throw new TypeError('Syslog fact Raw requires its verified size and digest and an independent .raw Save As')
+  }
+  if ((/^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)||/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)||v2MrAcRawDownloadPath.test(apiPath)) && artifactSuffix!=='.raw') throw new TypeError('V2 Raw requires .raw file')
+  if(apiPath==='/api/v2/integer/catalog/devices/batch-create/template'&&artifactSuffix!=='.xlsx')
+    throw new TypeError('V2 device import template requires XLSX')
+  if(apiPath==='/api/v2/integer/catalog/trackside-ap/export'&&artifactSuffix!=='.xlsx')throw new TypeError('轨旁 AP 工作簿必须为 XLSX')
+  if(apiPath==='/api/v2/integer/catalog/switch-port-inventory/optical-history/export'&&artifactSuffix!=='.json')
+    throw new TypeError('交换机光功率历史导出必须为 JSON')
+  if (v2SwitchHistoryReportDownloadPath.test(apiPath) && (artifactSuffix !== '.json' || record.destinationPath !== undefined)) {
+    throw new TypeError('交换机历史证据需要独立的 JSON 另存操作')
+  }
+  if ((apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export'||apiPath === '/api/v2/integer/catalog/ac-fit-ap-resources/export') && artifactSuffix !== '.xlsx') throw new TypeError('V2 FIT-AP resource workbook requires XLSX')
+  if(apiPath==='/api/v2/integer/local-diagnostic/wireless-export'&&artifactSuffix!=='.'+query?.format)throw new TypeError('无线观测导出文件格式不匹配')
+  if (apiPath === '/api/v2/integer/catalog/device-archive/export'
+    && artifactSuffix !== (query?.format === 'xlsx' ? '.xlsx' : '.csv')) throw new TypeError('V2 device archive export format mismatch')
+  if (apiPath === '/api/v2/integer/catalog/rail-base-data/export' && artifactSuffix !== '.csv')
+    throw new TypeError('V2 rail base-data export must use a CSV Artifact')
+  if ((apiPath === '/api/v2/integer/unattended/history/export' || apiPath === '/api/v2/integer/history-index/wmesh-event-export' || apiPath === '/api/v2/integer/history-index/mesh-observation-export' || apiPath === '/api/v2/integer/history-index/syslog-unassociated-export') && artifactSuffix !== '.json') {
+    throw new TypeError('V2 unattended export must use a JSON Artifact')
+  }
+  if (isLocalMeshReport && artifactSuffix !== '.json' && artifactSuffix !== '.zip') {
+    throw new TypeError('V2 local MESH analysis report requires JSON or ZIP')
+  }
+  if (isLocalMeshReport && (expectedSizeBytes === undefined || expectedSizeBytes < 1 || expectedSizeBytes > 100 * 1024 * 1024)) {
+    throw new TypeError('V2 local MESH analysis report size is invalid')
+  }
+  if (isLocalMeshRaw && (record.destinationPath !== undefined || expectedSizeBytes === undefined
+    || expectedSizeBytes < 1 || expectedSizeBytes > 100 * 1024 * 1024 || expectedSha256 !== query?.raw_sha256
+    || (artifactSuffix !== '.log' && artifactSuffix !== '.gz'))) {
+    throw new TypeError('V2 local MESH original log requires exact integrity metadata and an independent Save As')
+  }
   return {
     apiPath,
     ...(query === undefined ? {} : { query }),
@@ -1092,6 +1202,9 @@ function validateBackendApiPath(value: unknown): string {
 }
 
 function validateArtifactEndpoint(apiPath: string, query: Record<string, string>): void {
+  if(apiPath==='/api/v2/integer/catalog/devices/batch-create/template'&&(!/^[1-9][0-9]{0,18}$/.test(query.site_id)
+    ||BigInt(query.site_id)>9223372036854775807n||!/^[a-f0-9]{32}$/.test(query.requested_launch_id)))
+    throw new TypeError('invalid native device template scope')
   const endpoint = DOWNLOAD_ENDPOINTS.find(({ pattern }) => pattern.test(apiPath))
   if (
     !endpoint
@@ -1099,6 +1212,235 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
     || [...(endpoint?.required ?? [])].some((key) => !query[key])
   ) {
     throw new TypeError('apiPath must be an approved Artifact download endpoint')
+  }
+  const persistedRaw=/^\/api\/v2\/integer\/tasks\/history\/([1-9][0-9]{0,18})\/raw$/.exec(apiPath)
+  if(persistedRaw&&([query.site_id,query.session_id,persistedRaw[1]].some(value=>! /^[1-9][0-9]{0,18}$/.test(value)||BigInt(value)>9223372036854775807n)||! /^[a-f0-9]{32}$/.test(query.requested_launch_id)||! /^[a-f0-9]{64}$/.test(query.receipt_sha256)))throw new TypeError('invalid persisted Raw scope')
+  const switchReport = v2SwitchHistoryReportDownloadPath.exec(apiPath)
+  if (switchReport && ([query.site_id, query.session_id, switchReport[1]].some(value =>
+    !/^[1-9][0-9]{0,18}$/.test(value) || BigInt(value) > 9223372036854775807n)
+    || !/^[a-f0-9]{32}$/.test(query.requested_launch_id) || !/^[a-f0-9]{64}$/.test(query.receipt_sha256))) {
+    throw new TypeError('invalid exact switch history report scope')
+  }
+  const quickPingRaw=/^\/api\/v2\/integer\/quick-ping\/history\/([1-9][0-9]{0,18})\/raw$/.exec(apiPath)
+  if(quickPingRaw&&([query.site_id,query.session_id,quickPingRaw[1]].some(value=>! /^[1-9][0-9]{0,18}$/.test(value)||BigInt(value)>9223372036854775807n)
+      ||! /^[a-f0-9]{32}$/.test(query.launch_id)||!['0','1','2'].includes(query.probe_sequence)||! /^[a-f0-9]{64}$/.test(query.receipt_sha256)
+      ||query.prior_launch_id!==undefined&&(!/^[a-f0-9]{32}$/.test(query.prior_launch_id)||query.prior_launch_id===query.launch_id)))
+    throw new TypeError('invalid exact Quick Ping Raw scope')
+  const rawTask=/^\/api\/v2\/integer\/collection-history\/([1-9][0-9]{0,18})\/raw$/.exec(apiPath)
+  if(rawTask&&(!/^[1-9][0-9]{0,18}$/.test(query.site_id)||BigInt(query.site_id)>9223372036854775807n
+      ||BigInt(rawTask[1])>9223372036854775807n||!/^[a-f0-9]{32}$/.test(query.requested_launch_id)))
+    throw new TypeError('invalid native Raw scope')
+  if (apiPath === '/api/v2/integer/heartbeat/history') {
+    const validId = (value: string | undefined): boolean => Boolean(value && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n)
+    if (!validId(query.site_id) || !/^[a-f0-9]{32}$/.test(query.launch_id) || !/^[a-f0-9]{32}$/.test(query.prior_launch_id)
+      || query.prior_launch_id === query.launch_id || !validId(query.run_id) || !validId(query.sequence)) {
+      throw new TypeError('invalid exact Heartbeat Raw scope')
+    }
+  }
+  if (apiPath === '/api/v2/integer/syslog/history/raw') {
+    const validId = (value: string | undefined): boolean => Boolean(value && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n)
+    if (!validId(query.site_id) || !validId(query.run_id) || !validId(query.session_id)
+      || !validId(query.raw_stream_id) || !validId(query.segment_id)
+      || !/^[a-f0-9]{32}$/.test(query.requested_launch_id) || !/^[a-f0-9]{32}$/.test(query.capture_launch_id)
+      || !/^[a-f0-9]{64}$/.test(query.raw_sha256)) {
+      throw new TypeError('invalid exact Syslog History Raw scope')
+    }
+  }
+  if (apiPath === '/api/v2/integer/history-index/syslog-facts') {
+    const validId = (value: string | undefined): boolean => Boolean(value && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n)
+    const validNs = (value: string | undefined): boolean => Boolean(value && /^(?:0|[1-9][0-9]{0,18})$/.test(value) && BigInt(value) <= 9223372036854775807n)
+    const cursor = ['after_received_ns','after_session_id','after_raw_stream_id','after_sequence']
+    const unassociated = 'source_ip' in query || 'mapping_state' in query
+    const validSelection = unassociated
+      ? /^[0-9a-f:.]{1,45}$/.test(query.source_ip ?? '') && ['UNMAPPED','AMBIGUOUS'].includes(query.mapping_state)
+        && !['device_id','address_id','run_id','session_id','transport','keyword'].some(key => key in query)
+      : validId(query.device_id) && validId(query.address_id)
+    if (!validId(query.site_id) || !/^[a-f0-9]{32}$/.test(query.requested_launch_id)
+      || !validSelection
+      || !validNs(query.received_from_ns) || !validNs(query.received_before_ns)
+      || BigInt(query.received_from_ns) >= BigInt(query.received_before_ns)
+      || BigInt(query.received_before_ns) - BigInt(query.received_from_ns) > 31n * 86_400_000_000_000n
+      || !validId(query.raw_run_id) || !validId(query.raw_segment_id) || !validId(query.raw_session_id)
+      || !validId(query.raw_stream_id) || !validId(query.raw_sequence) || !validNs(query.raw_received_ns)
+      || BigInt(query.raw_received_ns) < BigInt(query.received_from_ns) || BigInt(query.raw_received_ns) >= BigInt(query.received_before_ns)
+      || !['NATIVE_CAPTURE','MACHINE_RETURN'].includes(query.raw_origin)
+      || !/^[a-f0-9]{64}$/.test(query.raw_sha256) || !/^[a-f0-9]{64}$/.test(query.segment_receipt_sha256)
+      || cursor.some(key => key in query) && !cursor.every(key => key in query)
+      || 'after_received_ns' in query && !validNs(query.after_received_ns)
+      || ['after_session_id','after_raw_stream_id','after_sequence'].some(key => key in query && !validId(query[key]))
+      || 'run_id' in query && query.run_id !== query.raw_run_id
+      || 'session_id' in query && query.session_id !== query.raw_session_id
+      || 'limit' in query && (!/^[0-9]+$/.test(query.limit) || Number(query.limit) < 1 || Number(query.limit) > 64)
+      || 'transport' in query && !['TCP','UDP'].includes(query.transport)
+      || 'keyword' in query && (query.keyword.length > 128 || /[\x00-\x1f\x7f]/.test(query.keyword))) {
+      throw new TypeError('invalid exact enrolled Syslog Raw scope')
+    }
+  }
+  const exactMrAcRaw=v2MrAcRawDownloadPath.exec(apiPath)
+  if(exactMrAcRaw&&([query.site_id,query.device_id,query.address_id,query.session_id,exactMrAcRaw[1]].some(value=>
+      !/^[1-9][0-9]{0,18}$/.test(value)||BigInt(value)>9223372036854775807n)||
+      !/^[a-f0-9]{32}$/.test(query.requested_launch_id)||!['PRIMARY','BACKUP'].includes(query.role)||!/^[a-f0-9]{64}$/.test(query.receipt_sha256)))
+    throw new TypeError('invalid exact native MR/AC Raw scope')
+  if(apiPath==='/api/v2/integer/catalog/trackside-ap/export'){
+    const validId=(value:string|undefined)=>Boolean(value&&/^[1-9][0-9]{0,18}$/.test(value)&&BigInt(value)<=9223372036854775807n)
+    const values=query.selected_ids?.split(',')??[]
+    const filters=['ap_name','station','station_id','organization_id','include_descendants','planning_state','query'].filter(k=>k in query)
+    const evidence=['optical_state','association_state','optical_anomaly_only'].filter(k=>k in query)
+    const anomalyOnly = query.optical_anomaly_only === '1'
+    const settingsVersion = query.expected_optical_settings_version
+    const hasSettingsDigest = /^[a-f0-9]{64}$/.test(settingsVersion ?? '')
+    if(!validId(query.site_id)||!/^[a-f0-9]{32}$/.test(query.requested_launch_id)||!['selected','filtered'].includes(query.mode)
+        ||(query.mode==='selected'?(!values.length||values.length>64||new Set(values).size!==values.length||!values.every(validId)||filters.length>0||evidence.length>0)
+          :('selected_ids' in query||(!anomalyOnly&&!filters.some(k=>k!=='include_descendants'))))
+        ||('optical_anomaly_only' in query&&!['0','1'].includes(query.optical_anomaly_only))
+        ||(anomalyOnly&&!hasSettingsDigest)
+        ||('optical_state' in query&&!['observed','rx_unavailable','ambiguous','not_observed','unavailable'].includes(query.optical_state))
+        ||('association_state' in query&&!['reported_ip_match','ambiguous','not_observed','unavailable'].includes(query.association_state))
+        ||('planning_state' in query&&!['segment_recorded','not_recorded'].includes(query.planning_state))
+        ||(settingsVersion!==undefined&&settingsVersion!=='none'&&!hasSettingsDigest)
+        ||('station_id' in query&&(!validId(query.station_id)||'station' in query))
+        ||('organization_id' in query&&(!validId(query.organization_id)||'station' in query||'station_id' in query))
+        ||('include_descendants' in query&&(!['0','1'].includes(query.include_descendants)||!('organization_id' in query)))
+        ||['ap_name','station','query'].some(k=>k in query&&(!query[k]||query[k].trim()!==query[k]||query[k].length>200||/[\x00-\x1f]/.test(query[k]))))
+      throw new TypeError('invalid exact trackside AP export scope')
+  }
+  if(apiPath==='/api/v2/integer/catalog/switch-port-inventory/optical-history/export') {
+    const validId=(value:string|undefined)=>Boolean(value&&/^[1-9][0-9]{0,18}$/.test(value)&&BigInt(value)<=9223372036854775807n)
+    const tasks=query.task_ids?.split(',')??[],sessions=query.session_ids?.split(',')??[],receipts=query.receipt_sha256s?.split(',')??[]
+    if(!['site_id','device_id','address_id','from_ns','before_ns'].every(key=>validId(query[key]))
+      ||BigInt(query.before_ns)<=BigInt(query.from_ns)||BigInt(query.before_ns)-BigInt(query.from_ns)>31n*86400n*1000000000n
+      ||!/^[a-f0-9]{32}$/.test(query.requested_launch_id)||!query.interface||query.interface.trim()!==query.interface
+      ||query.interface.length>80||/[\x00-\x1f\x7f]/.test(query.interface)
+      ||!tasks.length||tasks.length>8||sessions.length!==tasks.length||receipts.length!==tasks.length
+      ||new Set(tasks).size!==tasks.length||!tasks.every(validId)||!sessions.every(validId)||!receipts.every(value=>/^[a-f0-9]{64}$/.test(value)))
+      throw new TypeError('invalid exact switch optical History export scope')
+  }
+  if(apiPath==='/api/v2/integer/catalog/ac-fit-ap-resources/export'){
+    const validId=(value:string|undefined)=>Boolean(value&&/^[1-9][0-9]{0,18}$/.test(value)&&BigInt(value)<=9223372036854775807n)
+    if(!['site_id','ac_id','address_id','source_id','generation_id','observed_at_ns'].every(key=>validId(query[key]))
+        ||!/^[a-f0-9]{32}$/.test(query.requested_launch_id)||!/^[a-f0-9]{64}$/.test(query.evidence)
+        ||!['PRIMARY','BACKUP'].includes(query.role)||query.address.length>45||!/^[0-9a-fA-F:.]+$/.test(query.address))
+      throw new TypeError('invalid native AC Current snapshot export scope')
+  }
+  if (apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export') {
+    const validId = (value: string | undefined): boolean => Boolean(value && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n)
+    const selected=query.selected_ids?.split(',')??[]
+    if(!validId(query.site_id)||!validId(query.ac_id)||!/^[a-f0-9]{32}$/.test(query.requested_launch_id)
+        ||!['filtered','selected','all'].includes(query.mode)||(query.mode==='selected')!==('selected_ids' in query)
+        ||(query.mode!=='filtered'&&['search','org_id','unassigned'].some(key=>key in query))
+        ||('selected_ids' in query&&(!selected.length||selected.length>64||new Set(selected).size!==selected.length||!selected.every(validId)))
+        ||('org_id' in query&&!validId(query.org_id))
+        ||('unassigned' in query&&(query.unassigned!=='true'||'org_id' in query))
+        ||('search' in query&&(!query.search||query.search.length>100||query.search.trim()!==query.search||/[\x00-\x1f]/.test(query.search))))
+      throw new TypeError('invalid native FIT-AP workbook scope')
+  }
+  if (apiPath === '/api/v2/integer/local-diagnostic/wireless-export') {
+    const rows=query.rows.split(',')
+    if(!/^[1-9][0-9]{0,18}$/.test(query.site_id)||BigInt(query.site_id)>9223372036854775807n||!/^[a-f0-9]{32}$/.test(query.requested_launch_id)
+      ||!/^[a-f0-9]{32}$/.test(query.scan_ref)||!['csv','xlsx'].includes(query.format)||rows.length>256||new Set(rows).size!==rows.length
+      ||!rows.every(row=>/^(?:0|[1-9][0-9]{0,2})$/.test(row)&&Number(row)<256))throw new TypeError('invalid exact wireless observation export scope')
+  }
+  if (apiPath === '/api/v2/integer/catalog/rail-base-data/export') {
+    if (!/^[1-9][0-9]{0,18}$/.test(query.site_id)||BigInt(query.site_id)>9223372036854775807n
+      ||!/^[a-f0-9]{32}$/.test(query.requested_launch_id)||!['stations','segments','vehicles'].includes(query.category))
+      throw new TypeError('invalid native rail base-data export scope')
+  }
+  if (apiPath === '/api/v2/integer/catalog/device-archive/export') {
+    const validId = (value: string | undefined): boolean => Boolean(value && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n)
+    const selected = query.selected_ids?.split(',') ?? []
+    if (!validId(query.site_id) || !/^[a-f0-9]{32}$/.test(query.requested_launch_id)
+      || ('mode' in query && query.mode !== 'selected')
+      || ('format' in query && !['csv','xlsx'].includes(query.format))
+      || (query.mode === 'selected') !== ('selected_ids' in query)
+      || ('selected_ids' in query && (!selected.length || selected.length > 100 || new Set(selected).size !== selected.length || !selected.every(validId)
+        || ['org_id','unassigned','kind','search'].some(key => key in query)))
+      || ('org_id' in query && !validId(query.org_id))
+      || ('unassigned' in query && (query.unassigned !== 'true' || 'org_id' in query))
+      || ('kind' in query && !['switch', 'ac', 'fit_ap', 'mr', 'other'].includes(query.kind))
+      || ('search' in query && (!query.search || query.search.length > 100 || query.search.trim() !== query.search || /[\x00-\x1f]/.test(query.search)))) {
+      throw new TypeError('invalid native V2 device archive export scope')
+    }
+  }
+  if (apiPath === '/api/v2/integer/unattended/history/export') {
+    validateNativeUnattendedExportScope(query, true)
+  }
+  if (v2LocalMeshReportDownloadPath.test(apiPath)) {
+    if (!/^[1-9][0-9]{0,18}$/.test(query.site_id) || BigInt(query.site_id) > 9223372036854775807n
+      || !/^[a-f0-9]{32}$/.test(query.requested_launch_id)) throw new TypeError('invalid local MESH report scope')
+  }
+  const localMeshRaw = v2LocalMeshRawDownloadPath.exec(apiPath)
+  if (localMeshRaw) {
+    if (![localMeshRaw[1], query.site_id, query.session_id].every(id =>
+      /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n)
+      || !/^[a-f0-9]{32}$/.test(query.requested_launch_id) || !/^[a-f0-9]{32}$/.test(query.origin_launch_id)
+      || !/^[a-f0-9]{64}$/.test(query.raw_sha256)) throw new TypeError('invalid local MESH raw history scope')
+  }
+  if (apiPath === '/api/v2/integer/history-index/mesh-observation-export') {
+    validateNativeUnattendedExportScope({...query,operation:'QUICK_PING'})
+    const validCommandScope = 'include_raw_only' in query
+      ? query.include_raw_only === 'true' && query.origin === 'NATIVE_CAPTURE'
+        && ['MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'MR_CHANNEL_BUSY', 'MR_RADIO_STATISTICS'].includes(query.operation)
+      : ['MR_MESH_LINK', 'AC_MESH_LINK'].includes(query.operation) && ['NATIVE_CAPTURE', 'MACHINE_RETURN'].includes(query.origin)
+    if (!['PRIMARY','BACKUP'].includes(query.role) || !validCommandScope) throw new TypeError('invalid exact Mesh-Link export scope')
+  }
+  if (apiPath === '/api/v2/integer/history-index/syslog-unassociated-export') {
+    // Site/time gate without any invented mapped identity. The backend
+    // independently verifies canonical IP and exact saved mapping state.
+    validateNativeUnattendedExportScope({...query,operation:'SYSLOG'})
+    if(!/^[0-9a-f:.]{1,45}$/.test(query.source_ip)||!['UNMAPPED','AMBIGUOUS'].includes(query.mapping_state)) {
+      throw new TypeError('invalid exact unassociated Syslog export scope')
+    }
+  }
+  if (apiPath === '/api/v2/integer/history-index/wmesh-event-export') {
+    // Reuse the exact integer target and UTC half-open range gate. WMESH
+    // stays 24h; explicit SYSLOG_ALL permits 31d for this selected address.
+    validateNativeUnattendedExportScope({...query,operation:'QUICK_PING'})
+    const validMac= /^(?:[a-f0-9]{12}|(?:[a-f0-9]{2}:){5}[a-f0-9]{2}|(?:[a-f0-9]{2}-){5}[a-f0-9]{2}|(?:[a-f0-9]{4}-){2}[a-f0-9]{4}|(?:[a-f0-9]{4}\.){2}[a-f0-9]{4})$/i
+    const allSyslog=query.event_type==='SYSLOG_ALL'
+    const wideRange=allSyslog||query.event_type==='APMGR_ALL'
+    if (!['PRIMARY','BACKUP'].includes(query.role) || (!wideRange && Date.parse(query.before_at)-Date.parse(query.from_at)>86_400_000)
+       || !['WMESH_ALL','MESH_LINKUP','MESH_LINKDOWN','MESH_ACTIVELINK_SWITCH','IFNET_PHY_UPDOWN','MR_LOG','APMGR_ALL','SYSLOG_ALL'].includes(query.event_type)
+       || ((allSyslog||query.event_type==='APMGR_ALL') && ('mac' in query || 'mac_field' in query || 'keyword' in query))
+       || ('mac_field' in query && !['PEER','RADIO'].includes(query.mac_field))
+       || ('mac' in query && (!validMac.test(query.mac) || ['IFNET_PHY_UPDOWN','MR_LOG'].includes(query.event_type)))
+       || ('keyword' in query && query.keyword.length>256)) {
+      throw new TypeError('invalid exact V2 WMESH event export scope')
+    }
+  }
+
+}
+
+function validateNativeUnattendedExportScope(query: Record<string, string>, allowTargets = false): void {
+  const validId = (value: string | undefined): boolean => Boolean(value && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n)
+  const exactUtc = (value: string): number => {
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return NaN
+    const millis = Date.parse(value)
+    return Number.isFinite(millis) && new Date(millis).toISOString() === value ? millis : NaN
+  }
+  const from = exactUtc(query.from_at), before = exactUtc(query.before_at)
+  const validRole = (role: unknown) => role === 'PRIMARY' || role === 'BACKUP'
+  let validTargets = false
+  if ('targets' in query && allowTargets && !('device_id' in query) && !('address_id' in query) && !('role' in query)) {
+    try {
+      const targets: unknown = JSON.parse(query.targets)
+      validTargets = Array.isArray(targets) && targets.length >= 1 && targets.length <= 16
+        && targets.every(t => Array.isArray(t) && t.length === 3
+          && typeof t[0] === 'string' && validId(t[0]) && typeof t[1] === 'string' && validId(t[1]) && validRole(t[2]))
+        && new Set(targets.map(t => t[0] + ':' + t[1])).size === targets.length
+    } catch { validTargets = false }
+  }
+  if (!validId(query.site_id) || !/^[a-f0-9]{32}$/.test(query.requested_launch_id)
+    || query.format !== 'json' || !Number.isFinite(from) || !Number.isFinite(before)
+    || from < 0 || before > 9223372036854 || before <= from || before - from > 31 * 86_400_000
+    || ('collection_id' in query && (!['HEARTBEAT', 'QUICK_PING'].includes(query.operation) || 'targets' in query || !validId(query.collection_id)))
+    || (allowTargets && (('role' in query && (!validRole(query.role) || query.operation === 'SYSLOG'))
+      || ((query.operation === 'QUICK_PING' || query.operation === 'FIT_AP_OPTICAL') && !('targets' in query) && !validRole(query.role))))
+    || (query.operation === 'PROBE_COMBINED' && !validTargets)
+    || (query.operation === 'FIT_AP_OPTICAL' && ('targets' in query || !('device_id' in query) || !('address_id' in query) || !('role' in query)))
+    || (query.operation === 'HEARTBEAT' || query.operation === 'QUICK_PING' || query.operation === 'PROBE_COMBINED' || query.operation === 'FIT_AP_OPTICAL'
+      ? ('targets' in query ? !validTargets : !validId(query.device_id) || !validId(query.address_id))
+      : query.operation !== 'SYSLOG' || 'device_id' in query || 'address_id' in query || 'targets' in query)) {
+    throw new TypeError('invalid native V2 unattended export scope')
   }
 }
 

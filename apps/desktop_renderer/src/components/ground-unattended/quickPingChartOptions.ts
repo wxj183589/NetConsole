@@ -1,7 +1,7 @@
 import { createMultiSeriesTimeChartBaseOption } from '../charts/multiSeriesTimeChart'
 import { formatTimelineMetricValue, timelineMetricDefinition } from '../rail-timeline/timelineMetricPresentation'
 import type { NetConsoleChartTokens } from '../../theme/echarts'
-import { PING_CHART_COLORS, isPingFailureStatus, isPingUncertainStatus, pingPointValues, pingTooltipFormatter, type PingChartPoint } from './pingChartStatus'
+import { PING_CHART_COLORS, PING_NO_REPLY_LABEL, PING_REPLY_LABEL, isPingFailureStatus, isPingUncertainStatus, pingPointValues, pingTooltipFormatter, type PingChartPoint } from './pingChartStatus'
 
 const MAX_RENDERED_PING_SAMPLES = 4_000
 const MAX_SAMPLES_PER_BUCKET = 8
@@ -10,7 +10,7 @@ export function quickPingChartOption(
   rows: Array<Record<string, unknown>>, intervalMs: number, theme: NetConsoleChartTokens,
   gapPolicy: { connectNulls: false } = { connectNulls: false },
   viewport?: { start: string; end: string }, selectedTime = '', fullDomain?: { start: string; end: string },
-  secondLossBuckets: Array<Record<string, unknown>> = [],
+  secondLossBuckets: Array<Record<string, unknown>> = [], discreteSamples = false,
 ): Record<string, unknown> {
   const axisStart = Date.parse(fullDomain?.start || '')
   const axisEnd = Date.parse(fullDomain?.end || '')
@@ -90,17 +90,32 @@ export function quickPingChartOption(
     xAxis: { type: 'time', min: fullStart, max: fullEnd, axisPointer: { show: true, snap: false } },
     tooltip: {
       trigger: 'axis', appendToBody: false, confine: true,
+      ...(discreteSamples ? { axisPointer: { axis: 'x' } } : {}),
       extraCssText: 'pointer-events:none;max-width:360px;max-height:220px;overflow:hidden',
-      formatter: (params: unknown) => pingTooltipFormatter(points, params),
+      formatter: (params: unknown) => pingTooltipFormatter(points, params, discreteSamples),
     },
     yAxis: [
       { type: 'value', name: metric.axisUnit, min: metric.axisMin, axisLabel: { formatter: (value: number) => formatTimelineMetricValue('ping_rtt', value) } },
-      { type: 'value', name: '%', min: 0, max: 100, axisLabel: { formatter: (value: number) => formatTimelineMetricValue('ping_loss', value) }, splitLine: { show: false } },
-      { type: 'category', data: ['UNKNOWN'], show: false },
+      ...(discreteSamples ? [
+        { type: 'category', position: 'right', data: [PING_REPLY_LABEL, PING_NO_REPLY_LABEL], splitLine: { show: false } },
+      ] : [
+        { type: 'value', name: '%', min: 0, max: 100, axisLabel: { formatter: (value: number) => formatTimelineMetricValue('ping_loss', value) }, splitLine: { show: false } },
+        { type: 'category', data: ['UNKNOWN'], show: false },
+      ]),
     ],
-    series: targetKeys.flatMap((target) => {
-      const data = buildSeriesData(target)
+    series: targetKeys.flatMap<Record<string, unknown>>((target) => {
       const suffix = targetKeys.length > 1 ? ` · ${target}` : ''
+      if (discreteSamples) {
+        const replies = renderedPoints.filter((point) => point.target === target && point.status === 'SUCCESS')
+        const noReplies = renderedPoints.filter((point) => point.target === target && isPingFailureStatus(point.status))
+        return [
+          { id: `ping_rtt:${target}`, name: `RTT（ms）${suffix}`, type: 'scatter', symbolSize: 8, data: replies.filter((point) => point.rtt !== null).map((point) => [point.time, point.rtt]), itemStyle: { color: PING_CHART_COLORS.rtt },
+            ...(target===targetKeys[0]&&selectedTime&&Number.isFinite(Date.parse(selectedTime))?{markLine:{silent:true,symbol:'none',data:[{xAxis:Date.parse(selectedTime)}]}}:{}) },
+          { id: `ping_success:${target}`, name: `${PING_REPLY_LABEL}${suffix}`, type: 'scatter', yAxisIndex: 1, symbolSize: 8, data: replies.map((point) => [point.time, PING_REPLY_LABEL]), itemStyle: { color: PING_CHART_COLORS.success } },
+          { id: `ping_failure:${target}`, name: `${PING_NO_REPLY_LABEL}${suffix}`, type: 'scatter', yAxisIndex: 1, symbolSize: 8, data: noReplies.map((point) => [point.time, PING_NO_REPLY_LABEL]), itemStyle: { color: PING_CHART_COLORS.failure } },
+        ]
+      }
+      const data = buildSeriesData(target)
       return [
         { id: `ping_rtt:${target}`, name: `RTT（ms）${suffix}`, type: 'line', showSymbol: false, ...gapPolicy, data: data.rtt, lineStyle: { color: PING_CHART_COLORS.rtt }, itemStyle: { color: PING_CHART_COLORS.rtt }, markLine: selectedTime ? { silent: true, symbol: 'none', data: [{ xAxis: Date.parse(selectedTime) }] } : { data: [] }, tooltip: { valueFormatter: (value: number | null) => formatTimelineMetricValue('ping_rtt', value) } },
         { id: `ping_success:${target}`, name: `连通${suffix}`, type: 'line', yAxisIndex: 1, showSymbol: true, symbolSize: 6, ...gapPolicy, data: data.success, lineStyle: { color: PING_CHART_COLORS.success, width: 2 }, itemStyle: { color: PING_CHART_COLORS.success }, tooltip: { valueFormatter: (value: number | null) => formatTimelineMetricValue('ping_loss', value) } },

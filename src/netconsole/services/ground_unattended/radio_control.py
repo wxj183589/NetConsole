@@ -3,11 +3,10 @@ from __future__ import annotations
 import hashlib
 import uuid
 from datetime import datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from netconsole.repositories.ground_unattended_repository import (
-    GroundUnattendedRepository,
-)
+if TYPE_CHECKING:
+    from netconsole.repositories.ground_unattended_repository import GroundUnattendedRepository
 
 
 HIGH_CONFIDENCE_SECONDS = 3.0

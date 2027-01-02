@@ -1,4 +1,4 @@
-import type { PlatformAdapter } from './types'
+import type { PlatformAdapter, TextDownloadRequest, TextDownloadResult } from './types'
 import type { BackendDownloadRequest } from '../../../desktop_electron/src/shared/bridge'
 import { requestTaskCenterOpen } from '../task-center/events'
 
@@ -35,6 +35,7 @@ export function createBrowserAdapter(apiBaseUrl = '', developmentToken = ''): Pl
     refreshSiteContext: async () => undefined,
     chooseSavePath: async () => ({ cancelled: true }),
     downloadBackendResource: async (value) => startBrowserDownload(value, baseUrl),
+    downloadTextFile: async (value) => startBrowserTextDownload(value),
     openTaskWindow: async (context) => {
       requestTaskCenterOpen(context)
       return { success: true }
@@ -123,6 +124,28 @@ function startBrowserDownload(
   document.body.append(anchor)
   anchor.click()
   anchor.remove()
+  return { status: 'started' }
+}
+
+export function startBrowserTextDownload(
+  value: TextDownloadRequest,
+): TextDownloadResult {
+  if (typeof value.fileName !== 'string' || !value.fileName.trim() || typeof value.text !== 'string') {
+    return { status: 'failed', error: '文本下载参数无效' }
+  }
+  if (typeof document === 'undefined' || !document.body) {
+    return { status: 'failed', error: '浏览器下载环境不可用' }
+  }
+  const blob = new Blob([value.text], { type: value.mimeType || 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = value.fileName.trim()
+  anchor.hidden = true
+  document.body.append(anchor)
+  anchor.click()
+  anchor.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1_000)
   return { status: 'started' }
 }
 

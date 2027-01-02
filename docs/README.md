@@ -1,11 +1,14 @@
 # NetConsole 文档
 
+NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。 [V2 架构与证据](architecture/netconsole-v2/README.md) · [整数身份与四库](architecture/netconsole-v2/V2-INTEGER-FOUNDATION.md)
+
 本文档集描述当前的 Electron Desktop + Vue Renderer + FastAPI/Python Core 产品。生产代码、测试、Feature Registry 和构建脚本优先于文档；行为变化时必须在同一改动中更新对应文档。
 
 ## Current Architecture
 
 - [总体架构](./ARCHITECTURE.md)：当前分层、运行形态、任务、导出、数据与安全边界。
 - [架构专题](./architecture/README.md)：Electron Desktop、Backend Runtime、Native Bridge、Feature 与重构地图。
+- [NetConsole V2 全项目研发与验收台账](./architecture/netconsole-v2/V2-PRODUCT-EXECUTION-MATRIX.md)：产品 R0～R3、任务依赖、34 模块与验收证据。
 - [数据布局](./storage/DATA_LAYOUT.md)：业务数据根、局点目录、运行数据与生命周期。
 - [真实数据根验证](./storage/DATA_ROOT_VALIDATION.md)：2026-08-21 Production/Development 历史验证记录；当前 Authority 以活动数据根文档为准。
 
@@ -27,7 +30,7 @@
 ## Build & Release
 
 - [构建与发布](./release/BUILD_AND_RELEASE.md)：Python Backend、Electron、NSIS、Agent 和制品验证。
-- [发布专题](./release/README.md)：版本、Full/Customer、第三方依赖和正式包状态。
+- [发布专题](./release/README.md)：版本、V2 Portable/NSIS、第三方依赖和正式包状态。
 
 ## Core Domains
 

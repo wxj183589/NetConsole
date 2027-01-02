@@ -4,7 +4,7 @@ export interface HistoryV2ParitySnapshot {
   source_ids: string[]
   start_time: string
   end_time: string
-  points: Array<Pick<HistoryV2Point, 'timestamp' | 'metric' | 'value' | 'unit' | 'source_id'>>
+  points: Array<Pick<HistoryV2Point, 'timestamp' | 'metric' | 'value' | 'state' | 'unit' | 'source_id'>>
   extrema: Record<string, { min: number | null; max: number | null }>
   event_count: number
   gap_count: number
@@ -26,10 +26,12 @@ export function snapshotHistoryV2(result: HistoryV2Result, archiveStatus = 'fixt
     source_ids: [...new Set(result.points.map((point) => point.source_id))].sort(),
     start_time: result.query.start_time,
     end_time: result.query.end_time,
-    points: result.points.map(({ timestamp, metric, value, unit, source_id }) => ({ timestamp, metric, value, unit, source_id })),
+    points: result.points.map(({ timestamp, metric, value, state, unit, source_id }) => ({ timestamp, metric, value, state, unit, source_id })),
     extrema,
     event_count: result.events.length,
-    gap_count: result.points.filter((point) => point.value === null || point.data_quality === 'gap').length,
+    gap_count: result.points.filter((point) => point.state
+      ? point.state === 'GAP'
+      : point.value === null || point.data_quality === 'gap').length,
     archive_status: archiveStatus,
   }
 }
@@ -53,6 +55,10 @@ export function compareHistoryV2Parity(
     }
     if (left.value == null ? right.value != null : right.value == null || Math.abs(left.value - right.value) > valueTolerance) {
       differences.push(`point_value:${index}`)
+      break
+    }
+    if (left.state !== right.state) {
+      differences.push(`point_state:${index}`)
       break
     }
   }

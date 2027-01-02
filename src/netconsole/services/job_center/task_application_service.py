@@ -429,6 +429,14 @@ class TaskApplicationService:
 
     def active_task_snapshot(self) -> dict[str, int]:
         snapshot = self.runtime.active_snapshot()
+        # Integer owners and native Quick Ping use the same host budget but do
+        # not belong to TaskRuntime; expose that admission to restart guards.
+        from netconsole.services.job_center.local_process_adapter import default_process_budget
+
+        budget = default_process_budget().snapshot()
+        snapshot["process_budget_active"] = budget.active
+        snapshot["process_budget_limit"] = budget.limit
+        snapshot["process_budget_rejected"] = budget.rejected
         try:
             sites = set(self._repositories) or {self.site_name}
             snapshot["active_tasks"] = sum(

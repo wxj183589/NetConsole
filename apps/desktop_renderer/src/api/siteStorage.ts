@@ -6,6 +6,7 @@ export interface SiteRecord {
   line_name?: string | null
   project_type?: string | null
   path?: string
+  registry_revision?: string
   created_at: string
   updated_at: string
   remark: string
@@ -160,6 +161,26 @@ export interface SitePackageConflict {
   base_value: unknown
   local_value: unknown
   returned_value: unknown
+  resolvable?: boolean
+}
+
+export interface SiteReturnLldpCounts {
+  already_present: number
+  skipped: number
+  existing_raw_unverified?: number
+  reason?: 'ambiguous_batch' | 'existing_history' | 'existing_ap' | 'outside_supported_scope_or_evidence' | 'unverified_return' | 'raw_only'
+}
+
+export interface SiteReturnImportReceipt {
+  result?: {
+    lldp_history?: SiteReturnLldpCounts & { imported: number }
+    idempotent_replay?: boolean
+    deletion_requests_ignored?: number
+  }
+}
+
+export function getSiteReturnImportReceipt(taskId: string): Promise<SiteReturnImportReceipt> {
+  return apiRequest(`/api/tasks/${encodeURIComponent(taskId)}`)
 }
 
 export interface SitePackageInspection {
@@ -167,6 +188,7 @@ export interface SitePackageInspection {
   engineering_conflict_reason?: string
   engineering_merge?: {
     inserts: number; updates: number; conflicts: string[]; unmatched_ap_refs: string[]; preview_token: string; new_files?: number
+    device_conflict_counts?: Partial<Record<'DEVICE_LOCAL_ID_COLLISION' | 'DEVICE_STABLE_UUID_CONTENT_CONFLICT' | 'DEVICE_STABLE_UUID_DIFFERENT_LOCAL_ID', number>>
     publications: { project_id: string; before_version: string; after_version: string; points: {
       point_id: string; code?: string; kind: string; fields: Record<string, [unknown, unknown]>
     }[] }[]
@@ -190,6 +212,7 @@ export interface SitePackageInspection {
   updated_records?: number
   duplicate_records?: number
   unsupported_records?: number
+  lldp_history?: SiteReturnLldpCounts & { admitted: number }
   deletion_requests?: number
   conflict_count: number
   conflicts: SitePackageConflict[]
@@ -197,6 +220,7 @@ export interface SitePackageInspection {
   estimated_additional_bytes: number
   create_snapshot?: boolean
   can_import: boolean
+  structured_recovery_pending?: boolean
   app_version?: string
   included_domains?: string[]
   portable_files?: { kind: 'drawing' | 'trackside_workbook' | 'terminal_display'; status: 'included' | 'missing' | 'external'; file_name?: string; row_count?: number }[]
@@ -206,6 +230,15 @@ export interface SitePackageInspection {
   encrypted: boolean
   credential_reentry_count: number
   table_preferences?: Record<string, unknown>
+}
+
+// All four values are independently supplied by the operator, not derived
+// from the package being checked.
+export interface SiteCollectionReturnAuthority {
+  package_sha256: string
+  site_uuid: string
+  baseline_id: string
+  source_package_id: string
 }
 
 export interface SiteConflictResolution {
@@ -231,7 +264,7 @@ export const SITE_OPERATION_AUTHORIZATION = {
 } as const
 
 export const listSites = () => apiRequest<SiteRecord[]>('/api/v1/sites')
-export const getActiveSite = () => apiRequest<SiteRecord>('/api/v1/sites/active')
+export const getActiveSite = (signal?: AbortSignal) => apiRequest<SiteRecord>('/api/v1/sites/active', signal ? { signal } : undefined)
 export const getActiveSiteRuntimeContext = () => apiRequest<{
   active_site_id: string
   registry_revision: string
@@ -268,13 +301,18 @@ export interface SiteActivationResult {
 }
 
 export const activateSite = (siteId: string, authorizationToken = SITE_OPERATION_AUTHORIZATION.activate) => apiRequest<SiteActivationResult>(`/api/v1/sites/${encodeURIComponent(siteId)}/activate`, { method: 'POST', body: JSON.stringify({ confirmed: true, authorization_token: authorizationToken }) })
-export const inspectSitePackage = (packagePath: string, targetSiteId = '') => apiRequest<SitePackageInspection>('/api/v1/sites/import/inspect', { method: 'POST', body: JSON.stringify({ package_path: packagePath, target_site_id: targetSiteId }) })
+export const inspectSitePackage = (packagePath: string, targetSiteId = '', returnAuthority?: SiteCollectionReturnAuthority, signal?: AbortSignal) =>
+  apiRequest<SitePackageInspection>('/api/v1/sites/import/inspect', {
+    method: 'POST',
+    ...(signal ? { signal } : {}),
+    body: JSON.stringify({ package_path: packagePath, target_site_id: targetSiteId, ...(returnAuthority ? { return_authority: returnAuthority } : {}) }),
+  })
 export const exportSite = (siteId: string, destinationPath: string, packageType: SitePackageType = 'full_migration', tablePreferences: Record<string, unknown> = {}) => apiRequest<SiteTaskResponse>(`/api/v1/sites/${encodeURIComponent(siteId)}/export`, { method: 'POST', body: JSON.stringify({ destination_path: destinationPath, package_type: packageType, table_preferences: tablePreferences }) })
 export const exportLightweightBundle = (siteIds: string[], destinationPath: string, tablePreferences: Record<string, unknown>) => apiRequest<SiteTaskResponse>('/api/v1/sites/export-lightweight-bundle/v2', {
   method: 'POST',
   body: JSON.stringify({ site_ids: siteIds, destination_path: destinationPath, table_preferences: tablePreferences }),
 })
-export const importSite = (payload: { package_path: string; site_id?: string; display_name?: string; replace_site_id?: string; engineering_preview_token?: string; raw_only?: boolean; conflict_resolutions?: SiteConflictResolution[] }, authorizationToken = SITE_OPERATION_AUTHORIZATION.import) => apiRequest<SiteTaskResponse>('/api/v1/sites/import', { method: 'POST', body: JSON.stringify({ ...payload, authorization_token: authorizationToken }) })
+export const importSite = (payload: { package_path: string; site_id?: string; display_name?: string; replace_site_id?: string; engineering_preview_token?: string; raw_only?: boolean; conflict_resolutions?: SiteConflictResolution[]; return_authority?: SiteCollectionReturnAuthority }, authorizationToken = SITE_OPERATION_AUTHORIZATION.import) => apiRequest<SiteTaskResponse>('/api/v1/sites/import', { method: 'POST', body: JSON.stringify({ ...payload, authorization_token: authorizationToken }) })
 export const validateDataRoot = (path: string) => apiRequest<{ valid: boolean; path: string; free_bytes: number; disk?: DataRootSnapshot['disk']; recommended_data_root?: string }>('/api/v1/storage/data-root/validate', { method: 'POST', body: JSON.stringify({ path }) })
 export const migrateDataRoot = (path: string, authorizationToken = SITE_OPERATION_AUTHORIZATION.dataRootMigration) => apiRequest<SiteTaskResponse>('/api/v1/storage/data-root/migrate', { method: 'POST', body: JSON.stringify({ path, authorization_token: authorizationToken }) })
 export const migrateSite = (siteId: string, destinationRoot: string, authorizationToken = SITE_OPERATION_AUTHORIZATION.migrate) => apiRequest<SiteTaskResponse>(`/api/v1/sites/${encodeURIComponent(siteId)}/migrate`, { method: 'POST', body: JSON.stringify({ destination_root: destinationRoot, authorization_token: authorizationToken }) })

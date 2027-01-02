@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -532,7 +533,7 @@ class OnlineMrChartBuilder:
         if not self.db_path.exists():
             return []
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn:
                 interval_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(iperf_intervals)")}
                 if "bitrate_mbps" not in interval_columns:
                     return []
@@ -755,7 +756,7 @@ class OnlineMrChartBuilder:
     def _query(self, sql: str, params: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
         if not self.db_path.exists():
             return []
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             try:
                 return conn.execute(sql, params).fetchall()
             except sqlite3.Error:

@@ -24,7 +24,7 @@ class EmptyOnlineQuery:
 
 
 def create_mesh_analysis_fixture(
-    tmp_path: Path, *, site: str = "demo"
+    tmp_path: Path, *, site: str = "demo", conflicting_ap_identity: bool = False
 ) -> tuple[PathResolver, str, Path, Path, Path]:
     paths = PathResolver(app_root=tmp_path, data_root=tmp_path)
     Database(paths.site_db_path(site)).initialize()
@@ -67,7 +67,7 @@ def create_mesh_analysis_fixture(
         encoding="utf-8",
     )
     detail = parsed_dir / "mesh.mesh.sqlite"
-    _create_detail(detail)
+    _create_detail(detail, conflicting_ap_identity=conflicting_ap_identity)
     index = paths.mesh_mr_db_path(site, mr_name)
     with closing(sqlite3.connect(index)) as conn, conn:
         conn.executescript(
@@ -118,7 +118,7 @@ def create_mesh_analysis_fixture(
     return paths, f"{mr_id}:1", detail, raw, report
 
 
-def _create_detail(path: Path) -> None:
+def _create_detail(path: Path, *, conflicting_ap_identity: bool = False) -> None:
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.executescript(
             """
@@ -232,3 +232,7 @@ def _create_detail(path: Path) -> None:
                 establish_time = sample_time, local_signal_dbm = -53, peer_signal_dbm = -50;
             """
         )
+
+        if conflicting_ap_identity:
+            conn.execute("UPDATE mesh_links SET peer_ap_name='同名'")
+            conn.execute("UPDATE mesh_links SET peer_identity_status='ambiguous' WHERE id=3")

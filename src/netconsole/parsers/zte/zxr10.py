@@ -734,7 +734,7 @@ def parse_lldp_brief(
     if any(marker in lowered for marker in UNSUPPORTED_MARKERS):
         return ZteParseResult([], (), "COMMAND_UNSUPPORTED")
     if not text.strip():
-        return ZteParseResult([], (), "NO_NEIGHBOR")
+        return ZteParseResult([], ("show lldp neighbor brief 返回空响应",), "PARSE_FAILED")
     if "lldp" in lowered and any(
         marker in lowered for marker in ("disable", "disabled", "not enabled")
     ):
@@ -809,7 +809,7 @@ def parse_lldp_entries(
     if any(marker in lowered for marker in UNSUPPORTED_MARKERS):
         return ZteParseResult([], (), "COMMAND_UNSUPPORTED")
     if not text.strip():
-        return ZteParseResult([], (), "NO_NEIGHBOR")
+        return ZteParseResult([], ("show lldp entry 返回空响应",), "PARSE_FAILED")
     if any(
         marker in lowered
         for marker in ("no neighbor", "no lldp entry", "neighbor number: 0")

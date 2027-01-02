@@ -1,9 +1,9 @@
 // @vitest-environment happy-dom
 import { defineComponent } from 'vue'
 import { shallowMount } from '@vue/test-utils'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import HistoryV2Track from './HistoryV2Track.vue'
-import { createHistoryV2Track } from './historyV2Chart'
+import { createHistoryV2EventTrack, createHistoryV2Track } from './historyV2Chart'
 import type { HistoryV2Result } from '../../types/historyV2'
 
 const ElButtonStub = defineComponent({
@@ -28,6 +28,50 @@ const result: HistoryV2Result = {
 }
 
 describe('HistoryV2Track layout interactions', () => {
+  it('preserves event positions and selection without re-parsing clocks on cursor movement', async () => {
+    const start = Date.UTC(2026, 11, 10)
+    const stamp = (seconds: number) => new Date(start + seconds * 1000).toISOString()
+    const events: HistoryV2Result['events'] = Array.from({ length: 300 }, (_, index) => ({
+      event_id: `event-${index}`, timestamp: stamp(index === 0 ? -1 : index === 299 ? 301 : index), event_type: 'observation',
+      label: `Observation ${index}`, severity: 'info', source_id: 'synthetic', time_semantic: 'event_time',
+    }))
+    const initial = { ...result, events, full_start_time: stamp(0), full_end_time: stamp(300) }
+    const clocks = new Set([...events.map(event => event.timestamp), initial.full_start_time, initial.full_end_time])
+    const track = createHistoryV2EventTrack('ground')
+    const wrapper = shallowMount(HistoryV2Track, {
+      props: { result: initial, track, selectedTime: null, viewport: null },
+      global: { stubs: { 'el-button': ElButtonStub, 'el-tag': ElTagStub, HistoryV2Chart: true } },
+    })
+    const parse = vi.spyOn(Date, 'parse')
+    const dot = (index: number) => wrapper.findAll<HTMLButtonElement>('.event-dot')[index]!
+    try {
+      expect(dot(150).element.style.left).toBe('50%')
+      expect(dot(0).element.style.left).toBe('0%')
+      expect(dot(299).element.style.left).toBe('100%')
+      for (const index of [100, 150, 200]) {
+        await wrapper.setProps({ selectedTime: events[index]!.timestamp })
+        expect(dot(index).classes()).toContain('is-selected')
+        expect(dot(150).element.style.left).toBe('50%')
+      }
+      expect(parse.mock.calls.filter(([time]) => clocks.has(time))).toHaveLength(0)
+
+      await wrapper.setProps({ result: { ...initial, full_end_time: stamp(600) } })
+      expect(dot(150).element.style.left).toBe('25%')
+      const moved = { ...events[150]!, timestamp: stamp(60) }
+      await wrapper.setProps({ result: { ...initial, events: events.map((event, index) => index === 150 ? moved : event), full_end_time: stamp(600) } })
+      expect(dot(150).element.style.left).toBe('10%')
+      await dot(150).trigger('click')
+      expect(wrapper.emitted('select-time')).toEqual([[moved.timestamp]])
+      await wrapper.setProps({ track: { ...track, visible: false } })
+      expect(wrapper.find('.event-dot').exists()).toBe(false)
+      await wrapper.setProps({ track })
+      expect(dot(150).element.style.left).toBe('10%')
+    } finally {
+      parse.mockRestore()
+      wrapper.unmount()
+    }
+  })
+
   it('emits collapse, expand and bounded height changes without querying', async () => {
     const track = createHistoryV2Track({ key: 'ping_rtt', label: 'Ping RTT', unit: 'ms', category: 'Ping / Heartbeat', kind: 'continuous' })
     const wrapper = shallowMount(HistoryV2Track, {

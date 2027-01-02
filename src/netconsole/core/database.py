@@ -18,6 +18,7 @@ from netconsole.core.device_credential_store import (
     repair_device_credential_states,
 )
 from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
+from netconsole.core.legacy_device_schema_version import CURRENT_SCHEMA_VERSION
 from netconsole.core.storage.lldp_incidents import LLDP_INCIDENT_SCHEMA, backfill_missing_incidents
 from netconsole.core.rail_infrastructure_schema import (
     rail_infrastructure_schema,
@@ -35,8 +36,6 @@ from netconsole.core.startup_detailed_profile import startup_profile
 from netconsole.models.device_address import InvalidDeviceAddressError, normalize_ip_address
 from netconsole.utils.interface_normalize import normalize_interface_name
 
-
-CURRENT_SCHEMA_VERSION = "2026.12.15.trackside_ap_optical_lifecycle_v1"
 
 DEVICE_CLASSIFICATION_COLUMNS = (
     "project_phase",
@@ -410,6 +409,7 @@ def _trackside_ap_revision_schema(*, include_legacy_ap_metadata: bool = True) ->
         ),
         "trackside_ap_history_revision": (
             "ap_lldp_history",
+            "ac_fit_ap_connection_history",
             "ac_fit_ap_lldp_history",
             "ac_fit_ap_unauthenticated_history",
             "fit_ap_lldp_current",
@@ -539,6 +539,60 @@ CREATE TABLE IF NOT EXISTS collect_runs (
     error_message TEXT,
     created_at TEXT NOT NULL
 );
+"""
+
+TRACKSIDE_SWITCH_PUBLICATION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS trackside_switch_publications (
+    generation INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id TEXT NOT NULL,
+    device_uuid TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    run_uuid TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK(state IN (
+        'admitted', 'published', 'superseded', 'failed', 'cancelled', 'site_changed'
+    )),
+    lldp_status TEXT NOT NULL DEFAULT '',
+    UNIQUE(site_id, device_uuid, task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_trackside_switch_publications_scope
+    ON trackside_switch_publications(site_id, device_uuid, generation DESC);
+"""
+
+TRACKSIDE_FIT_AP_PUBLICATION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS trackside_fit_ap_publications (
+    generation INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id TEXT NOT NULL,
+    device_uuid TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    run_uuid TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK(state IN (
+        'admitted', 'published', 'superseded', 'failed', 'cancelled', 'site_changed'
+    )),
+    lldp_status TEXT NOT NULL DEFAULT '',
+    UNIQUE(site_id, device_uuid, task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_trackside_fit_ap_publications_scope
+    ON trackside_fit_ap_publications(site_id, device_uuid, generation DESC);
+"""
+
+TRACKSIDE_AC_RESOURCE_PUBLICATION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS trackside_ac_resource_publications (
+    generation INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id TEXT NOT NULL,
+    device_uuid TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    run_uuid TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK(state IN (
+        'admitted', 'published', 'superseded', 'failed', 'cancelled', 'site_changed'
+    )),
+    lldp_status TEXT NOT NULL DEFAULT '',
+    UNIQUE(site_id, device_uuid, task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_trackside_ac_resource_publications_scope
+    ON trackside_ac_resource_publications(site_id, device_uuid, generation DESC);
 """
 
 DEVICE_FACTS_SCHEMA = """
@@ -1122,6 +1176,31 @@ CREATE TABLE IF NOT EXISTS ac_fit_ap_resource_history (
 );
 CREATE INDEX IF NOT EXISTS idx_fit_ap_resource_history_ac_time
     ON ac_fit_ap_resource_history(ac_device_uuid, collected_at DESC, id DESC);
+"""
+
+AC_FIT_AP_CONNECTION_HISTORY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS ac_fit_ap_connection_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id TEXT NOT NULL,
+    site_key TEXT NOT NULL DEFAULT '',
+    ac_device_uuid TEXT NOT NULL,
+    ap_uuid TEXT NOT NULL,
+    ap_name TEXT NOT NULL DEFAULT '',
+    ap_mac TEXT NOT NULL DEFAULT '',
+    connection_ip TEXT NOT NULL DEFAULT '',
+    connection_state TEXT NOT NULL DEFAULT '',
+    connection_time TEXT NOT NULL DEFAULT '',
+    raw_time TEXT NOT NULL DEFAULT '',
+    resolved_time TEXT,
+    raw_line TEXT NOT NULL DEFAULT '',
+    collected_at TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'ac_connection_record',
+    created_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_ac_fit_ap_connection_history_ap_time
+    ON ac_fit_ap_connection_history(site_id, ap_uuid, collected_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_ac_fit_ap_connection_history_ac_time
+    ON ac_fit_ap_connection_history(ac_device_uuid, collected_at DESC, id DESC);
 """
 
 AP_EXTENSION_POINTS_SCHEMA = """
@@ -2683,6 +2762,21 @@ class Database:
         connection.execute("PRAGMA query_only = ON")
         startup_profile().increment("sqlite_readonly_connection_open")
         return connection
+
+    def ensure_trackside_switch_publication_schema(self) -> None:
+        """Add the operation-owned journal to older device stores on first use."""
+        from contextlib import closing
+
+        with closing(self.connect()) as conn:
+            if all(self._table_exists(conn, table) for table in (
+                "trackside_switch_publications", "trackside_fit_ap_publications", "trackside_ac_resource_publications",
+            )):
+                return
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                _execute_sql_script_in_transaction(conn, TRACKSIDE_SWITCH_PUBLICATION_SCHEMA)
+                _execute_sql_script_in_transaction(conn, TRACKSIDE_FIT_AP_PUBLICATION_SCHEMA)
+                _execute_sql_script_in_transaction(conn, TRACKSIDE_AC_RESOURCE_PUBLICATION_SCHEMA)
 
     def initialize(self, *, startup_policy: str = "default") -> None:
         if startup_policy not in {"default", "production_safe"}:
@@ -5457,6 +5551,9 @@ class Database:
             DEVICE_CREDENTIAL_STATE_SCHEMA,
             DEVICE_GROUPS_SCHEMA,
             COLLECT_RUNS_SCHEMA,
+            TRACKSIDE_SWITCH_PUBLICATION_SCHEMA,
+            TRACKSIDE_FIT_AP_PUBLICATION_SCHEMA,
+            TRACKSIDE_AC_RESOURCE_PUBLICATION_SCHEMA,
             DEVICE_FACTS_SCHEMA,
             DEVICE_INTERFACES_SCHEMA,
             DEVICE_OPTICAL_MODULES_SCHEMA,
@@ -5478,6 +5575,7 @@ class Database:
             AP_EXTENSION_POINTS_SCHEMA,
             AP_EXTENSION_IMPORT_BATCHES_SCHEMA,
             AC_FIT_AP_RESOURCE_HISTORY_SCHEMA,
+            AC_FIT_AP_CONNECTION_HISTORY_SCHEMA,
             AC_FIT_AP_UNAUTHENTICATED_SCHEMA,
             AC_FIT_AP_UNAUTHENTICATED_HISTORY_SCHEMA,
             AC_FIT_AP_UNAUTHENTICATED_SUMMARY_SCHEMA,

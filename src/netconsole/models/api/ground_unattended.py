@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import ipaddress
+from datetime import UTC, datetime
 from typing import Any, Literal, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import AwareDatetime, Field, field_validator, model_validator
 
+from netconsole.core.v2_collection_engine import CollectionIssue, CollectionMode, CollectionProgress, SegmentState, TransferState
+from netconsole.core.v2_collection_resources import Pressure, ResourceAction, ResourceSample
 from netconsole.models.api.common import ApiModel
 from netconsole.models.api.device_detail import DeviceEngineeringContextDTO
 from netconsole.models.api.online_mr_control import OnlineMrWebFpingDTO
@@ -357,6 +360,17 @@ class GroundUnattendedStatusDTO(ApiModel):
     updated_at: str = ""
 
 
+GroundArchiveOutcomeKind = Literal[
+    "READY", "OWNERSHIP_CONFLICT", "ZIP_FAILED", "PROJECTION_DEFERRED", "RAW_INCOMPLETE",
+]
+
+
+class GroundArchiveOutcomeDTO(ApiModel):
+    kind: GroundArchiveOutcomeKind
+    conflicting_run_ids: list[str] = Field(default_factory=list, max_length=8, exclude_if=lambda value: not value)
+    more_conflicting_runs: bool = Field(default=False, exclude_if=lambda value: not value)
+
+
 class GroundRunDTO(ApiModel):
     run_id: str
     site_id: str
@@ -370,6 +384,7 @@ class GroundRunDTO(ApiModel):
     ping_sample_count: int = 0
     archive_id: str = ""
     archive_status: str = ""
+    archive_outcome: GroundArchiveOutcomeDTO | None = Field(default=None, exclude_if=lambda value: value is None)
     data_availability: GroundDataAvailability = "MISSING"
     message: str = ""
     created_at: str = ""
@@ -783,6 +798,11 @@ class GroundHealthDTO(ApiModel):
     raw_write_rate_bytes_per_second: float = 0.0
     raw_last_write_duration_ms: float = 0.0
     database_pending_count: int = 0
+    projection_backpressured: bool = False
+    projection_index_state: Literal["UNKNOWN", "RAW_REGISTRATION_PENDING", "WRITE_BLOCKED", "CORRUPT", "READY"] = "UNKNOWN"
+    projection_input_bytes: int = 0
+    projection_deferred_count: int = 0
+    projection_defer_reason: str = ""
     database_last_batch_duration_ms: float = 0.0
     open_file_count: int = 0
     ping_target_count: int = 0
@@ -815,10 +835,20 @@ class GroundHealthDTO(ApiModel):
     memory_queue_size: int = 0
     memory_queue_capacity: int = 0
     disk_queue_count: int = 0
+    ingress_spool_limit_bytes: int = 0
+    ingress_spool_bytes: int = 0
+    ingress_spool_pending_count: int = 0
+    ingress_spool_rejected_count: int = 0
+    ingress_spool_rejected_by_reason: dict[str, int] = Field(default_factory=dict)
+    ingress_spool_state: str = "LEGACY"
+    ingress_spool_reason: str = ""
+    ingress_gap_recorded: bool = False
+    ingress_gap_witness_failed: bool = False
     parser_queue_size: int = 0
     parser_queue_capacity: int = 0
     raw_writer_queue_length: int = 0
     oldest_unprocessed_log_wait_seconds: float = 0.0
+    oldest_unprocessed_log_wait_partial: bool = False
     parser_spool_failed_count: int = 0
     position_update_count: int = 0
     position_updates_per_second: float = 0.0
@@ -1098,10 +1128,12 @@ class GroundTimelineEventDTO(ApiModel):
     event_id: int | str
     ts: str
     event_at: str = ""
+    time_semantic: Literal["event_time", "receive_time"] = "event_time"
     run_date: str = ""
     source: str = ""
     device_time: str = ""
     received_at: str = ""
+    raw_ref: str = ""
     event_type: str
     severity: str = "info"
     train_id: str = ""
@@ -1223,6 +1255,118 @@ class GroundArchiveDetailDTO(ApiModel):
     )
 
 
+GroundReplaySource = Literal["quick_ping", "syslog"]
+
+
+class GroundStartModeDTO(ApiModel):
+    mode: CollectionMode
+    expected_site_id: str = Field(default="", max_length=255)
+    isolated_v2: bool = Field(default=False, strict=True)
+    replay_source: GroundReplaySource | None = None
+
+    @model_validator(mode="after")
+    def validate_preview_flag(self) -> GroundStartModeDTO:
+        if "isolated_v2" in self.model_fields_set and self.mode is not CollectionMode.STANDARD:
+            raise ValueError("isolated_v2 is reserved for an explicitly selected STANDARD fixture")
+        if "replay_source" in self.model_fields_set and (
+            self.mode is not CollectionMode.OFFLINE_REPLAY or self.replay_source is None
+        ):
+            raise ValueError("an explicit replay_source is reserved for OFFLINE_REPLAY")
+        return self
+
+
+class GroundModeAvailabilityDTO(ApiModel):
+    mode: CollectionMode
+    available: bool
+    reason: str = ""
+    can_status: bool = False
+    can_stop: bool = False
+    can_read_terminal: bool | None = None
+
+
+class WindowsLocalHeartbeatBindingDTO(ApiModel):
+    """An in-process TEST registration, not evidence verification status."""
+
+    site_alias: str
+    site_uuid: str
+    run_id: str
+    generation_id: str
+
+
+class GroundExecutionModesDTO(ApiModel):
+    site_id: str
+    modes: list[GroundModeAvailabilityDTO]
+    can_resources: bool = False
+    isolated_standard_available: bool | None = None
+    v2_quick_ping_history_available: bool | None = None
+    v2_heartbeat_history_available: bool | None = None
+    windows_local_heartbeat_history: WindowsLocalHeartbeatBindingDTO | None = None
+    v2_quick_ping_history_batch: bool | None = None
+    v2_syslog_history_available: bool | None = None
+    v2_replay_sources: tuple[GroundReplaySource, ...] | None = None
+    v2_replay_preflight_available: bool | None = None
+
+
+class GroundReplayPreflightDTO(ApiModel):
+    site_id: str = Field(min_length=1, max_length=96)
+    source: GroundReplaySource
+    source_run_id: str = Field(min_length=1, max_length=128)
+    state: Literal["NEEDS_REPLAY", "PUBLISHED", "BLOCKED"]
+    expected_observations: int = Field(ge=1, le=32)
+    verified_observations: int = Field(ge=0, le=32)
+    verified_facts: int = Field(ge=0, le=32)
+    issue: Literal["RAW_UNVERIFIED", "PARSER_REJECTED", "HISTORY_UNVERIFIED"] | None = None
+
+    @model_validator(mode="after")
+    def validate_evidence(self) -> GroundReplayPreflightDTO:
+        n = self.expected_observations
+        if ((self.source == "syslog" and n != 1) or (self.source == "quick_ping" and n < 2)
+                or self.verified_facts != (n if self.state == "PUBLISHED" else 0)
+                or self.verified_observations != (0 if self.issue == "RAW_UNVERIFIED" else n)
+                or (self.state == "BLOCKED") != (self.issue is not None)):
+            raise ValueError("invalid source-specific evidence state")
+        return self
+
+
+GroundPressureReason = Literal[
+    "WRITE_FAILED", "DISK_RESERVE", "CONNECTION_LIMIT", "DURABLE_BACKLOG_LIMIT", "PERSISTENCE_SLOW",
+    "DISK_SOFT", "RSS_SOFT", "CPU_SOFT", "SQLITE_SLOW",
+]
+
+
+class GroundModeResourceDTO(ApiModel):
+    """Public snapshot of the explicitly selected TEST authority, not OS topology."""
+
+    site_id: str = Field(min_length=1, max_length=255)
+    sampled_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
+    cpu_percent: float | None = Field(default=None, ge=0, le=100, strict=True, allow_inf_nan=False)
+    rss_bytes: int | None = Field(default=None, ge=0, strict=True)
+    disk_free_bytes: int | None = Field(default=None, ge=0, strict=True)
+    queue_depth: int | None = Field(default=None, ge=0, strict=True)
+    raw_write_bytes_per_second: float | None = Field(default=None, ge=0, strict=True, allow_inf_nan=False)
+    raw_write_latency_ms: float | None = Field(default=None, ge=0, strict=True, allow_inf_nan=False)
+    network_connections: int | None = Field(default=None, ge=0, strict=True)
+    sqlite_lock_wait_ms: float | None = Field(default=None, ge=0, strict=True, allow_inf_nan=False)
+    collection_delay_ms: float | None = Field(default=None, ge=0, strict=True, allow_inf_nan=False)
+    pressure_action: ResourceAction | None = None
+    pressure_reasons: list[GroundPressureReason] = Field(default_factory=list, max_length=9)
+
+    @classmethod
+    def from_sample(
+        cls, site_id: str, sample: ResourceSample, *, pressure: Pressure | None = None,
+    ) -> GroundModeResourceDTO:
+        if type(sample) is not ResourceSample or (pressure is not None and type(pressure) is not Pressure):
+            raise ValueError("typed isolated resource evidence required")
+        return cls(
+            site_id=site_id, cpu_percent=sample.cpu_percent, rss_bytes=sample.rss_bytes,
+            disk_free_bytes=sample.disk_free_bytes, queue_depth=sample.pending_locators,
+            raw_write_bytes_per_second=sample.durable_bytes_per_second, raw_write_latency_ms=sample.persistence_latency_ms,
+            network_connections=sample.open_connections, sqlite_lock_wait_ms=sample.sqlite_wait_ms,
+            pressure_action=pressure.action if pressure else None,
+            pressure_reasons=list(pressure.reasons) if pressure else [],
+        )
+
+
 class GroundActionResponseDTO(ApiModel):
     accepted: bool = True
     state: GroundRunState
@@ -1230,6 +1374,127 @@ class GroundActionResponseDTO(ApiModel):
     operation_id: str = ""
     task_id: str = ""
     message: str = ""
+
+
+class GroundStopActionResponseDTO(GroundActionResponseDTO):
+    existing_stop_mode: Literal["STOP", "STOP_AND_ARCHIVE"] | None = None
+
+
+class GroundStopTargetDTO(ApiModel):
+    expected_site_id: str = Field(min_length=1, max_length=255)
+    expected_run_id: str = Field(min_length=1, max_length=255)
+
+
+class GroundModeSourceProgressDTO(ApiModel):
+    name: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+    received: int = Field(ge=0, strict=True)
+    persisted: int = Field(ge=0, strict=True)
+    failed: int = Field(ge=0, strict=True)
+    last_issue: CollectionIssue | None = None
+    raw_segment_state: SegmentState | None = None
+
+    @model_validator(mode="after")
+    def validate_receipts(self) -> GroundModeSourceProgressDTO:
+        if self.persisted > self.received:
+            raise ValueError("source persistence exceeds received observations")
+        if self.raw_segment_state in (SegmentState.SEALED, SegmentState.SEALED_PARTIAL) and (
+            self.received != self.persisted or self.persisted == 0
+        ):
+            raise ValueError("source seal requires confirmed raw")
+        return self
+
+
+class GroundModeProgressDTO(ApiModel):
+    """Measured counts from one bounded engine invocation, not site totals."""
+
+    received: int = Field(ge=0, strict=True)
+    persisted: int = Field(ge=0, strict=True)
+    parsed: int = Field(ge=0, strict=True)
+    projected: int = Field(ge=0, strict=True)
+    failed: int = Field(ge=0, strict=True)
+    duplicate_raw_receipts: int = Field(ge=0, strict=True)
+    last_issue: CollectionIssue | None
+    raw_segment_state: SegmentState | None = Field(default=None, exclude_if=lambda value: value is None)
+    raw_transfer_state: TransferState | None = Field(default=None, exclude_if=lambda value: value is None)
+    source_counts: list[GroundModeSourceProgressDTO] = Field(default_factory=list, max_length=4, exclude_if=lambda value: not value)
+
+    @classmethod
+    def from_engine(cls, progress: CollectionProgress) -> GroundModeProgressDTO:
+        return cls(received=progress.received, persisted=progress.persisted, parsed=progress.parsed,
+                   projected=progress.projected, failed=progress.failed,
+                   duplicate_raw_receipts=progress.replayed, last_issue=progress.last_issue,
+                   raw_segment_state=progress.raw_segment_state, raw_transfer_state=progress.raw_transfer_state,
+                   source_counts=[
+                       GroundModeSourceProgressDTO(
+                           name=s.name, received=s.received, persisted=s.persisted, failed=s.failed,
+                           last_issue=s.last_issue, raw_segment_state=s.raw_segment_state,
+                       ) for s in progress.source_counts
+                   ])
+
+
+class GroundMeasuredModeResponseDTO(GroundActionResponseDTO):
+    """Optional richer result; legacy action response shape remains untouched."""
+
+    mode: CollectionMode
+    progress: GroundModeProgressDTO
+
+    @model_validator(mode="after")
+    def validate_stage_counts(self) -> GroundMeasuredModeResponseDTO:
+        _validate_mode_progress(self.mode, self.progress)
+        return self
+
+
+GROUND_V2_RUN_ID_PATTERN = r"^v2run_[0-9a-f]{32}$"
+
+
+class GroundManagedRunRequestDTO(ApiModel):
+    mode: Literal[CollectionMode.COLLECT_ONLY, CollectionMode.OFFLINE_REPLAY]
+    expected_site_id: str = Field(min_length=1, max_length=255)
+
+
+GroundModeRunState = Literal["QUEUED", "RUNNING", "STOP_REQUESTED", "COMPLETED", "FAILED", "CANCELLED"]
+
+
+class GroundModeRunStatusDTO(ApiModel):
+    mode: CollectionMode
+    site_id: str = Field(min_length=1, max_length=255)
+    run_id: str = Field(pattern=GROUND_V2_RUN_ID_PATTERN)
+    state: GroundModeRunState
+    progress: GroundModeProgressDTO | None = None
+    message: str = ""
+
+    @model_validator(mode="after")
+    def validate_scope_and_stage_counts(self) -> GroundModeRunStatusDTO:
+        if self.mode is CollectionMode.STANDARD:
+            raise ValueError("legacy standard runs are not managed by V2")
+        if self.progress is not None:
+            _validate_mode_progress(self.mode, self.progress)
+        return self
+
+
+def _validate_mode_progress(mode: CollectionMode, p: GroundModeProgressDTO) -> None:
+    if not (p.projected <= p.parsed <= p.persisted <= p.received and p.duplicate_raw_receipts <= p.persisted):
+        raise ValueError("invalid engine stage counts")
+    if p.source_counts and (
+        mode is not CollectionMode.COLLECT_ONLY
+        or len({s.name for s in p.source_counts}) != len(p.source_counts)
+        or sum(s.received for s in p.source_counts) != p.received
+        or sum(s.persisted for s in p.source_counts) != p.persisted
+        or sum(s.failed for s in p.source_counts) > p.failed
+    ):
+        raise ValueError("source observations do not reconcile with isolated capture totals")
+    if mode is CollectionMode.COLLECT_ONLY and (p.parsed or p.projected):
+        raise ValueError("collect-only cannot report business processing")
+    if (p.raw_segment_state is not None or p.raw_transfer_state is not None) and mode is not CollectionMode.COLLECT_ONLY:
+        raise ValueError("segment status is measured only on the enrolled finite capture mode")
+    if p.raw_segment_state in (SegmentState.SEALED, SegmentState.SEALED_PARTIAL) and (
+        p.persisted == 0 or p.received != p.persisted
+    ):
+        raise ValueError("a published segment must have confirmed raw")
+    if p.raw_transfer_state is TransferState.EXPORTED and p.raw_segment_state is not SegmentState.SEALED:
+        raise ValueError("export only guarantees a complete sealed capture")
+    if mode is CollectionMode.OFFLINE_REPLAY and (p.received != p.persisted or p.duplicate_raw_receipts):
+        raise ValueError("offline input counts refer to verified existing receipts")
 
 
 class GroundQuickPingTargetDTO(ApiModel):
@@ -1331,6 +1596,11 @@ class GroundHistoryRecordDTO(ApiModel):
     record_id: str
     data_type: str
     ts: str = ""
+    event_at: str = ""
+    time_semantic: Literal["event_time", "receive_time"] = "event_time"
+    device_time: str = ""
+    received_at: str = ""
+    raw_ref: str = ""
     run_id: str = ""
     train_id: str = ""
     mr_id: str = ""
@@ -1366,6 +1636,7 @@ class GroundOperationDTO(ApiModel):
     completed_at: str = ""
     failure_code: str = ""
     failure_reason: str = ""
+    archive_outcome: GroundArchiveOutcomeDTO | None = Field(default=None, exclude_if=lambda value: value is None)
     stop_trigger: Literal[
         "USER_NORMAL_STOP",
         "USER_STOP_AND_ARCHIVE",
@@ -2017,3 +2288,18 @@ class GroundHistoryExportRequestDTO(ApiModel):
     event_type: str = Field(default="", max_length=200)
     start_at: str = Field(default="", max_length=64)
     end_at: str = Field(default="", max_length=64)
+
+
+class GroundVehicleQualityExportRequestDTO(ApiModel):
+    start: str = Field(min_length=1, max_length=64)
+    end: str = Field(min_length=1, max_length=64)
+    grain: Literal["total", "minute", "hour", "day", "week", "month"] = "hour"
+    time_zone: str = Field(default="UTC", max_length=64)
+    source: str = Field(default="", max_length=200)
+    line_id: str = Field(default="", max_length=200)
+    direction: str = Field(default="", max_length=200)
+    station_id: str = Field(default="", max_length=200)
+    train_id: str = Field(default="", max_length=200)
+    mr_id: str = Field(default="", max_length=200)
+    mr_role: Literal["", "CT", "CW"] = ""
+    section_id: str = Field(default="", max_length=200)

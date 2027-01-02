@@ -8,6 +8,7 @@ from netconsole.core.optical_rx_threshold import OPTICAL_BUSINESS_RX_MIN_DBM, OP
 import hashlib
 import json
 import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
@@ -147,6 +148,69 @@ def normalize_optical_rx_threshold(value: object) -> float:
 
 def read_optical_rx_threshold(paths: PathResolver) -> float:
     return _read_optical_rx_threshold(paths.settings_path)
+
+
+def read_optical_rx_threshold_snapshot(
+    paths: PathResolver, *, strict: bool = False,
+) -> tuple[float | None, str | None]:
+    """Read one strict threshold/version pair without changing Settings.
+
+    The ordinary SettingsStore intentionally supplies defaults for normal UI
+    settings. A business classification snapshot needs stronger provenance,
+    so a missing file, missing threshold, unreadable file, or invalid value
+    returns no threshold and cannot support an abnormal conclusion.
+    The settings editor uses strict mode to report an unreadable file.
+    """
+    try:
+        values, raw, version = _read_settings_file(_checked_optical_settings_path(paths))
+    except (SettingsFileInvalidError, OSError):
+        if strict:
+            raise
+        return None, None
+    return _finite_optical_threshold(values.get(OPTICAL_RX_THRESHOLD_KEY)), version if raw is not None else None
+
+
+def _finite_optical_threshold(value: object) -> float | None:
+    if type(value) not in (int, float):
+        return None
+    try:
+        threshold = float(value)
+    except OverflowError:
+        return None
+    return threshold if math.isfinite(threshold) else None
+
+
+def _checked_optical_settings_path(paths: PathResolver, *, write: bool = False) -> Path:
+    path = paths.settings_path
+    targets = [(path.parent, True), (path, False)]
+    if write:
+        targets.append((path.with_name(f".{path.name}.lock"), False))
+    for target, directory in targets:
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            continue
+        plain = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+        if not plain or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise SettingsFileInvalidError("光衰设置路径必须为普通目录和文件")
+    return path
+
+
+def save_optical_rx_threshold(
+    paths: PathResolver, value: object, expected_version: str | None,
+) -> tuple[float, str]:
+    threshold = _finite_optical_threshold(value)
+    if threshold is None:
+        raise ValueError("光衰告警阈值必须为有限数值")
+    path = _checked_optical_settings_path(paths, write=True)
+    with locked_file(path):
+        values, raw, current_version = _read_settings_file(_checked_optical_settings_path(paths, write=True))
+        if expected_version != (current_version if raw is not None else None):
+            raise SettingsConflictError("光衰设置已变更，请重新加载后保存")
+        if _finite_optical_threshold(values.get(OPTICAL_RX_THRESHOLD_KEY)) == threshold:
+            return threshold, current_version
+        values[OPTICAL_RX_THRESHOLD_KEY] = threshold
+        return threshold, _version(_atomic_write_json(path, values))
 
 
 def site_database_optical_rx_threshold(path: Path) -> float:

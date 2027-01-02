@@ -1,0 +1,261 @@
+{
+  "pair2": {
+    "old": {
+      "rows": 4800,
+      "total": 720,
+      "digests": [
+        "b072ae599d794d495f159df04f554dda8e21056174c19f496e0bf194e535b091",
+        "144290796eeb5bcd53acb5b8cf60396cf753699e9ba5a1ef26e44e7e0d7d848a"
+      ],
+      "http_bytes": 10461,
+      "wall_ms": [
+        14.892,
+        44.336,
+        55.765
+      ],
+      "cpu_ms": [
+        14.643,
+        43.963,
+        55.937
+      ],
+      "requests_s": 54.252,
+      "process_peak_rss_kib": 413680,
+      "db_bytes": 1314816,
+      "io_counter_deltas": {
+        "rchar": 344106924,
+        "wchar": 0,
+        "read_bytes": 0,
+        "write_bytes": 0
+      },
+      "vm_steps_x100": [
+        1122,
+        445
+      ],
+      "db_opens": [
+        "connect",
+        "connect_readonly",
+        "connect_readonly"
+      ],
+      "business_selects_on_traced_connections": 5,
+      "history_selects": 2,
+      "plans": [
+        [
+          "CO-ROUTINE recent",
+          "SEARCH device_optical_modules_history USING INDEX idx_device_optical_bounded_history_key_time (site_id=? AND device_uuid=?)",
+          "USE TEMP B-TREE FOR ORDER BY",
+          "SCAN recent"
+        ],
+        [
+          "SEARCH device_optical_modules_history USING INDEX idx_device_optical_bounded_history_key_time (site_id=? AND device_uuid=?)",
+          "USE TEMP B-TREE FOR ORDER BY"
+        ]
+      ]
+    },
+    "new": {
+      "rows": 4800,
+      "total": 720,
+      "digests": [
+        "b072ae599d794d495f159df04f554dda8e21056174c19f496e0bf194e535b091",
+        "144290796eeb5bcd53acb5b8cf60396cf753699e9ba5a1ef26e44e7e0d7d848a"
+      ],
+      "http_bytes": 10461,
+      "wall_ms": [
+        14.925,
+        58.336,
+        70.942
+      ],
+      "cpu_ms": [
+        14.746,
+        58.162,
+        70.861
+      ],
+      "requests_s": 44.446,
+      "process_peak_rss_kib": 409796,
+      "db_bytes": 1314816,
+      "io_counter_deltas": {
+        "rchar": 344106929,
+        "wchar": 0,
+        "read_bytes": 0,
+        "write_bytes": 0
+      },
+      "vm_steps_x100": [
+        349,
+        445
+      ],
+      "db_opens": [
+        "connect",
+        "connect_readonly",
+        "connect_readonly"
+      ],
+      "business_selects_on_traced_connections": 5,
+      "history_selects": 2,
+      "plans": [
+        [
+          "SEARCH device_optical_modules_history USING INDEX idx_device_optical_bounded_history_key_time (site_id=? AND device_uuid=?)"
+        ],
+        [
+          "SEARCH device_optical_modules_history USING INDEX idx_device_optical_bounded_history_key_time (site_id=? AND device_uuid=?)",
+          "USE TEMP B-TREE FOR ORDER BY"
+        ]
+      ]
+    }
+  },
+  "pair3": {
+    "old": {
+      "rows": 4800,
+      "total": 720,
+      "digests": [
+        "b072ae599d794d495f159df04f554dda8e21056174c19f496e0bf194e535b091",
+        "144290796eeb5bcd53acb5b8cf60396cf753699e9ba5a1ef26e44e7e0d7d848a"
+      ],
+      "http_bytes": 10461,
+      "wall_ms": [
+        14.914,
+        53.595,
+        64.653
+      ],
+      "cpu_ms": [
+        14.763,
+        53.567,
+        64.63
+      ],
+      "requests_s": 53.376,
+      "process_peak_rss_kib": 411980,
+      "all_interval_pages_sha256": "2d0a785a35edd791e1afc7a6b8d10e5f3339991c9fcfe16f39bff47f5647fd8d",
+      "all_interval_rows": 960,
+      "db_bytes": 1314816,
+      "io_counter_deltas": {
+        "rchar": 344106930,
+        "wchar": 0,
+        "read_bytes": 0,
+        "write_bytes": 0
+      },
+      "vm_steps_x100": [
+        1122,
+        445
+      ],
+      "db_opens": [
+        "connect",
+        "connect_readonly",
+        "connect_readonly"
+      ],
+      "business_selects_on_traced_connections": 5,
+      "history_selects": 2,
+      "plans": [
+        [
+          "CO-ROUTINE recent",
+          "SEARCH device_optical_modules_history USING INDEX idx_device_optical_bounded_history_key_time (site_id=? AND device_uuid=?)",
+          "USE TEMP B-TREE FOR ORDER BY",
+          "SCAN recent"
+        ],
+        [
+          "SEARCH device_optical_modules_history USING INDEX idx_device_optical_bounded_history_key_time (site_id=? AND device_uuid=?)",
+          "USE TEMP B-TREE FOR ORDER BY"
+        ]
+      ]
+    },
+    "new": {
+      "rows": 4800,
+      "total": 720,
+      "digests": [
+        "b072ae599d794d495f159df04f554dda8e21056174c19f496e0bf194e535b091",
+        "144290796eeb5bcd53acb5b8cf60396cf753699e9ba5a1ef26e44e7e0d7d848a"
+      ],
+      "http_bytes": 10461,
+      "wall_ms": [
+        14.241,
+        44.985,
+        54.262
+      ],
+      "cpu_ms": [
+        14.222,
+        45.01,
+        54.288
+      ],
+      "requests_s": 56.785,
+      "process_peak_rss_kib": 415968,
+      "all_interval_pages_sha256": "2d0a785a35edd791e1afc7a6b8d10e5f3339991c9fcfe16f39bff47f5647fd8d",
+      "all_interval_rows": 960,
+      "db_bytes": 1314816,
+      "io_counter_deltas": {
+        "rchar": 344106924,
+        "wchar": 0,
+        "read_bytes": 0,
+        "write_bytes": 0
+      },
+      "vm_steps_x100": [
+        349,
+        445
+      ],
+      "db_opens": [
+        "connect",
+        "connect_readonly",
+        "connect_readonly"
+      ],
+      "business_selects_on_traced_connections": 5,
+      "history_selects": 2,
+      "plans": [
+        [
+          "SEARCH device_optical_modules_history USING INDEX idx_device_optical_bounded_history_key_time (site_id=? AND device_uuid=?)"
+        ],
+        [
+          "SEARCH device_optical_modules_history USING INDEX idx_device_optical_bounded_history_key_time (site_id=? AND device_uuid=?)",
+          "USE TEMP B-TREE FOR ORDER BY"
+        ]
+      ]
+    }
+  },
+  "pair1": {
+    "old": {
+      "wall_ms": [
+        15.132,
+        40.257,
+        48.266
+      ],
+      "cpu_ms": [
+        14.856,
+        40.163,
+        47.986
+      ],
+      "requests_s": 52.109,
+      "process_peak_rss_kib": 403756,
+      "io_counter_deltas": {
+        "rchar": 344106928,
+        "wchar": 0,
+        "read_bytes": 0,
+        "write_bytes": 0
+      }
+    },
+    "new": {
+      "wall_ms": [
+        13.731,
+        41.449,
+        58.817
+      ],
+      "cpu_ms": [
+        13.665,
+        42.109,
+        58.641
+      ],
+      "requests_s": 53.414,
+      "process_peak_rss_kib": 403160,
+      "io_counter_deltas": {
+        "rchar": 344106923,
+        "wchar": 0,
+        "read_bytes": 0,
+        "write_bytes": 0
+      }
+    }
+  },
+  "details": {
+    "order": [
+      "old1",
+      "new1",
+      "new2",
+      "old2",
+      "old3",
+      "new3"
+    ],
+    "summary": "Wall and process CPU nearest-rank p50/p95/p99 milliseconds, 100 sequential in-process HTTP requests for first page per arm. RSS entire Linux process KiB. /proc/self/io is process-wide, includes test overhead. Warm OS page cache. vm_steps_x100 counts callbacks per 100 SQLite VM instructions, separately from timing. See Markdown for scope/loader differences."
+  }
+}

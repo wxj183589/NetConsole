@@ -4,7 +4,7 @@ import type { BackendDownloadRequest } from '../../../desktop_electron/src/share
 import type {
   HeartbeatConfig, HeartbeatRuntime,
   GroundDeepTaskPage,
-  GroundActionResponse, GroundArchive, GroundArchiveDetail, GroundDeepCollection, GroundDeepCollectionRecordPage, GroundPage, GroundPingTarget,
+  GroundExecutionModes, GroundModeResources, GroundModeActionResponse, GroundManagedMode, GroundReplaySource, GroundReplayPreflight, GroundManagedRunKey, GroundManagedRunStatus, GroundActionResponse, GroundArchive, GroundArchiveDetail, GroundDeepCollection, GroundDeepCollectionRecordPage, GroundPage, GroundPingTarget,
   GroundProfile, GroundStatus, GroundTimelineEvent, GroundTrain, GroundHealth, GroundInventorySummary, GroundRawFile, GroundTrainPolicy,
   GroundOperation, GroundPingSeries, GroundPingSample, GroundRun, GroundSyslogRecord, GroundPagedResult,
   GroundSyslogDeleteAccepted, GroundSyslogDeletePreview, GroundSyslogDeletePreviewRequest,
@@ -12,7 +12,7 @@ import type {
   GroundSyslogTransportStatus, LocalIpv4Address, SourceIpRecommendation, UdpPortCheck,
   GroundQuickPingPage, GroundQuickPingRun, GroundQuickPingTarget, GroundQuickPingSamplePage,
   GroundHeartbeatPage, GroundMrMonitoring, GroundHeartbeatInventoryAction, GroundHeartbeatInventoryPreview, GroundDataMode,
-  GroundHistoryFilters, GroundHistoryPage,
+  GroundHistoryFilters, GroundPinnedSyslogHistoryQuery, GroundHistoryPage,
   GroundAcBasicCollection, GroundAcBasicCollectionPage,
   GroundArpStatus,
 } from '../types/groundUnattended'
@@ -81,11 +81,34 @@ export const setGroundAcBasicCollection = (deviceUuid: string, enabled: boolean)
 export const getGroundArpStatus = (options: RequestInit = {}): Promise<GroundArpStatus> => apiRequest(`${root}/arp/status`, options)
 export const refreshGroundArp = (reason = 'manual'): Promise<GroundArpStatus> => apiRequest(`${root}/arp/refresh`, { method: 'POST', body: JSON.stringify({ reason }) })
 export const saveGroundProfile = (value: GroundProfile & { external_syslog_address_confirmation?: boolean }): Promise<GroundProfile> => apiRequest(`${root}/profile`, { method: 'PUT', body: JSON.stringify(value) })
+export const getGroundExecutionModes = (options: RequestInit = {}): Promise<GroundExecutionModes> => apiRequest(`${root}/execution-modes`, options)
+export const getGroundExecutionResources = (siteId: string, signal?: AbortSignal): Promise<GroundModeResources> => {
+  const scope = new URLSearchParams({ expected_site_id: siteId })
+  return apiRequest(`${root}/execution-resources?${scope}`, { signal, coalesce: false })
+}
+export const getGroundReplayPreflight = (siteId: string, source: GroundReplaySource, signal?: AbortSignal): Promise<GroundReplayPreflight> => {
+  const query = new URLSearchParams({ expected_site_id: siteId, source })
+  return apiRequest(`${root}/execution-replay-preflight?${query}`, { signal, cache: 'no-store', coalesce: false })
+}
+export const startGroundMode = (mode: GroundManagedMode, siteId: string, source?: GroundReplaySource): Promise<GroundModeActionResponse> =>
+  apiRequest(`${root}/start`, { method: 'POST', body: JSON.stringify({ mode, expected_site_id: siteId, ...(source ? { replay_source: source } : {}) }) })
+export const startGroundIsolatedStandard = (siteId: string): Promise<GroundModeActionResponse> =>
+  apiRequest(`${root}/start`, { method: 'POST', body: JSON.stringify({ mode: 'STANDARD', expected_site_id: siteId, isolated_v2: true }) })
+export const getGroundManagedRun = ({ run_id, site_id, mode }: GroundManagedRunKey, signal?: AbortSignal): Promise<GroundManagedRunStatus> => {
+  const scope = new URLSearchParams({ expected_site_id: site_id, mode })
+  return apiRequest(`${root}/execution-runs/${encodeURIComponent(run_id)}?${scope}`, { signal, coalesce: false })
+}
+export const stopGroundManagedRun = ({ run_id, site_id, mode }: GroundManagedRunKey): Promise<GroundManagedRunStatus> =>
+  apiRequest(`${root}/execution-runs/${encodeURIComponent(run_id)}/stop`, { method: 'POST', body: JSON.stringify({ expected_site_id: site_id, mode }) })
 export const startGroundRun = (): Promise<GroundActionResponse> => apiRequest(`${root}/start`, { method: 'POST' })
 export const pauseGroundRun = (): Promise<GroundActionResponse> => apiRequest(`${root}/pause`, { method: 'POST' })
 export const resumeGroundRun = (): Promise<GroundActionResponse> => apiRequest(`${root}/resume`, { method: 'POST' })
-export const stopGroundRun = (): Promise<GroundActionResponse> => apiRequest(`${root}/stop`, { method: 'POST' })
-export const stopAndArchiveGroundRun = (): Promise<GroundActionResponse> => apiRequest(`${root}/stop-and-archive`, { method: 'POST' })
+type GroundStopTarget = { expected_site_id: string; expected_run_id: string }
+function requestGroundStop(route: 'stop' | 'stop-and-archive', target?: GroundStopTarget): Promise<GroundActionResponse> {
+  return apiRequest(`${root}/${route}`, { method: 'POST', ...(target ? { body: JSON.stringify(target) } : {}) })
+}
+export const stopGroundRun = (target?: GroundStopTarget): Promise<GroundActionResponse> => requestGroundStop('stop', target)
+export const stopAndArchiveGroundRun = (target?: GroundStopTarget): Promise<GroundActionResponse> => requestGroundStop('stop-and-archive', target)
 export function startGroundQuickPing(payload: {
   targets: GroundQuickPingTarget[]; interval_ms?: number; timeout_ms?: number; packet_size?: number
   duration_seconds?: number | null; max_in_flight?: number
@@ -117,6 +140,23 @@ export function listGroundHistory(filters: GroundHistoryFilters & { page?: numbe
   Object.entries(filters).forEach(([key, value]) => { if (value !== undefined && value !== '') query.set(key, String(value)) })
   return apiRequest(`${root}/history?${query}`, options)
 }
+export function getGroundPinnedSyslogHistory(siteId: string, options: RequestInit = {}): Promise<GroundHistoryPage> {
+  const query: GroundPinnedSyslogHistoryQuery = {
+    projection: 'v2_syslog', data_type: 'syslog_parsed', expected_site_id: siteId, page: 1, page_size: 1,
+  }
+  return listGroundHistory(query, options)
+}
+export function getGroundPinnedQuickPingHistory(siteId: string, options: RequestInit = {}, batch = false): Promise<GroundHistoryPage> {
+  return listGroundHistory({
+    projection: 'v2_quick_ping', data_type: 'quick_ping', expected_site_id: siteId, page: 1, page_size: batch ? 32 : 1,
+    ...(batch ? { sort_order: 'asc' } : {}),
+  }, { ...options, cache: 'no-store' })
+}
+export function getGroundPinnedHeartbeatHistory(siteId: string, options: RequestInit = {}): Promise<GroundHistoryPage> {
+  return listGroundHistory({
+    projection: 'v2_heartbeat', data_type: 'heartbeat', expected_site_id: siteId, page: 1, page_size: 32, sort_order: 'asc',
+  }, { ...options, cache: 'no-store' })
+}
 export const stopGroundQuickPing = (runId: string): Promise<GroundQuickPingRun> => apiRequest(`${root}/quick-ping/${encodeURIComponent(runId)}/stop`, { method: 'POST' })
 export const stopGroundQuickPingTarget = (runId: string, targetIp: string): Promise<GroundQuickPingRun> => apiRequest(`${root}/quick-ping/${encodeURIComponent(runId)}/targets/${encodeURIComponent(targetIp)}/stop`, { method: 'POST' })
 export const listGroundTrains = (options: RequestInit = {}): Promise<GroundPage<GroundTrain>> => apiRequest(`${root}/trains`, options)
@@ -147,7 +187,7 @@ export const requestGroundSyslogControl = (deviceUuids: string[], mode: 'JOIN' |
 export const getGroundHealth = (options: RequestInit = {}): Promise<GroundHealth> => apiRequest(`${root}/health`, options)
 export const getGroundSyslogTransportStatus = (options: RequestInit = {}): Promise<GroundSyslogTransportStatus> => apiRequest(`${root}/syslog-transport-status`, options)
 export const listGroundRawFiles = (options: RequestInit = {}): Promise<GroundPage<GroundRawFile>> => apiRequest(`${root}/raw-files?limit=100`, options)
-export const listGroundRuns = (options: RequestInit = {}): Promise<GroundPage<GroundRun>> => apiRequest(`${root}/runs?limit=200`, options)
+export const listGroundRuns = (options: RequestInit = {}, limit = 200): Promise<GroundPage<GroundRun>> => apiRequest(`${root}/runs?limit=${limit}`, options)
 export const deleteGroundRunHistory = (runId: string): Promise<GroundActionResponse> => apiRequest(`${root}/runs/${encodeURIComponent(runId)}`, { method: 'DELETE', body: JSON.stringify({ explicit_confirmation: true }) })
 export const listGroundPingTargets = (runId = '', options: RequestInit = {}): Promise<GroundPage<GroundPingTarget>> => {
   const query = runId ? `?run_id=${encodeURIComponent(runId)}` : ''

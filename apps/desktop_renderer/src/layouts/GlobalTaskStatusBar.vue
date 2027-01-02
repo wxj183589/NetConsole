@@ -7,7 +7,12 @@ import { isFeatureEnabled } from '../features'
 import { t } from '../i18n/runtime'
 import { useWorkspaceStore } from '../stores/workspace'
 
-const props = defineProps<{ backendOnline: boolean; dataRoot: string; unattendedStatus: string }>()
+const props = withDefaults(defineProps<{
+  backendOnline: boolean
+  dataRoot: string
+  unattendedStatus: string
+  v2Product?: boolean
+}>(), { v2Product: false })
 const workspace = useWorkspaceStore()
 const databaseSummary = ref<'not_checked' | 'checking' | 'normal' | 'abnormal' | 'query_failed'>('not_checked')
 const databaseLoading = ref(false)
@@ -23,11 +28,11 @@ function databaseStatusLabel(status: 'not_checked' | 'checking' | 'normal' | 'ab
   }[status]
 }
 
-watch(() => [activeSiteContext.value?.siteId, props.backendOnline], () => {
+watch(() => [activeSiteContext.value?.siteId, props.backendOnline, props.v2Product], () => {
   databaseGeneration++
   databaseLoading.value = false
   databaseSummary.value = 'not_checked'
-  if (props.backendOnline) void checkDatabaseStatus()
+  if (props.backendOnline && !props.v2Product) void checkDatabaseStatus()
 }, { immediate: true })
 
 async function checkDatabaseStatus(): Promise<void> {
@@ -53,10 +58,10 @@ async function checkDatabaseStatus(): Promise<void> {
       <span v-if="dataRoot" class="status-data-root" :title="dataRoot">{{ t('shell.data_root', '数据根') }} · {{ dataRoot }}</span>
     </div>
     <div class="status-runtime">
-      <GlobalTaskCenter status-bar />
+      <GlobalTaskCenter v-if="!props.v2Product" status-bar />
       <button class="status-database" type="button"
-        :disabled="!backendOnline || databaseLoading" @click="checkDatabaseStatus">
-        {{ t('shell.database', '数据库') }} · {{ databaseLoading ? databaseStatusLabel('checking') : databaseStatusLabel(databaseSummary) }}
+        :disabled="props.v2Product || !backendOnline || databaseLoading" @click="checkDatabaseStatus">
+        {{ props.v2Product ? 'V2 数据目录 · 已绑定' : `${t('shell.database', '数据库')} · ${databaseLoading ? databaseStatusLabel('checking') : databaseStatusLabel(databaseSummary)}` }}
       </button>
       <slot name="version" />
       <slot />

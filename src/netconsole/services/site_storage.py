@@ -66,6 +66,7 @@ from netconsole.services.site_sync import (
 from netconsole.services.site_package_staging import (
     LIGHTWEIGHT_ASSET_COMMIT,
     SitePackageStagingLifecycle,
+    strip_local_sync_receipts,
     SitePackageStagingRecovery,
 )
 from netconsole.services.site_operation_authority import require_site_operation
@@ -192,6 +193,8 @@ _SENSITIVE_PARTS = {
 }
 _MAX_PACKAGE_FILES = 50_000
 _MAX_PACKAGE_BYTES = 20 * 1024 * 1024 * 1024
+_MAX_PINNED_RETURN_BYTES = 512 * 1024 * 1024
+_MAX_PINNED_RETURN_MANIFEST_BYTES = 4 * 1024 * 1024
 _MAX_SINGLE_FILE_BYTES = 4 * 1024 * 1024 * 1024
 _LIGHTWEIGHT_COMPONENTS = (
     "device_management",
@@ -431,7 +434,7 @@ def _restore_ground_unattended_config(
     from netconsole.repositories.ground_unattended_repository import GroundUnattendedRepository
 
     GroundUnattendedRepository(database, site_id=site_id)
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         for table, rows in tables.items():
             if not isinstance(rows, list):
                 raise SiteStorageError("SITE_IMPORT_GROUND_CONFIG_INVALID", "无人值守配置记录格式无效")
@@ -693,7 +696,12 @@ def _with_site_package_operation_lease(
 ) -> Callable[..., dict[str, object]]:
     @wraps(method)
     def wrapped(self, *args: object, **kwargs: object) -> dict[str, object]:
+        verify_scope = kwargs.get("verify_scope")
+        if callable(verify_scope):
+            verify_scope()
         with self.staging_lifecycle.operation_lease():
+            if callable(verify_scope):
+                verify_scope()
             return method(self, *args, **kwargs)
 
     return wrapped
@@ -708,7 +716,11 @@ class SiteRegistryRepository:
 
     def list(self, *, legacy_roots: set[Path] | None = None) -> list[SiteRecord]:
         registry_exists = self.path.exists() or self.path.is_symlink()
-        raw = self._load()
+        return self._records_from_registry(self._load(), registry_exists, legacy_roots)
+
+    def _records_from_registry(
+        self, raw: dict[str, object], registry_exists: bool, legacy_roots: set[Path] | None
+    ) -> list[SiteRecord]:
         records: dict[str, SiteRecord] = {}
         manager = SiteManager(self.paths)
         for item in raw.get("sites", []):
@@ -808,6 +820,22 @@ class SiteRegistryRepository:
 
         return self.list()
 
+    def refresh_with_revision(self) -> tuple[list[SiteRecord], str]:
+        """Read existing registry records and revision from the same bytes; never cache."""
+        if self.path.exists() or self.path.is_symlink():
+            try:
+                payload = self.path.read_bytes()
+            except OSError:
+                payload = b"{}"
+            try:
+                raw = json.loads(payload.decode("utf-8"))
+            except json.JSONDecodeError:
+                raw = {}
+            sites = self._records_from_registry(raw if isinstance(raw, dict) else {}, True, None)
+            return sites, hashlib.sha256(payload).hexdigest()
+        # Compatibility discovery may publish the first registry; hash *after* discovery.
+        return self.refresh(), self._current_content_revision()
+
     def persisted_records(self) -> list[SiteRecord]:
         """严格读取已持久化的 Registry，不发现或写入历史目录。
 
@@ -871,6 +899,9 @@ class SiteRegistryRepository:
         """返回当前 Registry 内容版本，供 API/Renderer 判断缓存是否过期。"""
 
         self.refresh()
+        return self._current_content_revision()
+
+    def _current_content_revision(self) -> str:
         try:
             payload = self.path.read_bytes()
         except OSError:
@@ -1200,7 +1231,9 @@ class SiteApplicationService:
         selected_site_id = validate_site_id(site_id)
         selected_display_name = str(display_name or "默认局点").strip() or selected_site_id
 
-        with storage_lock(self.paths, "first-run-initialization"):
+        # Keep the empty-root observation, pointer publication and rollback
+        # ordered with normal active-site writers. The nested publish is reentrant.
+        with storage_lock(self.paths, "first-run-initialization"), self.manager.active_pointer_lock():
             records = self.registry.persisted_records()
             if records:
                 return None
@@ -1339,14 +1372,14 @@ class SiteApplicationService:
 
         active = self.active_site_id()
         read_only = _ephemeral_read_only_site_switch_enabled()
-        sites = self.registry.persisted_records() if read_only else self.registry.refresh()
+        if read_only:
+            sites = self.registry.persisted_records()
+            revision = self.registry.read_only_revision()
+        else:
+            sites, revision = self.registry.refresh_with_revision()
         return {
             "active_site_id": active,
-            "registry_revision": (
-                self.registry.read_only_revision()
-                if read_only
-                else self.registry.revision()
-            ),
+            "registry_revision": revision,
             "sites": [
                 {
                     "site_id": item.site_id,
@@ -1705,20 +1738,27 @@ class SiteApplicationService:
                     "restart_required": False,
                 }
             except Exception as exc:
+                runtime_restored = False
                 try:
                     self.manager.switch_site(
                         previous_directory, site_id=previous
                     )
                     if self._runtime_rebind_handler is not None:
                         self._runtime_rebind_handler(previous_directory)
-                except Exception:
-                    pass
+                    runtime_restored = True
+                except Exception as restore_exc:
+                    app_logger.log_error(
+                        "SITE_SWITCH_RESTORE_FAILED",
+                        f"site_id={previous} error_type={type(restore_exc).__name__}",
+                    )
                 app_logger.log_error(
                     "SITE_SWITCH_FAILED",
                     f"stage=activate previous_site_id={previous} target_site_id={site_id} error_type={exc.__class__.__name__}",
                 )
                 raise SiteStorageError(
-                    "SITE_SWITCH_BLOCKED", "局点切换失败，已恢复原局点"
+                    "SITE_SWITCH_BLOCKED",
+                    "局点切换失败，已恢复原局点" if runtime_restored
+                    else "局点切换失败，原局点运行服务未确认恢复，请检查日志后重启后台",
                 ) from exc
 
     def switch_site_read_only(self, site_id: str) -> dict[str, object]:
@@ -2158,6 +2198,7 @@ class SitePackageService:
         table_preferences: dict[str, object] | None = None,
         check_cancel: Callable[[], None] | None = None,
         progress: Callable[[str, int, int, str], None] | None = None,
+        exporting_task_id: str = "",
     ) -> dict[str, object]:
         normalized_type = str(package_type or FULL_MIGRATION).strip().casefold()
         if normalized_type not in PACKAGE_TYPES:
@@ -2169,7 +2210,7 @@ class SitePackageService:
             )
         if normalized_type == COLLECTION_RETURN:
             return sync.export_return_package(
-                site_id, destination, check_cancel=check_cancel
+                site_id, destination, check_cancel=check_cancel, exporting_task_id=exporting_task_id,
             )
         if normalized_type == FULL_MIGRATION:
             return self._export_full_site(
@@ -2646,14 +2687,78 @@ class SitePackageService:
         finally:
             self.staging_lifecycle.finish_publish_path(staging, staging_journal)
 
+    @contextmanager
+    def _freeze_collection_return(
+        self, package: Path, target_site_id: str | None, authority: object,
+        *, check_cancel: Callable[[], None] | None = None,
+    ) -> Iterator[Path]:
+        """Verify explicit issuance and byte pins before the regular route reads its immutable copy."""
+        required = {"package_sha256", "site_uuid", "baseline_id", "source_package_id"}
+        mismatch = "SITE_IMPORT_RETURN_AUTHORITY_MISMATCH"
+        if (not target_site_id or type(authority) is not dict or set(authority) != required
+                or any(type(authority[key]) is not str for key in required)
+                or not re.fullmatch(r"[0-9a-f]{64}", authority["package_sha256"])
+                or not 0 < len(authority["site_uuid"]) <= 64):
+            raise SiteStorageError(mismatch, "需明确选择目标局点并提供独立登记的现场发行及回传校验")
+        try:
+            if any(str(uuid.UUID(authority[key])) != authority[key] for key in ("baseline_id", "source_package_id")):
+                raise ValueError("noncanonical issuance identifiers")
+        except ValueError as exc:
+            raise SiteStorageError(mismatch, "现场发行的基准或包标识无效") from exc
+        record = self.sites.registry.get(validate_site_id(target_site_id))
+        current = self.sites.manager.load_site_metadata(record.root_path.name)
+        if current.get("site_uuid") != authority["site_uuid"]:
+            raise SiteStorageError(mismatch, "目标局点与独立登记的发行局点不一致")
+        source = Path(package).expanduser()
+        if source.is_symlink():
+            raise SiteStorageError(mismatch, "钉住的回传必须是普通文件")
+        self.paths.temp_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="pinned-field-return-", dir=self.paths.temp_dir) as temporary:
+            staged = Path(temporary) / "collection-return.ncresult"
+            digest = hashlib.sha256()
+            total = 0
+            try:
+                flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                flags |= getattr(os, "O_NONBLOCK", 0)
+                with os.fdopen(os.open(source, flags), "rb") as original, staged.open("xb") as frozen:
+                    info = os.fstat(original.fileno())
+                    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= _MAX_PINNED_RETURN_BYTES:
+                        raise SiteStorageError(mismatch, "钉住的回传文件格式或大小超限")
+                    while chunk := original.read(256 * 1024):
+                        if check_cancel:
+                            check_cancel()
+                        total += len(chunk)
+                        if total > _MAX_PINNED_RETURN_BYTES:
+                            raise SiteStorageError(mismatch, "钉住的回传文件大小超限")
+                        digest.update(chunk)
+                        frozen.write(chunk)
+                if total != info.st_size or digest.hexdigest() != authority["package_sha256"]:
+                    raise SiteStorageError(mismatch, "回传整包 SHA-256 与独立登记不一致")
+                with zipfile.ZipFile(staged) as archive:
+                    manifest_info = archive.getinfo("manifest.json")
+                    if not 0 < manifest_info.file_size <= _MAX_PINNED_RETURN_MANIFEST_BYTES:
+                        raise SiteStorageError(mismatch, "钉住的回传清单大小超限")
+                    manifest = json.loads(archive.read(manifest_info))
+                if (type(manifest) is not dict or manifest.get("package_type") != COLLECTION_RETURN
+                        or any(manifest.get(key) != authority[key] for key in required - {"package_sha256"})):
+                    raise SiteStorageError(mismatch, "回传与本机独立登记的现场发行来源不一致")
+            except (OSError, KeyError, ValueError, zipfile.BadZipFile) as exc:
+                raise SiteStorageError(mismatch, "无法取得符合独立登记的回传文件") from exc
+            yield staged
+
     def inspect_package(
         self,
         package: Path,
         *,
         target_site_id: str | None = None,
         validate_extension: bool = True,
+        return_authority: dict[str, object] | None = None,
         _verified_lightweight_manifest: dict[str, object] | None = None,
+        _pinned_return: bool = False,
     ) -> dict[str, object]:
+        if return_authority is not None:
+            with self._freeze_collection_return(package, target_site_id, return_authority) as copy:
+                return self.inspect_package(copy, target_site_id=target_site_id, validate_extension=validate_extension, _pinned_return=True)
         package = Path(package).resolve()
         try:
             with zipfile.ZipFile(package) as archive:
@@ -2953,7 +3058,10 @@ class SitePackageService:
                                     if preview["conflicts"]:
                                         reason = str(preview["conflicts"][0])
                             if reason:
-                                public.update(can_import=False, conflict_count=1, engineering_conflict_reason=reason)
+                                public.update(
+                                    can_import=False, conflict_count=max(1, int(public["conflict_count"])),
+                                    engineering_conflict_reason=reason,
+                                )
                 if package_type == COLLECTION_RETURN:
                     return {
                         **public,
@@ -2963,6 +3071,7 @@ class SitePackageService:
                             package,
                             manifest,
                             target_site_id=target_site_id,
+                            pinned_return=_pinned_return,
                         ),
                     }
                 if package_type == LIGHTWEIGHT and _verified_lightweight_manifest is not None:
@@ -3120,7 +3229,12 @@ class SitePackageService:
         authorization_token: str = "",
         engineering_preview_token: str = "",
         check_cancel: Callable[[], None] | None = None,
+        verify_scope: Callable[[], None] | None = None,
+        return_authority: dict[str, object] | None = None,
+        _pinned_return: bool = False,
     ) -> dict[str, object]:
+        if verify_scope:
+            verify_scope()
         try:
             require_site_operation(
                 self.paths.data_root, "SITE_IMPORT", authorization_token
@@ -3129,11 +3243,24 @@ class SitePackageService:
             raise SiteStorageError(
                 "SITE_OPERATION_AUTHORIZATION_REQUIRED", str(exc)
             ) from exc
+        if return_authority is not None:
+            if site_id and replace_site_id and site_id != replace_site_id:
+                raise SiteStorageError("SITE_IMPORT_RETURN_AUTHORITY_MISMATCH", "回传目标局点不明确")
+            with self._freeze_collection_return(
+                package, site_id or replace_site_id, return_authority, check_cancel=check_cancel,
+            ) as copy:
+                return self.import_site(
+                    copy, site_id=site_id, display_name=display_name, replace_site_id=replace_site_id,
+                    raw_only=raw_only, conflict_resolutions=conflict_resolutions, authorization_token=authorization_token,
+                    engineering_preview_token=engineering_preview_token, check_cancel=check_cancel, verify_scope=verify_scope,
+                    _pinned_return=True,
+                )
         verified_lightweight_manifest: dict[str, object] = {}
         info = self.inspect_package(
             package,
             target_site_id=site_id or replace_site_id,
             _verified_lightweight_manifest=verified_lightweight_manifest,
+            _pinned_return=_pinned_return,
         )
         if not bool(info.get("can_import")):
             if info.get("engineering_conflict_reason"):
@@ -3147,13 +3274,21 @@ class SitePackageService:
         if not isinstance(table_preferences, dict):
             table_preferences = {}
         if package_type == COLLECTION_RETURN:
-            return SiteSyncService(self.paths, self.sites).import_return_package(
-                Path(package).resolve(),
-                manifest,
-                target_site_id=site_id or replace_site_id,
-                raw_only=raw_only,
-                conflict_resolutions=conflict_resolutions or [],
-            )
+            with storage_lock(self.paths, "site-import"):
+                if verify_scope:
+                    verify_scope()
+                if check_cancel:
+                    check_cancel()
+                return SiteSyncService(self.paths, self.sites).import_return_package(
+                    Path(package).resolve(),
+                    manifest,
+                    target_site_id=site_id or replace_site_id,
+                    raw_only=raw_only,
+                    conflict_resolutions=conflict_resolutions or [],
+                    verify_scope=verify_scope,
+                    check_cancel=check_cancel,
+                    pinned_return=_pinned_return,
+                )
         original_id = validate_site_id(str(info["site_id"]))
         wanted_id = validate_site_id(site_id or replace_site_id or original_id)
         name = validate_display_name(
@@ -3194,7 +3329,12 @@ class SitePackageService:
         backup: Path | None = None
         replacement_journal: Path | None = None
         staging = self.paths.temp_dir / "site-import-staging" / uuid.uuid4().hex
+        # Recheck before creating/using the lock, and after obtaining it.
+        if verify_scope:
+            verify_scope()
         with storage_lock(self.paths, "site-import"):
+            if verify_scope:
+                verify_scope()
             try:
                 if check_cancel and package_type == LIGHTWEIGHT:
                     check_cancel()
@@ -3204,6 +3344,8 @@ class SitePackageService:
                 else:
                     _extract_outer_package(Path(package).resolve(), staging)
                 imported_root = staging / "site"
+                if verify_scope:
+                    verify_scope()
                 imported_database = imported_root / "db" / "devices.db"
                 reentry_count = 0
                 engineering = info.get("ap_design_engineering") or {}
@@ -3323,7 +3465,7 @@ class SitePackageService:
                         "site_package_import_staging"
                     )
                     if package_type == LIGHTWEIGHT and bool(info.get("contains_credentials")):
-                        with sqlite3.connect(imported_database) as connection:
+                        with closing(sqlite3.connect(imported_database)) as connection:
                             device_ids = {
                                 str(row[0])
                                 for row in connection.execute(
@@ -3780,6 +3922,7 @@ def _copy_sanitized_database(source: Path, target: Path) -> int:
     target_connection = sqlite3.connect(target)
     try:
         source_connection.backup(target_connection)
+        strip_local_sync_receipts(target_connection)
         count = sanitize_device_credentials_for_package(target_connection)
         target_connection.commit()
         return count
@@ -4069,6 +4212,7 @@ def _copy_database_snapshot(source: Path, target: Path) -> None:
         ) from exc
     try:
         source_connection.backup(target_connection)
+        strip_local_sync_receipts(target_connection)
         target_connection.commit()
     finally:
         target_connection.close()

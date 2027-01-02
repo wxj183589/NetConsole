@@ -34,6 +34,7 @@ const api = vi.hoisted(() => ({
 const confirmDialog = vi.hoisted(() => vi.fn())
 const routerPush = vi.hoisted(() => vi.fn())
 const downloadBackendResource = vi.hoisted(() => vi.fn())
+const getPlatformAdapter = vi.hoisted(() => vi.fn())
 const message = vi.hoisted(() => ({
   error: vi.fn(),
   info: vi.fn(),
@@ -46,7 +47,11 @@ vi.mock('../../api/configCollection', () => api)
 vi.mock('../../features', () => ({ isFeatureEnabled: () => true }))
 vi.mock('../../platform/runtime', () => ({
   downloadBackendResource,
-  getPlatformAdapter: () => ({ hostType: 'browser' }),
+  getPlatformAdapter,
+}))
+vi.mock('../../api/siteStorage', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../api/siteStorage')>(),
+  getActiveSite: vi.fn(async () => ({ site_id: 'test-site', display_name: 'TEST' })),
 }))
 vi.mock('vue-router', () => ({ useRouter: () => ({ push: routerPush }) }))
 vi.mock('../../components/feedback/useConfirm', () => ({ useConfirm: () => ({ confirm: confirmDialog }) }))
@@ -58,6 +63,8 @@ vi.mock('element-plus', async (importOriginal) => {
   }
 })
 
+import { clearSiteContext, markSiteContextSwitching, setActiveSiteContext } from '../../stores/siteContext'
+import { bindingForTask } from '../../composables/useUserSelectedExport'
 import ConfigCollectionView from './ConfigCollectionView.vue'
 import source from './ConfigCollectionView.vue?raw'
 
@@ -176,6 +183,7 @@ describe('ConfigCollectionView mounted workflow', () => {
     Object.defineProperty(document, 'hidden', { configurable: true, value: false })
     Element.prototype.scrollIntoView = vi.fn()
     confirmDialog.mockResolvedValue(true)
+    getPlatformAdapter.mockReset().mockReturnValue({ hostType: 'browser' })
     downloadBackendResource.mockResolvedValue({ status: 'saved' })
     api.configArtifactDownloadRequest.mockImplementation((artifactId, suggestedName) => ({ artifactId, suggestedName }))
     api.listConfigDevices.mockResolvedValue({
@@ -204,8 +212,26 @@ describe('ConfigCollectionView mounted workflow', () => {
   })
 
   afterEach(() => {
+    clearSiteContext()
     vi.useRealTimers()
     Reflect.deleteProperty(window, 'netconsoleDesktop')
+  })
+
+  it('supports collapsing only the device selection panel', async () => {
+    const wrapper = await mountView()
+    const toggle = wrapper.get('button[aria-controls="config-device-selection"]')
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    expect(source).toContain('v-show="!devicePanelCollapsed"')
+
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    expect(toggle.text()).toContain('展开设备选择')
+    expect(wrapper.find('.snapshot-card').exists()).toBe(true)
+
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    expect(toggle.text()).toContain('收起设备选择')
+    wrapper.unmount()
   })
 
   it('将未知快照大小显示为缺失值', async () => {
@@ -289,6 +315,44 @@ describe('ConfigCollectionView mounted workflow', () => {
       confirmText: '确认删除快照',
       message: expect.stringContaining('确认'),
     }))
+    expect(api.confirmSnapshotDelete).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('serializes save-force preview and confirmation while the request is pending', async () => {
+    const wrapper = await mountView()
+    wrapper.findAllComponents(TableStub)[0].vm.$emit('selection-change', [deviceA])
+    await wrapper.vm.$nextTick()
+    let resolvePreview!: (value: ConfigConfirmation) => void
+    api.previewSaveForce.mockReturnValueOnce(new Promise((resolve) => { resolvePreview = resolve }))
+    const save = button(wrapper, '保存配置')
+    await save.trigger('click')
+    await save.trigger('click')
+    expect(api.previewSaveForce).toHaveBeenCalledTimes(1)
+    expect(save.attributes('disabled')).toBeDefined()
+
+    resolvePreview(confirmation('save_force'))
+    await flushPromises()
+    expect(confirmDialog).toHaveBeenCalledTimes(1)
+    expect(api.confirmSaveForce).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('serializes snapshot deletion preview and confirmation while the request is pending', async () => {
+    const wrapper = await mountView()
+    wrapper.findAllComponents(TableStub)[1].vm.$emit('selection-change', [snapshotA])
+    await wrapper.vm.$nextTick()
+    let resolvePreview!: (value: ConfigConfirmation) => void
+    api.issueSnapshotDelete.mockReturnValueOnce(new Promise((resolve) => { resolvePreview = resolve }))
+    const remove = button(wrapper, '删除历史')
+    await remove.trigger('click')
+    await remove.trigger('click')
+    expect(api.issueSnapshotDelete).toHaveBeenCalledTimes(1)
+    expect(remove.attributes('disabled')).toBeDefined()
+
+    resolvePreview(confirmation('delete_snapshots'))
+    await flushPromises()
+    expect(confirmDialog).toHaveBeenCalledTimes(1)
     expect(api.confirmSnapshotDelete).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
@@ -560,6 +624,67 @@ describe('ConfigCollectionView mounted workflow', () => {
     wrapper.unmount()
   })
 
+  it('does not start a diff export while the site switch is in progress', async () => {
+    setActiveSiteContext({ site_id: 'line-a', revision: 'a1' })
+    const wrapper = await mountView()
+    wrapper.findAllComponents(TableStub)[1].vm.$emit('selection-change', [snapshotA, snapshotASaved])
+    await wrapper.vm.$nextTick()
+    markSiteContextSwitching()
+    await wrapper.vm.$nextTick()
+    const exportButton = button(wrapper, '导出左右差异')
+    expect(exportButton.element).toHaveProperty('disabled', true)
+    await exportButton.trigger('click')
+    expect(api.submitConfigDiffExport).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each(['switching', 'A→B→A'])('does not submit old snapshot IDs after the native save picker during %s', async (phase) => {
+    setActiveSiteContext({ site_id: 'line-a', revision: 'a1' })
+    let choosePath!: (value: { cancelled: boolean; path: string }) => void
+    const chooseSavePath = vi.fn(() => new Promise(resolve => { choosePath = resolve }))
+    getPlatformAdapter.mockReturnValue({ hostType: 'electron', chooseSavePath })
+    const wrapper = await mountView()
+    wrapper.findAllComponents(TableStub)[1].vm.$emit('selection-change', [snapshotA, snapshotASaved])
+    await wrapper.vm.$nextTick()
+    await button(wrapper, '导出左右差异').trigger('click')
+    await flushPromises()
+    expect(chooseSavePath).toHaveBeenCalledOnce()
+
+    markSiteContextSwitching()
+    if (phase === 'A→B→A') {
+      setActiveSiteContext({ site_id: 'line-b', revision: 'b1' })
+      await flushPromises()
+      setActiveSiteContext({ site_id: 'line-a', revision: 'a2' })
+      await flushPromises()
+    }
+    choosePath({ cancelled: false, path: '/isolated/synthetic.diff' })
+    await flushPromises()
+    expect(api.submitConfigDiffExport).not.toHaveBeenCalled()
+    expect(downloadBackendResource).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('does not bind a late export task to a download after switching sites', async () => {
+    setActiveSiteContext({ site_id: 'line-a', revision: 'a1' })
+    let finish!: (value: ConfigTaskReference) => void
+    api.submitConfigDiffExport.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = await mountView()
+    wrapper.findAllComponents(TableStub)[1].vm.$emit('selection-change', [snapshotA, snapshotASaved])
+    await wrapper.vm.$nextTick()
+    await button(wrapper, '导出左右差异').trigger('click')
+    await flushPromises()
+    expect(api.submitConfigDiffExport).toHaveBeenCalledOnce()
+
+    setActiveSiteContext({ site_id: 'line-b', revision: 'b1' })
+    await flushPromises()
+    finish(taskReference('late-cross-site-export', 'config_web_export_diff'))
+    await flushPromises()
+    expect(bindingForTask('late-cross-site-export')).toBeNull()
+    expect(message.success).not.toHaveBeenCalledWith('配置差异导出任务已提交，完成后将写入所选位置')
+    expect(downloadBackendResource).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('keeps comparison disabled when only one snapshot is checked without a manual pair', async () => {
     const wrapper = await mountView()
     wrapper.findAllComponents(TableStub)[1].vm.$emit('selection-change', [snapshotA])
@@ -624,6 +749,80 @@ describe('ConfigCollectionView mounted workflow', () => {
 
     expect((button(wrapper, '比较左右快照').element as HTMLButtonElement).disabled).toBe(true)
     expect(api.submitSnapshotConfigDiff).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('never compares old-site choices as reused snapshot IDs in the new site', async () => {
+    setActiveSiteContext({ site_id: 'line-a', revision: 'a1' })
+    const wrapper = await mountView()
+    await buttons(wrapper, '设为左侧')[0].trigger('click')
+    await buttons(wrapper, '设为右侧')[1].trigger('click')
+    expect(wrapper.get('[data-testid="left-snapshot-choice"]').text()).toContain('SW-A')
+    expect(button(wrapper, '比较左右快照').element).toHaveProperty('disabled', false)
+
+    api.listConfigDevices.mockResolvedValue({ items: [deviceB], total: 1, page: 1, page_size: 50, total_pages: 1, groups: [] })
+    api.listConfigSnapshots.mockResolvedValue([
+      snapshot(snapshotA.id, deviceB, 'running', '20260716_130000'),
+      snapshot(snapshotASaved.id, deviceB, 'saved', '20260716_130000'),
+    ])
+    setActiveSiteContext({ site_id: 'line-b', revision: 'b1' })
+    await flushPromises()
+    const compare = button(wrapper, '比较左右快照')
+    expect(compare.element).toHaveProperty('disabled', true)
+    expect(wrapper.get('[data-testid="left-snapshot-choice"]').text()).not.toContain('SW-A')
+    expect(wrapper.get('[data-testid="right-snapshot-choice"]').text()).not.toContain('SW-A')
+    await compare.trigger('click')
+    expect(api.submitSnapshotConfigDiff).not.toHaveBeenCalled()
+
+    await buttons(wrapper, '设为左侧')[0].trigger('click')
+    await buttons(wrapper, '设为右侧')[1].trigger('click')
+    expect(wrapper.get('[data-testid="left-snapshot-choice"]').text()).toContain('SW-B')
+    await button(wrapper, '比较左右快照').trigger('click')
+    expect(api.submitSnapshotConfigDiff).toHaveBeenCalledOnce()
+    expect(api.submitSnapshotConfigDiff).toHaveBeenCalledWith(snapshotA.id, snapshotASaved.id)
+    wrapper.unmount()
+  })
+
+  it('ignores an old comparison submission that completes after switching A→B→A', async () => {
+    setActiveSiteContext({ site_id: 'line-a', revision: 'a1' })
+    let finishOld!: (value: ConfigTaskReference) => void
+    api.submitSnapshotConfigDiff.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
+    const wrapper = await mountView()
+    await buttons(wrapper, '设为左侧')[0].trigger('click')
+    await buttons(wrapper, '设为右侧')[1].trigger('click')
+    await button(wrapper, '比较左右快照').trigger('click')
+    setActiveSiteContext({ site_id: 'line-b', revision: 'b1' })
+    await flushPromises()
+    setActiveSiteContext({ site_id: 'line-a', revision: 'a2' })
+    await flushPromises()
+    finishOld(taskReference('old-comparison-id', 'config_compare_snapshot_pair'))
+    await flushPromises()
+    expect(message.success).not.toHaveBeenCalledWith('快照差异任务已提交')
+    expect(wrapper.text()).not.toContain('old-comparison-id')
+    expect(button(wrapper, '比较左右快照').element).toHaveProperty('disabled', true)
+    wrapper.unmount()
+  })
+
+  it('does not render an old comparison detail after the active site changes', async () => {
+    setActiveSiteContext({ site_id: 'line-a', revision: 'a1' })
+    const wrapper = await mountView()
+    await buttons(wrapper, '设为左侧')[0].trigger('click')
+    await buttons(wrapper, '设为右侧')[1].trigger('click')
+    await button(wrapper, '比较左右快照').trigger('click')
+    await flushPromises()
+    const finished = terminalTask('diff-task', 'config_compare_snapshot_pair', {
+      raw_diff: 'synthetic comparison from the previous site',
+    })
+    let finishDetail!: (value: ConfigTaskStatus) => void
+    api.getConfigTask.mockImplementationOnce(() => new Promise(resolve => { finishDetail = resolve }))
+    api.listConfigTasks.mockResolvedValueOnce([finished])
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(api.getConfigTask).toHaveBeenCalledWith('diff-task')
+    setActiveSiteContext({ site_id: 'line-b', revision: 'b1' })
+    await flushPromises()
+    finishDetail(finished)
+    await flushPromises()
+    expect(wrapper.find('.result-card').exists()).toBe(false)
     wrapper.unmount()
   })
 

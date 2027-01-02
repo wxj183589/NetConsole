@@ -39,7 +39,7 @@ import type {
 } from '../../types/configCollection'
 import { downloadBackendResource } from '../../platform/runtime'
 import { t } from '../../i18n/runtime'
-import { activeSiteContext } from '../../stores/siteContext'
+import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import NcMultiValueFilter from '../../components/table/NcMultiValueFilter.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
@@ -60,6 +60,7 @@ const emptyDiffSummary: ConfigDiffSummary = { added: 0, removed: 0, modified: 0 
 const devicePage = ref<ConfigDevicePage>(emptyPage)
 const tasks = ref<ConfigTaskStatus[]>([])
 const selectedDevices = ref<ConfigDevice[]>([])
+const devicePanelCollapsed = ref(false)
 const selectedDevice = ref<ConfigDevice | null>(null)
 const selectedSnapshots = ref<ConfigSnapshot[]>([])
 type SnapshotChoice = { device: ConfigDevice; snapshot: ConfigSnapshot }
@@ -70,6 +71,8 @@ const search = ref('')
 const groupFilter = ref<string[]>([])
 const snapshotType = ref('')
 const loading = ref(false)
+const saveSubmitting = ref(false)
+const snapshotDeleteSubmitting = ref(false)
 const snapshotQuery = usePageQuery(async (scope: string, signal) => {
   const [id, type] = JSON.parse(scope) as [number, string]
   return listConfigSnapshots(id, type, signal)
@@ -95,6 +98,7 @@ const resultArtifactName = ref('')
 const focusedTaskId = ref('')
 const activeTaskIds = ref(new Set<string>())
 const handledTerminalTasks = new Set<string>()
+let comparisonSiteGeneration = 0
 let pollTimer: ReturnType<typeof setInterval> | undefined
 
 const hasActiveTasks = computed(() => activeTaskIds.value.size > 0)
@@ -174,7 +178,12 @@ onActivated(() => {
   startPolling()
   if (!loading.value) void loadDevices()
 })
-watch(() => activeSiteContext.value?.siteId, () => {
+watch([() => activeSiteContext.value?.siteId, () => activeSiteContext.value?.revision], () => {
+  comparisonSiteGeneration += 1
+  leftSnapshotChoice.value = null
+  rightSnapshotChoice.value = null
+  focusedTaskId.value = ''
+  if (resultKind.value === 'diff') clearResult()
   devicePage.value = { ...emptyPage }
   search.value = ''
   groupFilter.value = []
@@ -184,7 +193,7 @@ watch(() => activeSiteContext.value?.siteId, () => {
   snapshotQuery.reset()
   snapshotScope = ''
   void loadDevices()
-})
+}, { flush: 'sync' })
 let deviceLoadVersion = 0
 onDeactivated(() => {
   stopPolling()
@@ -308,10 +317,12 @@ async function collectSelected(): Promise<void> {
 }
 
 async function saveSelected(): Promise<void> {
+  if (saveSubmitting.value) return
   if (!selectedDevices.value.length) {
     ElMessage.info('请先选择设备')
     return
   }
+  saveSubmitting.value = true
   try {
     const preview = await previewSaveForce(selectedDevices.value.map((device) => device.id))
     if (!await confirm({ type: 'DANGER', title: '确认保存配置', message: `${preview.summary}\n${preview.action_plan.join('；')}`, confirmText: '确认保存配置' })) return
@@ -321,6 +332,8 @@ async function saveSelected(): Promise<void> {
     ElMessage.success('保存配置任务已提交')
   } catch (cause) {
     if (cause !== 'cancel' && cause !== 'close') ElMessage.error(cause instanceof Error ? cause.message : '保存配置任务提交失败')
+  } finally {
+    saveSubmitting.value = false
   }
 }
 
@@ -367,6 +380,8 @@ async function downloadResultArtifact(): Promise<void> {
 }
 
 async function compareSnapshots(): Promise<void> {
+  if (siteContextState.value === 'switching') return
+  const generation = comparisonSiteGeneration
   const pair = effectiveSnapshotPair.value
   if (!pair) {
     ElMessage.info('请分别选择左右快照进行比较')
@@ -377,11 +392,14 @@ async function compareSnapshots(): Promise<void> {
       pair.left.snapshot.id,
       pair.right.snapshot.id,
     )
+    if (generation !== comparisonSiteGeneration) return
     addTaskReferences([task])
     focusedTaskId.value = task.id
     ElMessage.success('快照差异任务已提交')
   } catch (cause) {
-    ElMessage.error(cause instanceof Error ? cause.message : '快照差异任务提交失败')
+    if (generation === comparisonSiteGeneration) {
+      ElMessage.error(cause instanceof Error ? cause.message : '快照差异任务提交失败')
+    }
   }
 }
 
@@ -401,10 +419,12 @@ async function compareDevices(): Promise<void> {
 }
 
 async function deleteSelectedSnapshots(): Promise<void> {
+  if (snapshotDeleteSubmitting.value) return
   if (!selectedSnapshots.value.length) {
     ElMessage.info('请先选择快照')
     return
   }
+  snapshotDeleteSubmitting.value = true
   try {
     const deletedIds = new Set(selectedSnapshots.value.map((snapshot) => snapshot.id))
     const preview = await issueSnapshotDelete([...deletedIds])
@@ -417,33 +437,39 @@ async function deleteSelectedSnapshots(): Promise<void> {
     ElMessage.success('快照删除任务已提交')
   } catch (cause) {
     if (cause !== 'cancel' && cause !== 'close') ElMessage.error(cause instanceof Error ? cause.message : '快照删除任务提交失败')
+  } finally {
+    snapshotDeleteSubmitting.value = false
   }
 }
 
 async function exportSelectedDiff(format: ConfigExportFormat = 'diff'): Promise<void> {
+  if (siteContextState.value === 'switching') return
+  const generation = comparisonSiteGeneration
+  const current = () => generation === comparisonSiteGeneration && siteContextState.value !== 'switching'
   const pair = effectiveSnapshotPair.value
   if (!pair) {
     ElMessage.info('请分别选择左右快照导出差异')
     return
   }
+  const action = ({ diff: 'config.diff', txt: 'config.diff_txt', json: 'config.diff_json', versions: 'config.versions_json' } as const)[format]
+  const suggestedName = `${format === 'versions' ? '配置版本' : '配置差异'}-${exportTimestamp()}.${format === 'versions' ? 'json' : format}`
   try {
-    const result = await userSelectedExport.submitExportAfterDestinationSelected({
-      action: ({ diff: 'config.diff', txt: 'config.diff_txt', json: 'config.diff_json', versions: 'config.versions_json' } as const)[format],
-      suggestedName: `${format === 'versions' ? '配置版本' : '配置差异'}-${exportTimestamp()}.${format === 'versions' ? 'json' : format}`,
-      context: {
-        leftSnapshotId: pair.left.snapshot.id,
-        rightSnapshotId: pair.right.snapshot.id,
-      },
-      submit: () => format === 'diff'
-        ? submitConfigDiffExport(pair.left.snapshot.id, pair.right.snapshot.id)
-        : submitConfigDiffExport(pair.left.snapshot.id, pair.right.snapshot.id, format),
+    const destination = await userSelectedExport.prepareExportDestination(action, suggestedName)
+    if (!destination || !current()) return
+    const task = format === 'diff'
+      ? await submitConfigDiffExport(pair.left.snapshot.id, pair.right.snapshot.id)
+      : await submitConfigDiffExport(pair.left.snapshot.id, pair.right.snapshot.id, format)
+    // Do not schedule a local save for a response that belongs to a retired site view.
+    if (!current()) return
+    userSelectedExport.bindExportTaskDestination(task.id, action, destination, {
+      leftSnapshotId: pair.left.snapshot.id,
+      rightSnapshotId: pair.right.snapshot.id,
     })
-    if (result.status === 'cancelled') return
-    addTaskReferences([result.task])
-    focusedTaskId.value = result.task.id
+    addTaskReferences([task])
+    focusedTaskId.value = task.id
     ElMessage.success('配置差异导出任务已提交，完成后将写入所选位置')
   } catch (cause) {
-    ElMessage.error(cause instanceof Error ? cause.message : '配置差异导出失败')
+    if (current()) ElMessage.error(cause instanceof Error ? cause.message : '配置差异导出失败')
   }
 }
 
@@ -606,11 +632,14 @@ function showTaskResult(task: ConfigTaskStatus): void {
 }
 
 async function showFocusedTerminalTask(task: ConfigTaskStatus): Promise<void> {
+  const generation = comparisonSiteGeneration
+  let result: ConfigTaskStatus
   try {
-    showTaskResult(await getConfigTask(task.id))
+    result = await getConfigTask(task.id)
   } catch {
-    showTaskResult(task)
+    result = task
   }
+  if (generation === comparisonSiteGeneration && task.id === focusedTaskId.value) showTaskResult(result)
 }
 
 function isTerminal(status: string): boolean {
@@ -681,7 +710,8 @@ function formatBytes(value: number | null): string {
 
     <div class="main-grid">
       <div class="content-card device-card">
-        <div class="card-heading"><div><h2>设备选择</h2><p>共 {{ devicePage.total }} 台 H3C 设备</p></div><div class="heading-actions"><el-button type="primary" :disabled="!selectedDevices.length || hasActiveTasks || !isFeatureEnabled('capability.config_collection.fetch')" @click="collectSelected">采集 running / saved</el-button><el-button :disabled="!selectedDevices.length || hasActiveTasks || !isFeatureEnabled('capability.config_collection.save_force')" @click="saveSelected">保存配置</el-button><el-button :disabled="selectedDevices.length !== 2 || hasActiveTasks || !isFeatureEnabled('capability.config_collection.diff')" @click="compareDevices">比较两台设备</el-button></div></div>
+        <div class="card-heading"><div><h2>设备选择</h2><p>共 {{ devicePage.total }} 台 H3C 设备</p></div><div class="heading-actions"><el-button type="primary" :disabled="!selectedDevices.length || hasActiveTasks || !isFeatureEnabled('capability.config_collection.fetch')" @click="collectSelected">采集 running / saved</el-button><el-button :disabled="!selectedDevices.length || saveSubmitting || hasActiveTasks || !isFeatureEnabled('capability.config_collection.save_force')" @click="saveSelected">保存配置</el-button><el-button :disabled="selectedDevices.length !== 2 || hasActiveTasks || !isFeatureEnabled('capability.config_collection.diff')" @click="compareDevices">比较两台设备</el-button><el-button link :aria-expanded="!devicePanelCollapsed" aria-controls="config-device-selection" @click="devicePanelCollapsed = !devicePanelCollapsed">{{ devicePanelCollapsed ? '展开设备选择' : '收起设备选择' }}</el-button></div></div>
+        <div id="config-device-selection" v-show="!devicePanelCollapsed" class="device-selection-body">
         <NcDataTable
           v-loading="loading"
           :data="devicePage.items"
@@ -699,18 +729,19 @@ function formatBytes(value: number | null): string {
           <span>第 {{ devicePage.page }} / {{ devicePage.total_pages }} 页</span>
            <el-pagination :current-page="devicePage.page" :page-size="devicePage.page_size" :total="devicePage.total" layout="prev, next" @current-change="changePage" />
         </div>
+        </div>
       </div>
 
       <div class="content-card snapshot-card">
-        <div class="card-heading"><div><h2>快照历史</h2><p>{{ selectedDevice?.name || '请选择设备' }} · 左右选择在切换设备或类型后仍保留</p></div><div class="heading-actions"><el-select v-model="snapshotType" clearable placeholder="配置类型" @change="loadSnapshots"><el-option label="运行配置" value="running" /><el-option label="保存配置" value="saved" /><el-option label="差异" value="diff" /></el-select><el-button :disabled="!selectedDevice || !isFeatureEnabled('capability.config_collection.diff')" @click="compareLatest">最新差异</el-button><el-button :disabled="!selectedSnapshots.length || !isFeatureEnabled('capability.config_collection.export')" @click="exportSelectedSnapshots">导出 ZIP</el-button><el-button :icon="Delete" :disabled="!selectedSnapshots.length || !isFeatureEnabled('capability.config_collection.delete')" @click="deleteSelectedSnapshots">删除历史</el-button></div></div>
+        <div class="card-heading"><div><h2>快照历史</h2><p>{{ selectedDevice?.name || '请选择设备' }} · 左右选择在切换设备或类型后仍保留</p></div><div class="heading-actions"><el-select v-model="snapshotType" clearable placeholder="配置类型" @change="loadSnapshots"><el-option label="运行配置" value="running" /><el-option label="保存配置" value="saved" /><el-option label="差异" value="diff" /></el-select><el-button :disabled="!selectedDevice || !isFeatureEnabled('capability.config_collection.diff')" @click="compareLatest">最新差异</el-button><el-button :disabled="!selectedSnapshots.length || !isFeatureEnabled('capability.config_collection.export')" @click="exportSelectedSnapshots">导出 ZIP</el-button><el-button :icon="Delete" :disabled="!selectedSnapshots.length || snapshotDeleteSubmitting || !isFeatureEnabled('capability.config_collection.delete')" @click="deleteSelectedSnapshots">删除历史</el-button></div></div>
         <div class="comparison-basket" aria-label="配置快照左右选择篮">
           <div class="snapshot-choice" data-testid="left-snapshot-choice"><span>左侧快照</span><strong>{{ snapshotChoiceLabel(effectiveLeftSnapshotChoice) }}</strong><small>{{ comparisonPairSource }}</small><el-button v-if="comparisonPairSource === '手动指定'" link :disabled="!leftSnapshotChoice" @click="clearSnapshotChoice('left')">清除</el-button></div>
           <div class="snapshot-choice" data-testid="right-snapshot-choice"><span>右侧快照</span><strong>{{ snapshotChoiceLabel(effectiveRightSnapshotChoice) }}</strong><small>{{ comparisonPairSource }}</small><el-button v-if="comparisonPairSource === '手动指定'" link :disabled="!rightSnapshotChoice" @click="clearSnapshotChoice('right')">清除</el-button></div>
           <div class="comparison-actions">
-            <el-button type="primary" :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.diff')" @click="compareSnapshots">比较左右快照</el-button>
-            <el-button :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')" @click="exportSelectedDiff()">导出左右差异</el-button>
-            <el-dropdown :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')">
-              <el-button :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')">TXT / JSON</el-button>
+            <el-button type="primary" :disabled="siteContextState === 'switching' || !hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.diff')" @click="compareSnapshots">比较左右快照</el-button>
+            <el-button :disabled="siteContextState === 'switching' || !hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')" @click="exportSelectedDiff()">导出左右差异</el-button>
+            <el-dropdown :disabled="siteContextState === 'switching' || !hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')">
+              <el-button :disabled="siteContextState === 'switching' || !hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')">TXT / JSON</el-button>
               <template #dropdown><el-dropdown-menu>
                 <el-dropdown-item @click="exportSelectedDiff('txt')">差异 TXT</el-dropdown-item>
                 <el-dropdown-item @click="exportSelectedDiff('json')">差异 JSON</el-dropdown-item>
@@ -769,7 +800,9 @@ function formatBytes(value: number | null): string {
 .main-grid { display: grid; min-width: 0; min-height: 0; flex: 1; grid-template-columns: minmax(420px, 0.85fr) minmax(560px, 1.15fr); gap: 16px; }
 .main-grid { flex-basis: clamp(520px, 58vh, 760px); }
 .device-card, .snapshot-card { display: flex; min-width: 0; min-height: 0; flex-direction: column; }
-.device-card > .nc-data-table, .snapshot-card > .nc-data-table { min-height: 0; flex: 1; }
+.device-selection-body { display: flex; min-height: 0; flex: 1; flex-direction: column; }
+.device-selection-body > .nc-data-table { min-height: 0; flex: 1; }
+.snapshot-card > .nc-data-table { min-height: 0; flex: 1; }
 .card-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 15px 17px; border-bottom: 1px solid var(--nc-divider); }
 .card-heading h2 { margin: 0; color: var(--nc-text-primary); font-size: 18px; }
 .card-heading p { margin: 5px 0 0; color: var(--nc-text-secondary); font-size: 12px; }

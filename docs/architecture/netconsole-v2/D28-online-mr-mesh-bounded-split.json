@@ -1,0 +1,80 @@
+{
+  "task": "D28/T05",
+  "status": "ISOLATED_CANDIDATE_VALIDATED_NOT_ENABLED",
+  "base": "15bd8365f60bcc0457b045bd8887e2aa6a02eaf4",
+  "candidate": "496cab024229f6758e9f4687ccbdf779a7fab0b1",
+  "scope": "one synthetic Online MR MESH source file per split-stage process; no production, field, Windows or full-scale rebuild",
+  "environment": "Linux x86_64, AMD EPYC 9V45, CPython 3.13.5, existing managed dependencies, shared cloud TEST",
+  "native_agent_model_and_effort": "not independently exposed to worker",
+  "candidate_production_lines_delta": 128,
+  "report_production_lines_delta": 0,
+  "synthetic_split_trials": [
+    {
+      "wire": "legacy", "encoding": "utf-8", "input_lines": 9999, "input_size_bytes": 741590, "blocks": 3333,
+      "input_sha256": "732547cb3a891e6d5251a516669f21c6d5f15cde2c2a2513fca57ad7511f4fdc",
+      "blocks_sha256": "54e4bed8750012f51f3d73752e8e8ac776fa41a20d6d41ae866eaefedbfa1c5d",
+      "order": ["old","stream","stream","old"],
+      "wall_ms": [29.063,17.184,17.869,16.362],
+      "cpu_ms": [29.066,17.178,17.870,16.364],
+      "rss_highwater_before_kib": [42552,38584,38708,38708],
+      "rss_highwater_after_kib": [46516,40196,40308,43032]
+    },
+    {
+      "wire": "legacy", "encoding": "utf-8", "input_lines": 99999, "input_size_bytes": 7416590, "blocks": 33333,
+      "input_sha256": "04441da14175662e9881ed42bf19deae8ece1247e4f8430ab0a8e5df99d4fc50",
+      "blocks_sha256": "530da0d17636fff1dce1b43edaece3587f1b20d8c444943fdc33de04d36aabd7",
+      "order": ["old","stream","stream","old"],
+      "wall_ms": [504.066,170.632,234.032,225.255],
+      "cpu_ms": [503.526,166.764,234.035,216.921],
+      "rss_highwater_before_kib": [38844,38712,38840,38712],
+      "rss_highwater_after_kib": [80828,40448,40472,80804]
+    },
+    {
+      "wire": "rx", "encoding": "gb18030", "input_lines": 99999, "input_size_bytes": 10449893, "blocks": 33333,
+      "input_sha256": "ec7d87a49274e948d3e31a88f9997eaff942d614c3a4c0dee87e70d0476f0c2a",
+      "blocks_sha256": "09b5198104d24f34fd265557af2b4b7129ab4ea10d5b209c727de645982a1b2a",
+      "order": ["old","stream","stream","old"],
+      "wall_ms": [501.753,474.568,410.344,408.770],
+      "cpu_ms": [501.758,472.315,410.255,408.769],
+      "rss_highwater_before_kib": [38964,38984,38976,38836],
+      "rss_highwater_after_kib": [100652,40648,40256,100692]
+    },
+    {
+      "wire": "legacy", "encoding": "utf-8", "input_lines": 999999, "input_size_bytes": 74166590, "blocks": 333333,
+      "input_sha256": "eb8829028ff8bc0f4aaf5f683f3299687f94574dcf97ba05f5fe7c8e68e229c3",
+      "blocks_sha256": "cf1c45c361cec075747d0f0f0c3e24642a85f0a36d8527fa9b620f34b58e4eaa",
+      "order": ["old","stream"],
+      "wall_ms": [2776.514,1657.173],
+      "cpu_ms": [2751.959,1649.706],
+      "rss_highwater_before_kib": [38440,38836],
+      "rss_highwater_after_kib": [460636,40468],
+      "sqlite_rebuild": false
+    }
+  ],
+  "registered_worker_http_sqlite_equivalence": [
+    {
+      "wire": "legacy", "encoding": "utf-8", "blocks": 6,
+      "raw_sha256": "862b2ac8a685d958977331bb3dd43c85afdcb02be3c070df84ed54434a8e529a",
+      "full_receipts_sha256": "bff62efd31e296e8be47198dbe1d50507714c95223e7366fc75b6b3f4c4ed830"
+    },
+    {
+      "wire": "rx", "encoding": "gb18030", "blocks": 240,
+      "raw_sha256": "455248fc56dc2c9a09c64022bfa43b39da20e52b19ededb0c6ae06e63829d6a5",
+      "full_receipts_sha256": "374f4465ab9cf82e1594ca8e8b883707e6e8a2af75743910bb81352badf7fc3b"
+    }
+  ],
+  "existing_http_failure": {
+    "route": "GET /api/online-mr/sessions/{session_id}/database-summary",
+    "context": "after successful parse and publish, OnlineMrDatabaseSummaryDTO status=ready",
+    "status_old": 500,
+    "status_stream": 500,
+    "status_exact_base": 500,
+    "validation_error": "response.data: dict_type, Input should be a valid dictionary",
+    "counted_as_application_pass": false
+  },
+  "validation": {
+    "d28_python_passed": 44, "existing_python_passed": 209, "known_linux_tool_resolution_failures_reproduced_on_base": 2,
+    "renderer_files_passed": 5, "renderer_tests_passed": 60, "architecture_gates_passed": 12, "ruff": "PASS",
+    "late_candidate_failures_keep_prior_database": ["cancel","invalid late date","write error","append","same-size same-mtime replacement"]
+  }
+}

@@ -22,7 +22,14 @@ def _sheets(content, required):
     _check_archive(content)
     workbook = load_workbook_without_unsupported_image_warning(BytesIO(content), data_only=True, keep_links=False, read_only=True)
     try:
-        sheets = {sheet.title.strip(): sheet for sheet in workbook}
+        sheets = {}
+        for sheet in workbook:
+            name = sheet.title.strip()
+            if name not in required:
+                continue
+            if name in sheets:
+                raise ValueError(f"一期资料包含名称重复的工作表：{name}")
+            sheets[name] = sheet
         if not required <= sheets.keys():
             raise ValueError(f"一期资料缺少工作表：{', '.join(sorted(required - sheets.keys()))}")
         if sum(sheets[name].max_row * sheets[name].max_column for name in required) > 500_000:

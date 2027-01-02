@@ -79,13 +79,25 @@ def collection_config_from_payload(payload: dict[str, Any], paths: PathResolver)
     targets: tuple[object, ...] = ()
     if device is not None:
         targets = tuple(connection_targets(device))
-        host = str(device.primary_address or host)
-        if device.ssh_enabled:
-            protocol, port = "SSH", int(device.ssh_port or 22)
-            username, password = str(device.ssh_username or "").strip(), str(device.ssh_password or "")
-        elif device.telnet_enabled:
-            protocol, port = "Telnet", int(device.telnet_port or 23)
-            username, password = str(device.telnet_username or "").strip(), str(device.telnet_password or "")
+        selected_target = targets[0] if targets else None
+        if selected_target is not None:
+            # Keep the legacy top-level fields bound to the same concrete
+            # endpoint that the collector will try first.  In particular, a
+            # device may have only a backup address while remaining a valid
+            # collection target.
+            host = str(selected_target.host or "")
+            protocol = str(selected_target.protocol or protocol)
+            port = int(selected_target.port or port)
+            username = str(selected_target.username or "").strip()
+            password = str(selected_target.password or "")
+        else:
+            host = str(device.primary_address or host)
+            if device.ssh_enabled:
+                protocol, port = "SSH", int(device.ssh_port or 22)
+                username, password = str(device.ssh_username or "").strip(), str(device.ssh_password or "")
+            elif device.telnet_enabled:
+                protocol, port = "Telnet", int(device.telnet_port or 23)
+                username, password = str(device.telnet_username or "").strip(), str(device.telnet_password or "")
 
     return OnlineMrConnectionConfig(
         site=site,

@@ -4,6 +4,7 @@ import { formatMeshViewportTimestamp, meshTimestampMillis } from '../components/
 import type { MeshLinkDetail } from '../types/meshAnalysis'
 import type { HistoryV2Adapter, HistoryV2Domain, HistoryV2Event, HistoryV2Point, HistoryV2Query, HistoryV2Result } from '../types/historyV2'
 import { parseUtcDateTime } from '../utils/dateTime'
+import { getImportedQuickPingHistory } from '../api/v2ImportedQuickPingHistory'
 
 function resultFor(domain: HistoryV2Domain, query: HistoryV2Query): HistoryV2Result {
   return {
@@ -84,6 +85,34 @@ export const quickPingHistoryAdapter: HistoryV2Adapter = {
   },
 }
 
+export const importedV1QuickPingHistoryAdapter: HistoryV2Adapter = {
+  domain: 'ground',
+  async query(query, signal) {
+    const site = selectedSite(query)
+    const result = resultFor('ground', query)
+    const imported = await getImportedQuickPingHistory(site, query.start_time, query.end_time, signal)
+    signal?.throwIfAborted()
+    if (imported.origin !== 'IMPORTED_V1') throw new Error('导入历史来源标识无效')
+    result.imported_quick_ping_facts = imported.facts
+    result.imported_quick_ping_run_totals = imported.run_totals
+    result.business_context = { site_id: site, source_id: 'ground.quick_ping.imported_v1', context_source: 'historical' }
+    result.events = imported.events.map((event) => ({
+      event_id: event.event_id, timestamp: event.occurred_at, event_type: event.event_type,
+      label: 'V1 ' + event.event_type, severity: event.state === 'FAILED' ? 'warning' : 'info',
+      source_id: 'ground.quick_ping.imported_v1', time_semantic: 'event_time',
+      details: { source_run_id: event.source_run_id, state: event.state },
+    }))
+    const conflicts = imported.facts.filter((fact) => fact.mapping_status !== 'MATCH').length
+    result.source_status = [
+      'V1 导入聚合摘要，时间按来源记录原时区比较后展示为 ISO 时间；没有逐包样本，不绘制 native 三探针轨道。',
+      conflicts ? conflicts + ' 条映射与当前 Static 地址快照冲突，已从可信结果中隔离。' : undefined,
+      imported.complete ? undefined : '结果已截断，当前只显示部分记录。缩小时间范围后重新查询。',
+    ].filter(Boolean).join(' ')
+    result.page_info = { count: imported.facts.length, total: imported.complete ? imported.facts.length : null }
+    return result
+  },
+}
+
 export const fleetPingHistoryAdapter: HistoryV2Adapter = {
   domain: 'ground',
   async query(query, signal) {
@@ -116,7 +145,7 @@ export const fleetPingHistoryAdapter: HistoryV2Adapter = {
       result.events.push({
         event_id: JSON.stringify([query.session_id, query.mr_id, query.target_ip, row.connection_state, stateTime]),
         timestamp: stateTime, event_type: row.connection_state, label: row.connection_state === 'RECOVERED' ? 'Heartbeat 探测恢复' : 'Heartbeat 探测不可达',
-        source_id: source, severity: row.connection_state === 'RECOVERED' ? 'info' : 'warning', time_semantic: 'sample_time',
+        source_id: source, severity: row.connection_state === 'RECOVERED' ? 'info' : 'warning', time_semantic: 'event_time',
         raw_ref: row.sample_id, details: { target_ip: row.target_ip, mr_id: row.mr_id, ap: row.current_ap_name, station: row.station, section: row.section },
       })
     }
@@ -133,7 +162,15 @@ export const fleetPingHistoryAdapter: HistoryV2Adapter = {
 const meshMetric: Record<string, [keyof MeshLinkDetail, string]> = {
   rssi: ['rssi', 'dBm'], cpu: ['local_cpu_percent', '%'], memory: ['local_mem_percent', '%'],
   tx_busy: ['local_tx_busy', '%'], rx_busy: ['local_rx_busy', '%'], noise: ['local_noise_dbm', 'dBm'],
+  rate: ['local_rate_raw', 'Mbps'],
   tx_des_free_cnt: ['local_tx_des_free_cnt', 'count'],
+}
+
+function numericMetricValue(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (typeof value !== 'string' || !value.trim()) return null
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : null
 }
 
 export const meshSessionHistoryAdapter: HistoryV2Adapter = {
@@ -183,7 +220,7 @@ export const meshSessionHistoryAdapter: HistoryV2Adapter = {
           const gap = previousMillis === null ? millis - 1 : Math.max(previousMillis, millis - 1)
           result.points.push(point(new Date(gap).toISOString(), metric, null, definition[1], source))
         }
-        result.points.push(point(timestamp, metric, typeof value === 'number' && Number.isFinite(value) ? value : null, definition[1], source, rawRef))
+        result.points.push(point(timestamp, metric, numericMetricValue(value), definition[1], source, rawRef))
       }
       previousMillis = millis
       if (row.event_type || row.monitor_gap_before) result.events.push({
@@ -255,6 +292,9 @@ export const syslogHistoryAdapter: HistoryV2Adapter = {
     result.page_info = { count: logs.items.length, total: logs.total }
     result.truncated = more || Boolean(diagnostic?.truncated)
     result.next_cursor = more && page < 200 ? String(page + 1) : null
+    if (more && page >= 200) {
+      result.source_status = [result.source_status, '已达到 Syslog 分页读取上限，当前结果仍有未读取记录'].filter(Boolean).join(' · ')
+    }
     return result
   },
 }

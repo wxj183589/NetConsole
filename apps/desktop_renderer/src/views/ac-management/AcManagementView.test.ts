@@ -1,4 +1,10 @@
-import { describe, expect, it } from 'vitest'
+// @vitest-environment happy-dom
+
+import { flushPromises, mount } from '@vue/test-utils'
+import { describe, expect, it, vi } from 'vitest'
+
+import { getV2CollectionHistory, getV2CollectionHistoryRawEvidence, getV2CollectionTaskStatus } from '../../api/v2CollectionHistory'
+import AcResourceBatchEvidence from './AcResourceBatchEvidence.vue'
 
 import source from './AcManagementView.vue?raw'
 import omniPeekSource from './AcOmniPeekExportDialog.vue?raw'
@@ -34,6 +40,7 @@ describe('AC Management resource view', () => {
     expect(source).not.toContain('保存手工覆盖')
     expect(source).toContain("openRecentChanges('radio')")
     expect(source).toContain("openRecentChanges('lldp')")
+    expect(source).toContain("openRecentChanges('connection')")
     expect(source).toContain('getAcApRecentChanges')
     expect(source).toContain('最近变化：暂无')
     expect(source).toContain('recent_change_counts')
@@ -53,7 +60,6 @@ describe('AC Management resource view', () => {
     expect(source).not.toContain('未关联 AP 离线')
     expect(source).toContain('配置采集与对比')
     expect(source).not.toContain('label="FIT-AP 光衰"')
-    expect(source).not.toContain('Radio 3')
     expect(source).not.toContain('client_count')
     expect(source).toContain('window-id="fit-ap-detail"')
     expect(source).toContain('window-id="ac-detail"')
@@ -68,6 +74,12 @@ describe('AC Management resource view', () => {
     expect(source).toContain('getAcActionPlan')
     expect(source).toContain('getAcActionAudit')
     expect(source).not.toContain('save force')
+  })
+
+  it('omits Radio 3 from the legacy AC view', () => {
+    const legacyTemplate = source.match(/^  <section v-else class="ac-management">([\s\S]*?)^<\/template>$/m)?.[1]
+    expect(legacyTemplate).toContain('<h3>Radio</h3>')
+    expect(legacyTemplate).not.toContain('Radio 3')
   })
 
   it.each([
@@ -195,6 +207,7 @@ describe('AC Management resource view', () => {
 
   it('uses the shared table component instead of private column sizing and visibility state', () => {
     expect(source).toContain('table-id="ac-fit-ap-resources"')
+    expect(source).toContain('operation="AC_MESH_LINK"')
     expect(source).toContain('table-id="ac-config-snapshots"')
     expect(source).toContain('table-id="ac-fit-ap-radios"')
     expect(source).toContain('table-id="ac-fit-ap-recent-changes"')
@@ -218,4 +231,61 @@ describe('AC Management resource view', () => {
     expect(source).not.toContain('cancelRefreshTask')
     expect(source).not.toContain('下发')
   })
+})
+
+vi.mock('../../api/v2CollectionHistory', () => ({
+  getV2CollectionHistory: vi.fn(),
+  getV2CollectionHistoryRawEvidence: vi.fn(),
+  getV2CollectionTaskStatus: vi.fn(),
+}))
+
+it('keeps verified AC batch output readable when the optional command returns empty text', async () => {
+  const siteId = '3'
+  const launchId = 'a'.repeat(32)
+  const receipt = 'c'.repeat(64)
+  const taskId = '51'
+  const sessionId = '61'
+  const optionalCommand = 'display wlan ap unauthenticated'
+  const item = {
+    ac_id: '1', address_id: '11', role: 'BACKUP', address: '192.0.2.9', name: 'Fixture AC', state: 'observed',
+    reason: null, task_id: taskId, session_id: sessionId, fact_count: 1, raw_receipt_sha256: receipt,
+  } as const
+  vi.mocked(getV2CollectionTaskStatus).mockResolvedValue({
+    site_id: siteId, launch_id: launchId, task_id: taskId, session_id: sessionId, operation: 'AC_FIT_AP_RESOURCES',
+    state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1, completed_at_ns: '55',
+  })
+  vi.mocked(getV2CollectionHistory).mockResolvedValue({
+    site_id: siteId, launch_id: launchId, operation: 'AC_FIT_AP_RESOURCES',
+    device_id: item.ac_id, address_id: item.address_id, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX',
+    items: [{
+      site_id: siteId, task_id: taskId, session_id: sessionId, operation: 'AC_FIT_AP_RESOURCES',
+      source_id: '2', generation_id: '3', device_id: item.ac_id, address_id: item.address_id, role: item.role,
+      observed_at_ns: '55', outcome: 'OBSERVED', fact_count: item.fact_count, raw_receipt_sha256: receipt,
+      raw_file_id: 'd'.repeat(32), receipt_file_id: 'e'.repeat(32), raw_locator: `ac_fit_ap_resources/session-${sessionId}/1.raw`,
+    }],
+  })
+  vi.mocked(getV2CollectionHistoryRawEvidence).mockResolvedValue(new TextEncoder().encode(JSON.stringify({
+    'display wlan ap all': 'FIT-AP inventory',
+    'display wlan ap all address': 'FIT-AP addresses',
+    'display wlan ap all radio': 'FIT-AP radios',
+    [optionalCommand]: '',
+  })))
+  const wrapper = mount(AcResourceBatchEvidence, {
+    props: { siteId, launchId, batchId: 'b'.repeat(32), stateLabel: '已确认', item },
+  })
+  try {
+    await flushPromises()
+    expect(getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith({ siteId, launchId }, taskId, receipt, expect.any(AbortSignal))
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    const command = wrapper.get('[data-testid="native-ac-batch-evidence-command"]')
+    const output = '[data-testid="native-ac-batch-evidence-output"]'
+    expect(wrapper.get(output).text()).toBe('FIT-AP inventory')
+    await command.setValue(optionalCommand)
+    expect(wrapper.find(output).exists()).toBe(false)
+    expect(wrapper.text()).toContain('此命令的原始回显为空。')
+    await command.setValue('display wlan ap all radio')
+    expect(wrapper.get(output).text()).toBe('FIT-AP radios')
+  } finally {
+    wrapper.unmount()
+  }
 })

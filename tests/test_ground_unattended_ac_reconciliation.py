@@ -13,6 +13,7 @@ from netconsole.services.ground_unattended.ac_reconciliation import (
     AC_DELTA_UPDATED,
     AcSnapshotEnvelope,
     RECONCILIATION_AC_NEWER,
+    RECONCILIATION_CONFLICT,
     RECONCILIATION_CONSISTENT,
     RECONCILIATION_STALE,
     RECONCILIATION_SYSLOG_NEWER,
@@ -123,6 +124,7 @@ def test_reconciliation_distinguishes_consistent_ac_newer_and_stale() -> None:
     base_syslog = {
         "device_uuid": "mr-1",
         "current_ap_name": "AP-A",
+        "current_ap_mac": "00:00:00:00:00:0a",
         "last_event_time": "2026-11-10T10:00:01+08:00",
         "last_event_time_source": "DEVICE_TIME",
         "last_receive_time": "2026-11-10T10:00:02+08:00",
@@ -130,6 +132,7 @@ def test_reconciliation_distinguishes_consistent_ac_newer_and_stale() -> None:
     matching_ac = {
         "mr_id": "mr-1",
         "peer_ap_name": "AP-A",
+        "peer_ap_mac": "00:00:00:00:00:0a",
         "device_time": "2026-11-10T10:00:00+08:00",
         "received_at": "2026-11-10T10:00:03+08:00",
     }
@@ -137,25 +140,45 @@ def test_reconciliation_distinguishes_consistent_ac_newer_and_stale() -> None:
         base_syslog, matching_ac, now="2026-11-10T10:00:04+08:00", stale_after_seconds=60
     ).state == RECONCILIATION_CONSISTENT
 
-    ac_newer = {**matching_ac, "peer_ap_name": "AP-B", "device_time": "2026-11-10T10:00:05+08:00"}
+    ac_newer = {
+        **matching_ac, "peer_ap_name": "AP-B", "peer_ap_mac": "00:00:00:00:00:0b",
+        "device_time": "2026-11-10T10:00:05+08:00",
+    }
     assert reconcile_syslog_ac(
         base_syslog, ac_newer, now="2026-11-10T10:00:06+08:00", stale_after_seconds=60
     ).state == RECONCILIATION_AC_NEWER
+
+    same_name_different_mac = {**matching_ac, "peer_ap_mac": "00:00:00:00:00:0b"}
+    assert reconcile_syslog_ac(
+        {**base_syslog, "last_event_time": same_name_different_mac["device_time"]},
+        same_name_different_mac, now="2026-11-10T10:00:04+08:00", stale_after_seconds=60
+    ).state == RECONCILIATION_CONFLICT
 
     assert reconcile_syslog_ac(
         base_syslog, matching_ac, now="2026-11-10T12:00:00+08:00", stale_after_seconds=60
     ).state == RECONCILIATION_STALE
 
 
+def test_reconciliation_does_not_treat_matching_names_as_exact_identity() -> None:
+    result = reconcile_syslog_ac(
+        {"device_uuid": "mr-1", "current_ap_name": "AP-A"},
+        {"mr_id": "mr-1", "peer_ap_name": "AP-A"},
+        now="2026-11-10T10:00:04+08:00",
+    )
+
+    assert result.state == "UNKNOWN"
+    assert result.reason == "MISSING_EXACT_SOURCE_IDENTITY"
+
+
 def test_reconciliation_marks_evidence_stale_at_exact_threshold() -> None:
-    syslog = {"device_uuid": "mr-1", "current_ap_name": "AP-A", "last_event_time": "2026-11-10T10:00:00+08:00"}
-    ac = {"mr_id": "mr-1", "peer_ap_name": "AP-A", "device_time": "2026-11-10T10:00:00+08:00"}
+    syslog = {"device_uuid": "mr-1", "current_ap_name": "AP-A", "current_ap_mac": "00:00:00:00:00:0a", "last_event_time": "2026-11-10T10:00:00+08:00"}
+    ac = {"mr_id": "mr-1", "peer_ap_name": "AP-A", "peer_ap_mac": "00:00:00:00:00:0a", "device_time": "2026-11-10T10:00:00+08:00"}
     assert reconcile_syslog_ac(syslog, ac, now="2026-11-10T10:02:00+08:00", stale_after_seconds=120).state == RECONCILIATION_STALE
 
 
 def test_reconciliation_rejects_evidence_after_reference_time() -> None:
-    syslog = {"device_uuid": "mr-1", "current_ap_name": "AP-A", "last_event_time": "2026-11-10T10:03:01+08:00"}
-    ac = {"mr_id": "mr-1", "peer_ap_name": "AP-A", "device_time": "2026-11-10T10:03:01+08:00"}
+    syslog = {"device_uuid": "mr-1", "current_ap_name": "AP-A", "current_ap_mac": "00:00:00:00:00:0a", "last_event_time": "2026-11-10T10:03:01+08:00"}
+    ac = {"mr_id": "mr-1", "peer_ap_name": "AP-A", "peer_ap_mac": "00:00:00:00:00:0a", "device_time": "2026-11-10T10:03:01+08:00"}
     result = reconcile_syslog_ac(syslog, ac, now="2026-11-10T10:03:00+08:00", stale_after_seconds=120)
     assert result.state == RECONCILIATION_STALE
     assert result.reason == "EVIDENCE_AFTER_REFERENCE_TIME:SYSLOG,AC"
@@ -182,12 +205,14 @@ def test_delta_and_reconciliation_evidence_is_persisted_additively(tmp_path: Pat
         {
             "device_uuid": "mr-1",
             "current_ap_name": "AP-B",
+            "current_ap_mac": "00:00:00:00:00:0b",
             "last_event_time": "2026-11-10T10:00:02+08:00",
             "last_event_time_source": "DEVICE_TIME",
         },
         {
             "mr_id": "mr-1",
             "peer_ap_name": "AP-A",
+            "peer_ap_mac": "00:00:00:00:00:0a",
             "device_time": "2026-11-10T10:00:00+08:00",
         },
         now="2026-11-10T10:00:03+08:00",

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 from collections import defaultdict
 from collections.abc import Mapping
 from contextlib import closing
@@ -20,7 +21,7 @@ from typing import Any, Callable
 from netconsole.core import app_logger
 from netconsole.core.database import Database
 from netconsole.repositories.device_group_repository import DeviceGroupRepository
-from netconsole.services.ac.ap_group_snapshot import group_member_ids, read_ap_groups
+from netconsole.services.ac.ap_group_snapshot import group_member_ids, read_ap_group_view, read_ap_groups
 from netconsole.core.ap_optical_capability import (
     OPTICAL_NOT_APPLICABLE_REASON,
     OPTICAL_NOT_APPLICABLE_STATUS,
@@ -37,6 +38,9 @@ from netconsole.core.optical_rx_threshold import (
     parse_optical_rx_dbm,
 )
 from netconsole.core.paths import PathResolver
+from netconsole.core.runtime_environment import RUNTIME_MODE_FILE_NAME, runtime_mode, test_data_root_base
+from netconsole.core.runtime_mode import DataEnvironmentMode, RuntimeMode
+from netconsole.core.test_storage import safe_path
 from netconsole.repositories.rail_device_engineering_repository import device_engineering_read_source
 from netconsole.core.performance_profiling import ProfilingConnection, profile_repository
 from netconsole.services.site_manager import SiteManager
@@ -49,6 +53,7 @@ from netconsole.models.api.ac_management import (
     AcApDTO,
     AcApDetailDTO,
     AcApFilterOptionsDTO,
+    AcApGroupSnapshotDTO,
     AcApHistoryPageDTO,
     AcApPageDTO,
     AcConfigContentDTO,
@@ -93,6 +98,24 @@ from netconsole.utils.natural_sort import natural_text_key
 
 
 _AP_HISTORY_FIELDS = {
+    "connection": (
+        "id",
+        "site_id",
+        "site_key",
+        "ac_device_uuid",
+        "ap_uuid",
+        "ap_name",
+        "ap_mac",
+        "connection_ip",
+        "connection_state",
+        "connection_time",
+        "raw_time",
+        "resolved_time",
+        "raw_line",
+        "collected_at",
+        "source",
+        "created_at",
+    ),
     "radio": (
         "id",
         "changed_at",
@@ -213,11 +236,51 @@ class AcManagementQueryService:
         paths: PathResolver,
         *,
         now_provider: Callable[[], datetime] | None = None,
+        history_single_ap_reader: bool = False,
     ) -> None:
         self.paths = paths
+        if type(history_single_ap_reader) is not bool:
+            raise ValueError("explicit boolean FIT-AP history reader policy required")
+        self._history_single_ap_reader = history_single_ap_reader
+        if history_single_ap_reader:
+            self._guard_history_reader()
         self._now_provider = now_provider or (lambda: datetime.now(timezone.utc))
         self._ap_detail_lock = Lock()
         self._ap_detail_pages: dict[tuple[str, tuple[tuple[str, str], ...]], tuple[tuple, dict]] = {}
+
+    def _guard_history_reader(self, site_id: str | None = None) -> None:
+        active_env = Path(os.environ.get("NETCONSOLE_DATA_ROOT") or ".")
+        if (
+            runtime_mode() is not RuntimeMode.TEST
+            or os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") != "0"
+            or os.environ.get("NETCONSOLE_COLLECTION_MODE", "").strip().casefold() != "disabled"
+            or os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1"
+            or not active_env.is_absolute()
+        ):
+            raise ValueError("FIT-AP history candidate is restricted to isolated read-only TEST")
+        try:
+            active = safe_path(active_env)
+            runs = safe_path(test_data_root_base() / "_runs")
+            if (active != self.paths.data_root or not active.is_relative_to(runs)
+                    or len(active.relative_to(runs).parts) < 3):
+                raise ValueError("outside active TEST run")
+            safe_path(active / RUNTIME_MODE_FILE_NAME)
+            if self.paths.data_environment.mode is not DataEnvironmentMode.TEST:
+                raise ValueError("persistent data authority")
+            if site_id is not None:
+                db = self._db_path(site_id)
+                for suffix in ("", "-wal", "-shm", "-journal"):
+                    path = safe_path(db.with_name(db.name + suffix))
+                    if not path.is_relative_to(active):
+                        raise ValueError("outside active TEST run")
+                    try:
+                        info = path.stat()
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise ValueError("non-private TEST database object")
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise ValueError("FIT-AP history candidate lost its isolated TEST authority") from exc
 
     @staticmethod
     def _database_signature(path: Path) -> tuple:
@@ -450,9 +513,21 @@ class AcManagementQueryService:
     ) -> AcApPageDTO:
         with profile_repository("ac.fit_ap.list_projection"):
             records = self._ap_records(site_id, ac_id=ac_id, include_details=False)
-        all_items = self._filter_ap_group(
-            site_id, ac_id, [record[0] for record in records], ap_group, ap_group_model,
-        )
+        roster = [record[0] for record in records]
+        group_views: dict[str, tuple[AcApGroupSnapshotDTO, bool]] = {}
+
+        def group_view(controller_id: str) -> tuple[AcApGroupSnapshotDTO, bool]:
+            # Reuse the same scoped evidence and roster for filtering and labels in this response.
+            if controller_id not in group_views:
+                members = [
+                    (item.id, item.name, item.mac) for item in roster
+                    if item.ac_id == controller_id and not item.is_unauthenticated
+                ]
+                snapshot, _, allow_legacy = read_ap_group_view(self.paths, site_id, controller_id, members)
+                group_views[controller_id] = snapshot, allow_legacy
+            return group_views[controller_id]
+
+        all_items = self._filter_ap_group(site_id, ac_id, roster, ap_group, ap_group_model, group_view=group_view)
         radio_keys = self._matching_radio_keys(records, radio_status)
         candidates = all_items if radio_keys is None else [
             item for item in all_items if (item.ac_id, item.id) in radio_keys
@@ -485,7 +560,7 @@ class AcManagementQueryService:
             page_size,
             filter_options=self._ap_filter_options(all_items),
         )
-        memberships = self._ap_group_names(site_id, [record[0] for record in records], page_result.items)
+        memberships, legacy_ac_ids = self._ap_group_names(page_result.items, group_view)
         page_result = page_result.model_copy(update={"items": [
             item.model_copy(update={
                 "ap_group_name": memberships.get((item.ac_id, item.id), ""),
@@ -493,22 +568,21 @@ class AcManagementQueryService:
             })
             for item in page_result.items
         ]})
-        return self._enrich_ap_page_details(site_id, page_result)
+        return self._enrich_ap_page_details(site_id, page_result, legacy_ac_ids)
 
     def _ap_group_names(
-        self, site_id: str, items: list[AcApDTO], page_items: list[AcApDTO],
-    ) -> dict[tuple[str, str], str]:
+        self, page_items: list[AcApDTO], group_view: Callable[[str], tuple[AcApGroupSnapshotDTO, bool]],
+    ) -> tuple[dict[tuple[str, str], str], set[str]]:
         names: dict[tuple[str, str], list[str]] = {}
+        legacy_ac_ids: set[str] = set()
         for ac_id in {item.ac_id for item in page_items if item.ac_id}:
-            records = [
-                (item.id, item.name, item.mac)
-                for item in items if item.ac_id == ac_id and not item.is_unauthenticated
-            ]
-            snapshot, _ = read_ap_groups(self.paths, site_id, ac_id, records)
+            snapshot, allow_legacy_group = group_view(ac_id)
+            if allow_legacy_group:
+                legacy_ac_ids.add(ac_id)
             for group in snapshot.groups:
                 for ap_id in {member.ap_id for member in group.members if member.ap_id}:
                     names.setdefault((ac_id, ap_id), []).append(group.name)
-        return {key: "、".join(groups) for key, groups in names.items()}
+        return {key: "、".join(groups) for key, groups in names.items()}, legacy_ac_ids
 
     @classmethod
     def _matching_radio_keys(
@@ -533,23 +607,33 @@ class AcManagementQueryService:
 
     def _filter_ap_group(
         self, site_id: str, ac_id: str, items: list[AcApDTO], name: str, model: str,
+        *, group_view: Callable[[str], tuple[AcApGroupSnapshotDTO, bool]] | None = None,
     ) -> list[AcApDTO]:
         if not name:
             return items
         if not ac_id:
             return []
-        _, groups = read_ap_groups(self.paths, site_id, ac_id)
-        group = next((group for group in groups if group.name == name), None)
+        if group_view is None:
+            records = [
+                (item.id, item.name, item.mac) for item in items
+                if item.ac_id == ac_id and not item.is_unauthenticated
+            ]
+            snapshot, _ = read_ap_groups(self.paths, site_id, ac_id, records)
+        else:
+            snapshot, _ = group_view(ac_id)
+        group = next((group for group in snapshot.groups if group.name == name), None)
         if group is None or (model and model not in group.models):
             return []
-        scoped_items = [item for item in items if item.ac_id == ac_id and not item.is_unauthenticated]
-        ids = group_member_ids(group, ((item.id, item.name, item.mac) for item in scoped_items))
+        ids = {member.ap_id for member in group.members if member.ap_id}
         return [
-            item for item in scoped_items
-            if item.id in ids and (not model or item.model.casefold() == model.casefold())
+            item for item in items
+            if item.ac_id == ac_id and not item.is_unauthenticated and item.id in ids
+            and (not model or item.model.casefold() == model.casefold())
         ]
 
-    def _enrich_ap_page_details(self, site_id: str, page: AcApPageDTO) -> AcApPageDTO:
+    def _enrich_ap_page_details(
+        self, site_id: str, page: AcApPageDTO, legacy_ac_ids: set[str],
+    ) -> AcApPageDTO:
         keys = tuple(sorted({(item.ac_id, item.id) for item in page.items}))
         details = self._ap_detail_page(site_id, keys)
         return page.model_copy(
@@ -558,7 +642,8 @@ class AcManagementQueryService:
                     item.model_copy(
                         update={
                             "ap_group_name": item.ap_group_name or (
-                                "" if item.is_unauthenticated else str(details.get((item.ac_id, item.id), {}).get("ap_group_name") or "")
+                                str(details.get((item.ac_id, item.id), {}).get("ap_group_name") or "")
+                                if item.ac_id in legacy_ac_ids and not item.is_unauthenticated else ""
                             ),
                             "software_version": str(
                                 details.get((item.ac_id, item.id), {}).get("software_version") or ""
@@ -671,7 +756,10 @@ class AcManagementQueryService:
         repository = AcRepository(_ReadonlyDatabase(self._db_path(site_id)))  # type: ignore[arg-type]
         ac_device_uuid = str(raw.get("ac_device_uuid") or "")
         detail = repository.get_fit_ap_detail(item.id, ac_device_uuid) or {}
-        _, groups = read_ap_groups(self.paths, site_id, ac_device_uuid)
+        _, groups, allow_legacy_group = read_ap_group_view(self.paths, site_id, ac_device_uuid)
+        if not allow_legacy_group:
+            # Keep collected details, but a verbose group has no publication generation.
+            detail.pop("ap_group_name", None)
         if groups and not item.is_unauthenticated:
             candidates = [
                 (str(row.get("ap_uuid") or ""), str(row.get("ap_name") or ""), str(row.get("ap_mac") or ""))
@@ -705,7 +793,11 @@ class AcManagementQueryService:
         start_time: datetime | None = None,
         end_time: datetime | None = None,
     ) -> AcApHistoryPageDTO | None:
-        record = self._find_ap(site_id, ap_id)
+        if self._history_single_ap_reader:
+            self._guard_history_reader(site_id)
+            record = self._find_ap(site_id, ap_id, only_target=True)
+        else:
+            record = self._find_ap(site_id, ap_id)
         if record is None:
             return None
         kind = str(history_kind or "").casefold()
@@ -1265,6 +1357,7 @@ class AcManagementQueryService:
         *,
         ac_id: str = "",
         include_details: bool = True,
+        exact_ap_id: str | None = None,
     ) -> list[tuple[AcApDTO, dict[str, object | None], AcOpticalDTO, AcLldpDTO]]:
         profile_enabled = os.environ.get("NETCONSOLE_PERF_PROFILE", "").strip() == "1"
         profile_started = monotonic()
@@ -1328,6 +1421,13 @@ class AcManagementQueryService:
         resources = self._append_unmatched_unauthenticated(resources, unauthenticated)
         resources = coalesce_fit_ap_resource_rows(resources)
         profile_stage("resource_coalesce")
+        projected_rows = resources
+        if exact_ap_id is not None:
+            # Preserve existing ownership, coalescing and first exact-match semantics.
+            selected = next((row for row in resources if self._ap_identity_id(row) == exact_ap_id), None)
+            if selected is None:
+                return []
+            projected_rows = [selected]
         optical_rows = repository.list_fit_ap_optical(ac_id) if ac_id else repository.list_all_fit_ap_optical()
         optical_by_ap = self._optical_index(optical_rows)
         profile_stage("optical_queries")
@@ -1369,7 +1469,7 @@ class AcManagementQueryService:
         )
         profile_stage("context_and_detail_queries")
         records = []
-        for row in resources:
+        for row in projected_rows:
             optical = self._optical_for(row, optical_by_ap, context)
             lldp = self._lldp_for(row, optical_by_ap, context)
             records.append((self._ap_dto(row, optical, lldp, ac_names, context), row, optical, lldp))
@@ -1406,8 +1506,16 @@ class AcManagementQueryService:
         self,
         site_id: str,
         ap_id: str,
+        *,
+        only_target: bool = False,
     ) -> tuple[AcApDTO, dict[str, object | None], AcOpticalDTO, AcLldpDTO] | None:
-        return next((record for record in self._ap_records(site_id) if record[0].id == str(ap_id)), None)
+        target = str(ap_id)
+        records = self._ap_records(site_id, exact_ap_id=target) if only_target else self._ap_records(site_id)
+        return next((record for record in records if record[0].id == target), None)
+
+    @staticmethod
+    def _ap_identity_id(row: Mapping[str, object | None]) -> str:
+        return str(row.get("ap_uuid") or f"unauth-{row.get('id') or row.get('ap_name') or 'unknown'}")
 
     def _ap_dto(
         self,
@@ -1472,7 +1580,7 @@ class AcManagementQueryService:
             direction=resolved_direction,
         )
         return AcApDTO(
-            id=str(row.get("ap_uuid") or f"unauth-{row.get('id') or row.get('ap_name') or 'unknown'}"),
+            id=self._ap_identity_id(row),
             ac_id=ac_id,
             ac_name=ac_names.get(ac_id, ac_id),
             name=str(row.get("ap_name") or "未命名 AP"),

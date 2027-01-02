@@ -5,19 +5,32 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
+import stat
 import zipfile
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
+from netconsole.services.ground_unattended.archive_path_checks import (
+    is_junction_or_unreadable as _is_junction,
+)
+from netconsole.services.ground_unattended.byte_digest import (
+    file_sha256 as _sha256,
+    zip_member_sha256 as _zip_member_sha256,
+)
 from netconsole.core.paths import PathResolver
 from netconsole.models.api.ground_unattended import GroundUnattendedProfileDTO
 from netconsole.repositories.ground_unattended_repository import (
     GroundUnattendedRepository,
 )
 from netconsole.services.ground_unattended.schedule import resolve_timezone
+from netconsole.services.ground_unattended.syslog_ingress_policy import pending_ingress_evidence
+
+
+FOREIGN_RAW_BLOCKED_MESSAGE = "同日共享目录仍有其他运行的已登记原始文件，未生成或清理归档"
 
 
 @dataclass(frozen=True)
@@ -26,6 +39,17 @@ class ArchiveResult:
     success: bool
     message: str
     active_cleanup_pending: bool = False
+    ownership_conflict: bool = False
+    conflicting_run_ids: tuple[str, ...] = ()
+    more_conflicting_runs: bool = False
+
+
+def _ownership_failure(archive_id: str, owners: set[str]) -> ArchiveResult:
+    visible = tuple(sorted(owner for owner in owners if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", owner))[:8])
+    return ArchiveResult(
+        archive_id, False, FOREIGN_RAW_BLOCKED_MESSAGE, active_cleanup_pending=True,
+        ownership_conflict=True, conflicting_run_ids=visible, more_conflicting_runs=len(owners) > len(visible),
+    )
 
 
 class GroundUnattendedArchiveService:
@@ -53,9 +77,14 @@ class GroundUnattendedArchiveService:
             raise ValueError("ground unattended run not found")
         run_date = str(run["run_date"])
         active_dir = self.paths.ground_unattended_active_dir(self.site_id, run_date)
+        archive_id = f"archive_{run_id}"
+        owners = self._retained_raw_owners(active_dir, run_id, foreign=True, limit=9)
+        if owners:
+            return _ownership_failure(archive_id, owners)
+        if pending_ingress_evidence(active_dir, run_id):
+            return ArchiveResult(archive_id, False, "Syslog 入口有缺口或暂存待核验，不能完整归档")
         archive_dir = self.paths.ground_unattended_archives_dir(self.site_id)
         archive_dir.mkdir(parents=True, exist_ok=True)
-        archive_id = f"archive_{run_id}"
         # New archives are run-scoped.  The legacy date-only path remains
         # readable through the persisted archive row, but must never be
         # reused by a later same-day run.
@@ -141,7 +170,7 @@ class GroundUnattendedArchiveService:
                     cleanup_pending = True
                 elif cleanup_pending and active_dir.is_dir():
                     try:
-                        self._safe_remove_active_dir(active_dir)
+                        self._safe_remove_active_dir(active_dir, run_id)
                         cleanup_pending = False
                     except OSError:
                         cleanup_pending = True
@@ -243,6 +272,9 @@ class GroundUnattendedArchiveService:
                 },
             )
             self._verify_zip(temp_path)
+            owners = self._retained_raw_owners(active_dir, run_id, foreign=True, limit=9)
+            if owners:
+                raise OSError(FOREIGN_RAW_BLOCKED_MESSAGE)
             os.replace(temp_path, final_path)
             archive_sha = _sha256(final_path)
             manifest_sha = _sha256(active_dir / "manifest.json")
@@ -294,7 +326,7 @@ class GroundUnattendedArchiveService:
             )
             if not cleanup_pending:
                 try:
-                    self._safe_remove_active_dir(active_dir)
+                    self._safe_remove_active_dir(active_dir, run_id)
                 except OSError:
                     cleanup_pending = True
             self.repository.upsert_archive(
@@ -336,7 +368,7 @@ class GroundUnattendedArchiveService:
             return ArchiveResult(archive_id, True, "归档完成", cleanup_pending)
         except Exception as exc:
             temp_path.unlink(missing_ok=True)
-            message = "归档失败，原始数据仍保留"
+            message = FOREIGN_RAW_BLOCKED_MESSAGE if owners else "归档失败，原始数据仍保留"
             self.repository.upsert_archive(
                 {
                     "archive_id": archive_id,
@@ -367,7 +399,7 @@ class GroundUnattendedArchiveService:
                 title=message,
                 message=f"{exc.__class__.__name__}: {exc}",
             )
-            return ArchiveResult(archive_id, False, message, True)
+            return _ownership_failure(archive_id, owners) if owners else ArchiveResult(archive_id, False, message, True)
 
     def delete_archive(self, archive_id: str) -> None:
         row = self.repository.get_archive(archive_id)
@@ -750,11 +782,55 @@ class GroundUnattendedArchiveService:
                 if _zip_member_sha256(archive, name) != item["sha256"]:
                     raise OSError(f"archive member checksum mismatch: {name}")
 
-    def _safe_remove_active_dir(self, active_dir: Path) -> None:
+    def _contains_foreign_registered_raw(self, active_dir: Path, run_id: str) -> bool:
+        return bool(self._retained_raw_owners(active_dir, run_id, foreign=True, limit=1))
+
+    def has_owned_active_raw(self, run_id: str, run_date: str) -> bool:
+        active_dir = self.paths.ground_unattended_active_dir(self.site_id, run_date)
+        return bool(self._retained_raw_owners(active_dir, run_id, foreign=False, limit=1))
+
+    def _retained_raw_owners(
+        self, active_dir: Path, run_id: str, *, foreign: bool, limit: int,
+    ) -> set[str]:
+        if not active_dir.is_dir():
+            return set()
+        root = self.repository.db_path.parent.resolve()
+        relative = active_dir.resolve().relative_to(root).as_posix()
+        found: set[str] = set()
+        for owner, member in sorted(self.repository.registered_run_raw_paths_under(run_id, relative, foreign=foreign)):
+            if owner in found:
+                continue
+            if self._possible_raw_member(root, relative, member):
+                found.add(owner)
+                if len(found) >= limit:
+                    break
+        return found
+
+    @staticmethod
+    def _possible_raw_member(root: Path, relative: str, member: str) -> bool:
+        member_path = Path(member)
+        if member_path.is_absolute() or ".." in member_path.parts:
+            return True
+        current = root / relative
+        for part in member_path.relative_to(relative).parts:
+            current /= part
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                return False
+            except OSError:
+                return True
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
+                return True
+        return True
+
+    def _safe_remove_active_dir(self, active_dir: Path, run_id: str) -> None:
         root = self.paths.ground_unattended_active_root(self.site_id).resolve()
         resolved = active_dir.resolve(strict=True)
         if resolved.parent != root or resolved == root:
             raise OSError("active cleanup target is outside the managed run directory")
+        if self._contains_foreign_registered_raw(resolved, run_id):
+            raise OSError("active cleanup blocked by another run's registered raw files")
         if self._has_pending_spool(resolved):
             raise OSError("active cleanup blocked while Syslog spool has pending data")
         self._remove_tree(resolved)
@@ -854,14 +930,6 @@ class GroundUnattendedArchiveService:
         os.replace(temp, path)
 
 
-def _is_junction(path: Path) -> bool:
-    checker = getattr(path, "is_junction", None)
-    try:
-        return bool(checker()) if callable(checker) else False
-    except OSError:
-        return True
-
-
 def _safe_component(value: object) -> str:
     text = str(value or "").strip()
     safe = "".join(
@@ -869,14 +937,6 @@ def _safe_component(value: object) -> str:
         for character in text
     ).strip("._")
     return safe[:120] or "run"
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _progress(
@@ -888,14 +948,6 @@ def _progress(
 ) -> None:
     if callback is not None:
         callback(stage, percent, message, details)
-
-
-def _zip_member_sha256(archive: zipfile.ZipFile, name: str) -> str:
-    digest = hashlib.sha256()
-    with archive.open(name, "r") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _verify_gzip_identity(path: Path, expected_size: int, expected_sha256: str) -> None:

@@ -298,14 +298,42 @@ describe('desktop IPC', () => {
     })
   })
 
-  it('returns restart success only after the managed Backend is ready', async () => {
-    const restartBackend = vi.fn(async () => undefined)
-    const { ipcMain, sender } = createHarness({ restartBackend })
+  it('validates restart requests even when managed Backend restart is unavailable', async () => {
+    const { ipcMain, sender } = createHarness()
+    const invoke = ipcMain.handlers.get(DESKTOP_IPC.restartBackend)!
 
-    await expect(ipcMain.handlers.get(DESKTOP_IPC.restartBackend)!({ sender }, {
-      activeSiteId: 'line-12',
-    })).resolves.toEqual({ success: true })
-    expect(restartBackend).toHaveBeenCalledWith({ activeSiteId: 'line-12' })
+    await expect(invoke({ sender }, {})).resolves.toEqual({
+      success: false, error: '本地 Backend 重启失败，请检查日志后重试。',
+    })
+    await expect(invoke({ sender }, { activeSiteId: 'line-12' })).resolves.toEqual({
+      success: false, error: '本地 Backend 重启服务尚未就绪。',
+    })
+  })
+
+  it.each([false, true])('awaits the managed Backend restart result before replying (failure=%s)', async fails => {
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const restartBackend = vi.fn(async () => {
+      await gate
+      if (fails) throw new Error('Backend 重启失败，已恢复原局点。')
+    })
+    const { ipcMain, sender } = createHarness({ restartBackend })
+    const invoke = ipcMain.handlers.get(DESKTOP_IPC.restartBackend)!
+    let replied = false
+    const result = Promise.resolve(invoke({ sender }, { activeSiteId: 'line-12' })).then(value => {
+      replied = true
+      return value
+    })
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(restartBackend).toHaveBeenCalledWith({ activeSiteId: 'line-12' })
+      expect(replied).toBe(false)
+    } finally {
+      release()
+    }
+    await expect(result).resolves.toEqual(fails
+      ? { success: false, error: 'Backend 重启失败，已恢复原局点。' }
+      : { success: true })
   })
 
   it('classifies managed restart failures without exposing raw errors', async () => {

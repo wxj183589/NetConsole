@@ -17,6 +17,7 @@ from netconsole.backend.api import main as api_main
 from netconsole.backend.api import ground_unattended_router
 from netconsole.backend.api.main import create_app
 from netconsole.core.paths import PathResolver
+from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.models.api.ground_unattended import GroundUnattendedProfileDTO
 from netconsole.models.api.ground_unattended import (
     GroundQuickPingConfigDTO,
@@ -191,9 +192,47 @@ def test_ground_unattended_default_profile_does_not_overwrite_concurrent_save(
     assert repository.get_profile().enabled is True
 
 
-def test_ground_unattended_profile_status_and_actions_are_site_scoped(tmp_path) -> None:
+def _admit_synthetic_control(service, monkeypatch):
+    assert service.paths.data_environment.mode.value == "test"
+    if service._legacy_collection_is_blocked():
+        with pytest.raises(GroundUnattendedError) as outcome:
+            service._require_collection_enabled()
+        assert outcome.value.code == "GROUND_COLLECTION_DISABLED"
+    # Instance only, after the caller has installed its no-device command
+    # boundary. The process-wide collection configuration never changes.
+    monkeypatch.setattr(service, "_legacy_collection_is_blocked", lambda: False)
+
+
+def _start_inert_ground_api(paths, monkeypatch):
+    app = create_app(RuntimeMode.TEST, paths=paths)
+    service = app.state.ground_unattended_application_service
+    supervisor = service.supervisor
+
+    def forbid(*_args, **_kwargs):
+        pytest.fail("this HTTP fixture may record a command but cannot collect")
+
+    monkeypatch.setattr(supervisor, "start", lambda: None)
+    monkeypatch.setattr(supervisor.heartbeat, "start", lambda: None)
+    for method in ("_tick", "_start_run", "_finalize_run"):
+        monkeypatch.setattr(supervisor, method, forbid)
+    monkeypatch.setattr(supervisor.fleet_ping, "start", forbid)
+    monkeypatch.setattr(supervisor.syslog_receiver, "start", forbid)
+    monkeypatch.setattr(supervisor.arp_collector, "collect", forbid)
+    # Keep the real address validator; it reads a local-interface fixture and
+    # does not inspect the machine's current physical adapters for these cases.
+    monkeypatch.setattr(
+        service.network_service.provider, "list_ipv4_addresses",
+        lambda: [SimpleNamespace(ipv4="192.0.2.50", prefix_length=24, is_up=True)],
+    )
+    return app, service
+
+
+def test_ground_unattended_profile_status_and_actions_are_site_scoped(tmp_path, monkeypatch) -> None:
     paths = PathResolver(tmp_path / "app", tmp_path / "data")
-    app = create_app(paths=paths)
+    app, service = _start_inert_ground_api(paths, monkeypatch)
+    recorded = _Supervisor()
+    monkeypatch.setattr(service.supervisor, "request", recorded.request)
+    monkeypatch.setattr(service.supervisor, "profile_updated", recorded.profile_updated)
     local_syslog_ip = _local_syslog_ip(app)
     with TestClient(app) as client:
         profile = client.get("/api/rail-transit/ground-unattended/profile")
@@ -213,11 +252,24 @@ def test_ground_unattended_profile_status_and_actions_are_site_scoped(tmp_path) 
         saved = client.put("/api/rail-transit/ground-unattended/profile", json=payload)
         assert saved.status_code == 200
         assert saved.json()["schedule_end_time"] == "22:30"
-        started = client.post("/api/rail-transit/ground-unattended/start")
+        start_route = "/api/rail-transit/ground-unattended/start"
+        if service._legacy_collection_is_blocked():
+            denied = client.post(start_route)
+            assert denied.status_code == 409
+            assert denied.json()["detail"]["code"] == "GROUND_COLLECTION_DISABLED"
+            assert recorded.requests == []
+        _admit_synthetic_control(service, monkeypatch)
+        started = client.post(start_route)
         assert started.status_code == 202
+        started_run_id = started.json()["run_id"]
+        started_run = service.repository.get_run(started_run_id)
+        assert started_run is not None
+        assert started_run["state"] == "STARTING"
+        assert started_run["requested_action"] == "manual_start"
         status = client.get("/api/rail-transit/ground-unattended/status")
         assert status.status_code == 200
         assert status.json()["site_id"] == "demo"
+        assert recorded.requests == []
 
 
 def test_heartbeat_route_reads_durable_run_scoped_facts(tmp_path) -> None:
@@ -453,10 +505,41 @@ def test_ground_history_forwards_filters_and_enforces_page_bounds(tmp_path) -> N
     assert invalid.status_code == 422
 
 
-def test_ground_quick_ping_start_only_accepts_current_mr_addresses(tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("start_at", "end_at"),
+    [
+        ("20261107T095959+0800", "2026-11-07T10:00:01+0800"),
+        ("2026-11-07T10:00:29+08:00:30", "2026-11-07T10:00:31+08:00:30"),
+    ],
+)
+def test_ground_history_time_filter_returns_real_timeline_event(tmp_path, monkeypatch, start_at, end_at) -> None:
     paths = PathResolver(tmp_path / "app", tmp_path / "data")
-    app = create_app(paths=paths)
-    service = app.state.ground_unattended_application_service
+    app, service = _start_inert_ground_api(paths, monkeypatch)
+    timeline = service.repository
+    for ts, title in (
+        ("2026-11-07T01:59:58Z", "earlier"),
+        ("2026-11-07T02:00:00Z", "in range"),
+        ("2026-11-07T02:00:02Z", "later"),
+    ):
+        timeline.add_event(event_type="FILTER_TIME_TEST", title=title, ts=ts)
+
+    with TestClient(app) as client:
+        response = client.get(
+            "/api/rail-transit/ground-unattended/history",
+            params={
+                "data_type": "timeline", "event_type": "FILTER_TIME_TEST",
+                "start_at": start_at, "end_at": end_at,
+            },
+        )
+    assert response.status_code == 200
+    page = response.json()
+    assert page["total"] == 1
+    assert [row["ts"] for row in page["items"]] == ["2026-11-07T02:00:00Z"]
+
+
+def test_ground_quick_ping_start_only_accepts_current_mr_addresses(tmp_path, monkeypatch) -> None:
+    paths = PathResolver(tmp_path / "app", tmp_path / "data")
+    app, service = _start_inert_ground_api(paths, monkeypatch)
     mr = VehicleMrDTO(
         id="mr-1",
         name="MR CT",
@@ -472,8 +555,12 @@ def test_ground_quick_ping_start_only_accepts_current_mr_addresses(tmp_path) -> 
         )
     )
 
+    runner_targets = []
+
     def fake_runner(**kwargs):
+        assert kwargs["targets"] == ["192.0.2.10"]
         target = kwargs["targets"][0]
+        runner_targets.append(target)
         yield FpingV5Sample(
             ts="2026-11-06T10:00:00+08:00",
             target=target,
@@ -505,7 +592,13 @@ def test_ground_quick_ping_start_only_accepts_current_mr_addresses(tmp_path) -> 
     }
 
     with TestClient(app) as client:
+        if service._legacy_collection_is_blocked():
+            disabled = client.post(base, json=payload)
+            assert disabled.status_code == 409 and disabled.json()["detail"]["code"] == "GROUND_COLLECTION_DISABLED"
+            assert not runner_targets
+        _admit_synthetic_control(service, monkeypatch)
         rejected = client.post(base, json={**payload, "targets": [{**payload["targets"][0], "target_ip": "192.0.2.99"}]})
+        assert not runner_targets
         started = client.post(base, json=payload)
 
     assert rejected.status_code == 409
@@ -514,6 +607,7 @@ def test_ground_quick_ping_start_only_accepts_current_mr_addresses(tmp_path) -> 
     assert started.json()["targets"][0]["train_id"] == "train-1"
     assert started.json()["targets"][0]["train_no"] == "001"
     assert started.json()["targets"][0]["mr_role"] == "CT"
+    assert runner_targets == ["192.0.2.10"]
 
 
 def test_quick_ping_runtime_contract_accepts_sampled_rtt() -> None:
@@ -1734,7 +1828,7 @@ def test_legacy_evaluated_train_snapshot_gets_auditable_effective_decision(
 
 
 def test_target_port_change_requires_single_mr_confirmation_and_is_audited(
-    tmp_path,
+    tmp_path, monkeypatch,
 ) -> None:
     paths = PathResolver(tmp_path / "app", tmp_path / "data")
     repository = GroundUnattendedRepository(
@@ -1772,11 +1866,13 @@ def test_target_port_change_requires_single_mr_confirmation_and_is_audited(
         site_id="site-a",
         repository=repository,
         supervisor=supervisor,  # type: ignore[arg-type]
+        quick_ping_service=SimpleNamespace(close=lambda: None),  # type: ignore[arg-type]
         network_service=SimpleNamespace(
             validate_profile_addresses=lambda **_kwargs: None
         ),  # type: ignore[arg-type]
     )
 
+    _admit_synthetic_control(service, monkeypatch)
     with pytest.raises(GroundUnattendedError) as fleet_error:
         service.request_config_check(
             "site-a",
@@ -1795,6 +1891,10 @@ def test_target_port_change_requires_single_mr_confirmation_and_is_audited(
         == "TARGET_PORT_CHANGE_CONFIRMATION_REQUIRED"
     )
 
+    assert supervisor.config_checks == []
+    assert not repository.list_events(
+        "run-port-change", event_type="mr_loghost_port_change_authorized"
+    )
     service.request_config_check(
         "site-a",
         device_uuid="mr-ct",
@@ -1823,7 +1923,7 @@ def test_syslog_control_route_persists_job_center_task_without_500(
     tmp_path, monkeypatch
 ) -> None:
     paths = PathResolver(tmp_path / "app", tmp_path / "data")
-    app = create_app(paths=paths)
+    app, service = _start_inert_ground_api(paths, monkeypatch)
     repository = app.state.ground_unattended_repository
     repository.save_profile(
         repository.get_profile().model_copy(
@@ -1854,8 +1954,10 @@ def test_syslog_control_route_persists_job_center_task_without_500(
     )
     repository.update_run("run-syslog-route", state="RUNNING")
     supervisor = app.state.ground_unattended_supervisor
-    monkeypatch.setattr(supervisor, "start", lambda: None)
-    monkeypatch.setattr(supervisor, "request_syslog_exit", lambda *args, **kwargs: None)
+    requests = []
+    monkeypatch.setattr(supervisor, "request_syslog_exit",
+                        lambda device_uuid, *, task_id: requests.append((device_uuid, task_id)))
+    _admit_synthetic_control(service, monkeypatch)
 
     with TestClient(app) as client:
         created = client.post(
@@ -1864,6 +1966,7 @@ def test_syslog_control_route_persists_job_center_task_without_500(
         )
         assert created.status_code == 202, created.text
         task_id = created.json()["task_id"]
+        assert requests == [("mr-syslog", task_id)]
         detail = client.get(f"/api/job-center/tasks/{task_id}")
         assert detail.status_code == 200, detail.text
         assert detail.json()["status"] == "PENDING"
@@ -1873,7 +1976,7 @@ def test_syslog_control_route_persists_job_center_task_without_500(
     assert cancelled.json()["status"] == "CANCELLED"
 
 
-def test_start_is_idempotent_for_active_run_and_rejects_archived_day(tmp_path) -> None:
+def test_start_is_idempotent_for_active_run_and_rejects_archived_day(tmp_path, monkeypatch) -> None:
     paths = PathResolver(tmp_path / "app", tmp_path / "data")
     repository = GroundUnattendedRepository(
         paths.ground_unattended_db_path("site-a"), site_id="site-a"
@@ -1893,10 +1996,12 @@ def test_start_is_idempotent_for_active_run_and_rejects_archived_day(tmp_path) -
         site_id="site-a",
         repository=repository,
         supervisor=supervisor,  # type: ignore[arg-type]
+        quick_ping_service=SimpleNamespace(close=lambda: None),  # type: ignore[arg-type]
         network_service=SimpleNamespace(
             validate_profile_addresses=lambda **_kwargs: None
         ),  # type: ignore[arg-type]
     )
+    _admit_synthetic_control(service, monkeypatch)
     window = schedule_window(
         datetime.now().astimezone(),
         profile.schedule_start_time,
@@ -1937,7 +2042,11 @@ def test_start_is_idempotent_for_active_run_and_rejects_archived_day(tmp_path) -
     restart_response = service.start_now("site-a")
     assert restart_response.state == "STARTING"
     assert restart_response.message == "立即开始请求已提交"
-    assert supervisor.requests == [("start", False)]
+    started = repository.get_run(str(restart_response.run_id))
+    assert started is not None
+    assert started["state"] == "STARTING"
+    assert started["requested_action"] == "manual_start"
+    assert supervisor.requests == []
 
 
 def test_deep_collection_page_reuses_persisted_daily_queue_order(tmp_path) -> None:
@@ -2324,3 +2433,76 @@ def test_disabled_ground_quick_ping_capability_rejects_start_and_stop(tmp_path, 
         for path in ("/quick-ping", "/quick-ping/mock-run/stop"):
             response = client.post("/api/rail-transit/ground-unattended" + path, json={})
             assert response.status_code == 404
+
+
+def test_quick_ping_write_failure_does_not_publish_ghost_success_after_reopen(tmp_path, monkeypatch):
+    from netconsole.services.ground_unattended.quick_ping import _QuickPingSegmentWriter
+
+    paths = PathResolver(tmp_path / "app", tmp_path / "data")
+    app, service = _start_inert_ground_api(paths, monkeypatch)
+    target = "192.0.2.10"
+    service.base_query = SimpleNamespace(
+        list_mrs=lambda site_id, *, page, page_size: VehicleMrPageDTO(
+            items=[VehicleMrDTO(id="mr-1", name="MR CT", train_id="train-1", train_no="001",
+                                mr_position_code="CT", management_ip=target)] if page == 1 else [],
+            total=1,
+        ),
+    )
+
+    def synthetic_runner(**options):
+        assert options["targets"] == [target]
+        for seq, success in enumerate((False, True), 1):
+            yield FpingV5Sample(
+                ts=f"2026-12-20T10:00:0{seq}+08:00", target=target, seq=seq, ok=success,
+                rtt_ms=17.25 if success else None, timeout_ms=1000, size=64 if success else None,
+                error="" if success else "timeout", backend="test", raw_type="response", raw={"seq": seq},
+            )
+
+    original = _QuickPingSegmentWriter.write
+
+    def synthetic_volume_error(writer, payload, timestamp):
+        if payload["sample"]["seq"] == 2:
+            raise OSError("synthetic second record write denied")
+        return original(writer, payload, timestamp)
+
+    monkeypatch.setattr(service.quick_ping, "runner", synthetic_runner)
+    monkeypatch.setattr(_QuickPingSegmentWriter, "write", synthetic_volume_error)
+    _admit_synthetic_control(service, monkeypatch)
+    base = "/api/rail-transit/ground-unattended/quick-ping"
+
+    def assert_only_written_failure(client, url, repository, *, recent_sequences):
+        detail = client.get(url)
+        assert detail.status_code == 200
+        state = detail.json()
+        assert state["state"] == "FAILED"
+        assert "synthetic second record write denied" in state["error"]
+        assert state["stats"]["received"] == 0 and state["stats"]["lost"] == state["stats"]["sent"] == 1
+        assert state["target_runtime"][target]["current_rtt_ms"] is None
+        target_stats = state["target_stats"][target]
+        assert (target_stats["sent"], target_stats["lost"], target_stats["received"]) == (1, 1, 0)
+        assert not target_stats["last_success_at"]
+        (loss,) = repository.list_ping_loss_intervals(state["run_id"], target_ip=target)
+        assert loss["loss_count"] == loss["sent_count"] == 1 and loss["success_count"] == 0
+        assert not loss["ended_at"] and not loss["recovered_at"]
+        assert [item["sample"]["seq"] for item in state["recent_samples"]] == recent_sequences
+        samples = client.get(f"{url}/samples", params={"target_ip": target})
+        assert samples.status_code == 200
+        assert [(item["sample"]["seq"], item["status"]) for item in samples.json()["items"]] == [(1, "TIMEOUT")]
+
+    with TestClient(app) as client:
+        started = client.post(base, json={"targets": [{
+            "target_ip": target, "mr_id": "mr-1", "mr_role": "CT", "address_role": "PRIMARY",
+        }]})
+        assert started.status_code == 202, started.text
+        run_id = started.json()["run_id"]
+        run = service.quick_ping.status(run_id)
+        assert run is not None and run._thread is not None
+        run._thread.join(timeout=4)
+        assert not run._thread.is_alive(), "synthetic Quick Ping did not finalize"
+        assert_only_written_failure(client, f"{base}/{run_id}", service.repository, recent_sequences=[1])
+
+    reopened, restored_service = _start_inert_ground_api(paths, monkeypatch)
+    with TestClient(reopened) as client:
+        # The reopened owner does not repopulate the in-memory recent tail;
+        # Raw history remains readable independently via the samples route.
+        assert_only_written_failure(client, f"{base}/{run_id}", restored_service.repository, recent_sequences=[])

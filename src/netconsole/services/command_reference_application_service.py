@@ -10,6 +10,7 @@ from netconsole.core.paths import PathResolver
 from netconsole.services.site_manager import SiteManager
 from netconsole.models.api.command_reference import (
     CommandReferenceDTO,
+    CommandReferenceTemplateDTO,
     CommandReferenceFiltersDTO,
     CommandReferencePageDTO,
     CommandReferenceSummaryDTO,
@@ -19,6 +20,8 @@ from netconsole.services.command_reference_service import (
     CommandReference,
     command_reference_path,
     load_command_references,
+    load_user_templates,
+    save_user_templates,
     unique_values,
 )
 from netconsole.services.export.export_task_builders import command_reference_markdown_spec
@@ -70,7 +73,9 @@ class CommandReferenceApplicationService:
         self.artifact_store = artifact_store
 
     def list_references(self, **filters: object) -> CommandReferencePageDTO:
+        templates = self._user_templates()
         references = load_command_references(self.paths)
+        references.extend(templates)
         keyword = str(filters.pop("query", "") or "").strip().casefold()
         selected: dict[str, set[str]] = {}
         for model_field, plural_field in _COMMAND_REFERENCE_FILTER_FIELDS:
@@ -105,6 +110,44 @@ class CommandReferenceApplicationService:
             ),
         )
 
+    def _template_path(self) -> Path:
+        return self.paths.site_files_dir(self.current_site_id()) / "command_reference" / "templates.json"
+
+    def _user_templates(self) -> list[CommandReference]:
+        return load_user_templates(self._template_path())
+
+    def list_user_templates(self) -> list[CommandReference]:
+        return self._user_templates()
+
+    @staticmethod
+    def template_model(payload: CommandReferenceTemplateDTO) -> CommandReference:
+        return CommandReference(
+            id=payload.id, module=payload.module, device_scope=payload.device_scope, vendor=payload.vendor,
+            protocol=payload.protocol, category=payload.category, command_template=payload.command_template,
+            purpose=payload.purpose, notes=payload.notes, risk_level=payload.risk_level,
+            interactive_input=payload.interactive_input, is_cli=payload.is_cli,
+            output_log="", parser="", consumer="", zte_adaptation_status="not_applicable",
+        )
+
+    def save_user_template(self, template: CommandReference) -> CommandReference:
+        rows = self._user_templates()
+        if any(row.id == template.id for row in load_command_references(self.paths)):
+            raise CommandReferenceApplicationError("BUILTIN_TEMPLATE_READ_ONLY", "内置命令模板不可修改")
+        existing = next((index for index, row in enumerate(rows) if row.id == template.id), None)
+        if existing is None:
+            rows.append(template)
+        else:
+            rows[existing] = template
+        save_user_templates(self._template_path(), rows)
+        return template
+
+    def delete_user_template(self, template_id: str) -> None:
+        rows = self._user_templates()
+        filtered = [row for row in rows if row.id != template_id]
+        if len(filtered) == len(rows):
+            raise CommandReferenceApplicationError("USER_TEMPLATE_NOT_FOUND", "用户命令模板不存在")
+        save_user_templates(self._template_path(), filtered)
+
     @staticmethod
     def _normalize_filter_values(value: object) -> set[str]:
         raw_values = value if isinstance(value, (list, tuple, set)) else (value,)
@@ -116,7 +159,7 @@ class CommandReferenceApplicationService:
 
     def start_export(self, selected_ids: list[str]):
         site_id = self.current_site_id()
-        known_ids = {item.id for item in load_command_references(self.paths)}
+        known_ids = {item.id for item in load_command_references(self.paths)} | {item.id for item in self._user_templates()}
         selected = list(dict.fromkeys(str(value) for value in selected_ids if str(value)))
         if len(selected) != len(selected_ids) or any(value not in known_ids for value in selected):
             raise CommandReferenceApplicationError("INVALID_EXPORT_SELECTION", "导出范围包含无效命令标识")

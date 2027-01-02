@@ -20,6 +20,8 @@ const mocks = vi.hoisted(() => ({
   updateDevice: vi.fn(),
   issueDeviceDeleteToken: vi.fn(),
   deleteDevices: vi.fn(),
+  previewDeviceImport: vi.fn(),
+  confirmDeviceImport: vi.fn(),
   startBatchRefreshDetails: vi.fn(),
   startDeviceConnectionHealthCheck: vi.fn(),
   getDeviceConnectionHealthCheck: vi.fn(),
@@ -74,6 +76,8 @@ vi.mock('../../api/deviceManagement', async (importOriginal) => ({
   updateDevice: mocks.updateDevice,
   issueDeviceDeleteToken: mocks.issueDeviceDeleteToken,
   deleteDevices: mocks.deleteDevices,
+  previewDeviceImport: mocks.previewDeviceImport,
+  confirmDeviceImport: mocks.confirmDeviceImport,
   startBatchRefreshDetails: mocks.startBatchRefreshDetails,
   startDeviceConnectionHealthCheck: mocks.startDeviceConnectionHealthCheck,
   getDeviceConnectionHealthCheck: mocks.getDeviceConnectionHealthCheck,
@@ -121,11 +125,13 @@ import DeviceManagementView from './DeviceManagementView.vue'
 import { ApiRequestError } from '../../api/client'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import NcMultiValueFilter from '../../components/table/NcMultiValueFilter.vue'
+import type { NcDataTableContextMenuItem } from '../../components/table/NcDataTableContextMenu'
 import type { DeviceManagementQueryState } from '../../types/deviceManagement'
 import {
   resetUserSelectedExportForTests,
   saveReadyArtifact,
 } from '../../composables/useUserSelectedExport'
+import { SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 
 const classificationCatalog = {
   version: 'smarthub-device-v1.0.9-r6',
@@ -996,6 +1002,7 @@ describe('DeviceManagementView mounted interactions', () => {
       '内置控制台',
       '文件管理',
       '外部终端',
+      '检查光模块历史后删除',
       '永久删除设备',
     ])
     expect(items.find((item) => item.key === 'edit')?.disabled).toBe(false)
@@ -1010,6 +1017,64 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(mocks.messages.success).toHaveBeenCalledWith('设备已永久删除')
 
     expect(items.some((item) => item.key.startsWith('copy-'))).toBe(false)
+  })
+
+  it('cancels a pending deletion when the site context changes', async () => {
+    let releaseToken!: (value: unknown) => void
+    mocks.issueDeviceDeleteToken.mockReturnValueOnce(new Promise(resolve => { releaseToken = resolve }))
+    const wrapper = await renderView()
+    const table = wrapper.findComponent(NcDataTable) as unknown as VueWrapper
+    const items = (table.vm.$props as unknown as { contextMenuItems: Array<{
+      key: string
+      action: (context: { row: typeof listItem; rowIndex: number; columnKey: string; cellValue: unknown }) => void | Promise<void>
+    }> }).contextMenuItems
+    void items.find(item => item.key === 'delete-device')!.action({ row: listItem, rowIndex: 0, columnKey: 'actions', cellValue: undefined })
+    await flushPromises()
+    window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, { detail: { siteId: 'other-site' } }))
+    releaseToken({ confirmation_token: 'stale-delete-token', device_uuids: ['device-1'], expires_at: '2026-12-04T03:00:00Z' })
+    await flushPromises()
+    expect(mocks.deleteDevices).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('closes an open import preview and ignores its late response after a site switch', async () => {
+    let releasePreview!: (value: unknown) => void
+    mocks.previewDeviceImport.mockReturnValueOnce(new Promise(resolve => { releasePreview = resolve }))
+    const wrapper = await renderView()
+    await wrapper.findAll('button').find(button => button.text() === '导入')!.trigger('click')
+    const fileInput = wrapper.find<HTMLInputElement>('input[type="file"]')
+    Object.defineProperty(fileInput.element, 'files', { configurable: true, value: [new File(['name'], 'devices.csv', { type: 'text/csv' })] })
+    await fileInput.element.dispatchEvent(new Event('change'))
+    await flushPromises()
+    expect(mocks.previewDeviceImport).toHaveBeenCalledOnce()
+    window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, { detail: { siteId: 'other-site' } }))
+    releasePreview({ source_name: 'stale.csv', detected_encoding: 'utf-8', source_sha256: 'a'.repeat(64), total_rows: 1, valid_rows: 1, invalid_rows: 0, vendor_summary: {}, collection_supported_rows: 1, collection_unsupported_rows: 0, create_count: 1, update_count: 0, unchanged_count: 0, not_found_count: 0, conflict_count: 0, has_hard_errors: false, warnings: [], errors: [], rows: [] })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('stale.csv')
+    expect(wrapper.find('input[type="file"]').exists()).toBe(false)
+    expect(mocks.confirmDeviceImport).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('checks optical history explicitly without falling back to permanent deletion', async () => {
+    const wrapper = await renderView()
+    const table = wrapper.findComponent(NcDataTable) as unknown as VueWrapper
+    const { contextMenuItems: menu } = table.vm.$props as {
+      contextMenuItems: readonly NcDataTableContextMenuItem<typeof listItem>[]
+    }
+    const guarded = menu.find((item) => item.key === 'delete-device-check-optics')!
+    const ctx = { row: listItem, rowIndex: 0, columnKey: 'actions', cellValue: undefined }
+    mocks.issueDeviceDeleteToken.mockRejectedValueOnce(new ApiRequestError(
+      '发现现存设备光模块历史，已阻止删除', 409, 'DEVICE_DELETE_OPTICAL_HISTORY_AT_RISK',
+    ))
+    await guarded.action?.(ctx)
+    await flushPromises()
+    expect(mocks.issueDeviceDeleteToken).toHaveBeenCalledExactlyOnceWith(['device-1'], true)
+    expect(mocks.deleteDevices).not.toHaveBeenCalled()
+    expect(mocks.messages.error).toHaveBeenCalledWith('发现现存设备光模块历史，已阻止删除')
+    await guarded.action?.(ctx)
+    await flushPromises()
+    expect(mocks.deleteDevices).toHaveBeenCalledExactlyOnceWith(['device-1'], 'delete-token-000000000000', true)
   })
 
   it('deletes a multi-selection and presents per-device results', async () => {
@@ -1133,6 +1198,20 @@ describe('DeviceManagementView mounted interactions', () => {
 
     expect(mocks.messages.error).toHaveBeenCalledWith('设备数据库写入失败')
     writeFailed.unmount()
+  })
+
+  it('closes an open device editor when the active site changes', async () => {
+    const wrapper = await renderView()
+    await openEdit(wrapper)
+    expect(wrapper.find('[data-testid="device-save"]').exists()).toBe(true)
+
+    window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, {
+      detail: { siteId: 'site-2' },
+    }))
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="device-save"]').exists()).toBe(false)
+    expect(mocks.updateDevice).not.toHaveBeenCalled()
   })
 
   it.each([

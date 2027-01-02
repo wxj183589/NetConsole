@@ -61,4 +61,4 @@ description: "MR 原始 MESH 日志、离线导入、ACTIVE/STANDBY 主备链、
 - CLI parser：`network-command-parser-skill`。
 - AP Identity：`netconsole-ap-identity-skill`。
 - 报告：`netconsole-export-report-skill`。
-- UI 缺陷：按 `docs/UI_DESIGN_SYSTEM.md` 和 Vue/Element Plus 组件测试处理，不恢复 Qt 页面。
+- UI 缺陷：按 `docs/ui/DESIGN_SYSTEM.md` 和 Vue/Element Plus 组件测试处理，不恢复 Qt 页面。

@@ -9,7 +9,7 @@ description: "NetConsole 配置采集中心、running/saved 快照、两文件�
 
 # 输入与路径
 
-确认设备/快照 ID、类型、左右来源、文件边界和复现步骤。先读 `docs/CONFIG_COLLECTION.md`、`apps/desktop_renderer/src/views/config-collection/`、Config Router/DTO、`config_collection_web_service.py`、`config_lifecycle_service.py`、config Job handlers 与对应 Python/Vue 测试。
+确认设备/快照 ID、类型、左右来源、文件边界和复现步骤。先读 `docs/device-management/CONFIG_COLLECTION.md`、`apps/desktop_renderer/src/views/config-collection/`、Config Router/DTO、`config_collection_web_service.py`、`config_lifecycle_service.py`、config Job handlers 与对应 Python/Vue 测试。
 
 # 工作流
 
@@ -26,4 +26,4 @@ description: "NetConsole 配置采集中心、running/saved 快照、两文件�
 
 # 常见失败与报告
 
-常见失败：勾选只用于批量动作未进入对比、设备切换复用旧勾选、同文件自比较、空文件被当失败、把目标裁剪规则写成当前事实、Renderer 读取路径、删除失败不恢复。报告选择语义、裁剪/差异规则、左树收起是否真实存在、修改文件、Job/Export/磁盘影响、测试和真实设备限制；同步 `docs/CONFIG_COLLECTION.md`、页面 README、Feature、REFACTOR_MAP 与 CHANGELOG。
+常见失败：勾选只用于批量动作未进入对比、设备切换复用旧勾选、同文件自比较、空文件被当失败、把目标裁剪规则写成当前事实、Renderer 读取路径、删除失败不恢复。报告选择语义、裁剪/差异规则、左树收起是否真实存在、修改文件、Job/Export/磁盘影响、测试和真实设备限制；同步 `docs/device-management/CONFIG_COLLECTION.md`、页面 README、Feature、REFACTOR_MAP 与 CHANGELOG。

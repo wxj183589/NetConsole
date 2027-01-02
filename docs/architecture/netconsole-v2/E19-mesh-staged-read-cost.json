@@ -1,0 +1,1147 @@
+{
+  "baseline": "15bd8365f60bcc0457b045bd8887e2aa6a02eaf4",
+  "implementation": "unmodified Python default staged archive Worker",
+  "scratch_filesystem": "shared cloud /workspace",
+  "runs": [
+    {
+      "all_http_and_worker_fields_sha256": "b5df1e6681460024b31656c4b4ba64b9274cb5918475c8f90305a5f1704c280d",
+      "all_response_bytes": 1215814,
+      "attribution": {},
+      "complete_business_receipt_sha256": "13992e8c91332ae5147103a7bca0f855ae90295dcb00e93a30c0637adeaae90b",
+      "complete_receipt_sha256": "c68c6f3c638330df47236f6b03748557c12ea5d955cb282c128c9abf04f6a54b",
+      "e2e": {
+        "cpu_ms": 1984.985,
+        "wall_ms": 2160.672
+      },
+      "full_http_reads": 21,
+      "input_sha256": "802e083374ccdd7b2c7dc5970de7125479712462aad8fad468388ce8f10c1d98",
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 6070272,
+        "rchar": 48545933,
+        "read_bytes": 0,
+        "syscr": 12117,
+        "syscw": 5671,
+        "wchar": 11816476,
+        "write_bytes": 18460672
+      },
+      "members": [
+        {
+          "expanded_bytes": 27268,
+          "expanded_sha256": "cd24e40a3c3f67fd1d0922689023529569440c052221a0d03420058202711b02",
+          "input_lines": 299,
+          "name": "01CTmeshlog.log",
+          "raw_bytes": 27268,
+          "raw_sha256": "cd24e40a3c3f67fd1d0922689023529569440c052221a0d03420058202711b02",
+          "snapshots": 140
+        },
+        {
+          "expanded_bytes": 27241,
+          "expanded_sha256": "d0592650446b0867f71b28fa381b69f5f38381ca332bb04ad7b127ec623f56da",
+          "input_lines": 299,
+          "name": "01CWmeshlog.log.gz",
+          "raw_bytes": 2070,
+          "raw_sha256": "f52d603af1c6e59a8753de90af6d2f9222d8daf7e5fef116f00cf037dccfff95",
+          "snapshots": 140
+        }
+      ],
+      "peak_process_rss_kib_includes_imports_and_setup": 264528,
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 25.823,
+          "wall_ms": 31.005
+        },
+        "http_preview": {
+          "cpu_ms": 703.388,
+          "wall_ms": 719.54
+        },
+        "http_query_all": {
+          "cpu_ms": 546.419,
+          "wall_ms": 564.678
+        },
+        "record_worker_completion": {
+          "cpu_ms": 5.024,
+          "wall_ms": 7.953
+        },
+        "worker": {
+          "cpu_ms": 704.275,
+          "wall_ms": 837.351
+        }
+      },
+      "raw_sha_by_profile": {
+        "01-MR-CT": "cd24e40a3c3f67fd1d0922689023529569440c052221a0d03420058202711b02",
+        "01-MR-CW": "f52d603af1c6e59a8753de90af6d2f9222d8daf7e5fef116f00cf037dccfff95"
+      },
+      "snapshots": 140,
+      "worker_counts": {
+        "duplicate_count": 0,
+        "imported_count": 2,
+        "issue_count": 12,
+        "member_count": 2,
+        "parsed_record_count": 302,
+        "parsed_source_count": 2,
+        "raw_archived_count": 2
+      },
+      "zip_bytes": 29578
+    },
+    {
+      "all_http_and_worker_fields_sha256": "9185bfc267c64a44b7c2001896afcb5dcd904d3816fb502274745abb17411a7b",
+      "all_response_bytes": 3262555,
+      "attribution": {},
+      "complete_business_receipt_sha256": "6aad6a51d67a9be9ee2a5306b01b9c5dffc700f1dc98c1ee132de5087be3e23e",
+      "complete_receipt_sha256": "d39d8c524daf45cf8ea0591b52554a66288ded2a8dee6fc8c85ee2c865f8adc7",
+      "e2e": {
+        "cpu_ms": 4285.515,
+        "wall_ms": 4491.571
+      },
+      "full_http_reads": 21,
+      "input_sha256": "cffb5749eb0f8dbb526a2f293b3336bcb93f528b79d49d5b0d370a281213ea72",
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 8302592,
+        "rchar": 217878986,
+        "read_bytes": 0,
+        "syscr": 51514,
+        "syscw": 28983,
+        "wchar": 72683659,
+        "write_bytes": 75751424
+      },
+      "members": [
+        {
+          "expanded_bytes": 485413,
+          "expanded_sha256": "b3c835b3f3e621e204de6a241aec325be87b3056db77f98fad501975d6d15c2a",
+          "input_lines": 5297,
+          "name": "01CTmeshlog.log",
+          "raw_bytes": 485413,
+          "raw_sha256": "b3c835b3f3e621e204de6a241aec325be87b3056db77f98fad501975d6d15c2a",
+          "snapshots": 2500
+        },
+        {
+          "expanded_bytes": 485125,
+          "expanded_sha256": "486666c70ce9303ae1367eb7776532bd340a407cdaf429b60a3d402793b8b776",
+          "input_lines": 5297,
+          "name": "01CWmeshlog.log.gz",
+          "raw_bytes": 32545,
+          "raw_sha256": "e8ae8934fb70d74dc1751658652fb1fc8c6c4841debd16cda4d0a2eb281690a4",
+          "snapshots": 2500
+        }
+      ],
+      "peak_process_rss_kib_includes_imports_and_setup": 294000,
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 66.254,
+          "wall_ms": 86.004
+        },
+        "http_preview": {
+          "cpu_ms": 667.544,
+          "wall_ms": 668.235
+        },
+        "http_query_all": {
+          "cpu_ms": 1250.81,
+          "wall_ms": 1279.882
+        },
+        "record_worker_completion": {
+          "cpu_ms": 4.892,
+          "wall_ms": 7.55
+        },
+        "worker": {
+          "cpu_ms": 2295.955,
+          "wall_ms": 2449.792
+        }
+      },
+      "raw_sha_by_profile": {
+        "01-MR-CT": "b3c835b3f3e621e204de6a241aec325be87b3056db77f98fad501975d6d15c2a",
+        "01-MR-CW": "e8ae8934fb70d74dc1751658652fb1fc8c6c4841debd16cda4d0a2eb281690a4"
+      },
+      "snapshots": 2500,
+      "worker_counts": {
+        "duplicate_count": 0,
+        "imported_count": 2,
+        "issue_count": 186,
+        "member_count": 2,
+        "parsed_record_count": 5366,
+        "parsed_source_count": 2,
+        "raw_archived_count": 2
+      },
+      "zip_bytes": 518198
+    },
+    {
+      "all_http_and_worker_fields_sha256": "9185bfc267c64a44b7c2001896afcb5dcd904d3816fb502274745abb17411a7b",
+      "all_response_bytes": 3262555,
+      "attribution": {},
+      "complete_business_receipt_sha256": "6aad6a51d67a9be9ee2a5306b01b9c5dffc700f1dc98c1ee132de5087be3e23e",
+      "complete_receipt_sha256": "e86b9fd585a91a97111d443741378f2b271811aa60d9a01c2f52628310469cfb",
+      "e2e": {
+        "cpu_ms": 4517.24,
+        "wall_ms": 4760.695
+      },
+      "full_http_reads": 21,
+      "input_sha256": "cffb5749eb0f8dbb526a2f293b3336bcb93f528b79d49d5b0d370a281213ea72",
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 8302592,
+        "rchar": 217878982,
+        "read_bytes": 4096,
+        "syscr": 51514,
+        "syscw": 28983,
+        "wchar": 72683660,
+        "write_bytes": 75751424
+      },
+      "members": [
+        {
+          "expanded_bytes": 485413,
+          "expanded_sha256": "b3c835b3f3e621e204de6a241aec325be87b3056db77f98fad501975d6d15c2a",
+          "input_lines": 5297,
+          "name": "01CTmeshlog.log",
+          "raw_bytes": 485413,
+          "raw_sha256": "b3c835b3f3e621e204de6a241aec325be87b3056db77f98fad501975d6d15c2a",
+          "snapshots": 2500
+        },
+        {
+          "expanded_bytes": 485125,
+          "expanded_sha256": "486666c70ce9303ae1367eb7776532bd340a407cdaf429b60a3d402793b8b776",
+          "input_lines": 5297,
+          "name": "01CWmeshlog.log.gz",
+          "raw_bytes": 32545,
+          "raw_sha256": "e8ae8934fb70d74dc1751658652fb1fc8c6c4841debd16cda4d0a2eb281690a4",
+          "snapshots": 2500
+        }
+      ],
+      "peak_process_rss_kib_includes_imports_and_setup": 298196,
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 76.26,
+          "wall_ms": 96.226
+        },
+        "http_preview": {
+          "cpu_ms": 710.666,
+          "wall_ms": 712.098
+        },
+        "http_query_all": {
+          "cpu_ms": 1204.546,
+          "wall_ms": 1221.448
+        },
+        "record_worker_completion": {
+          "cpu_ms": 5.133,
+          "wall_ms": 10.357
+        },
+        "worker": {
+          "cpu_ms": 2520.58,
+          "wall_ms": 2720.473
+        }
+      },
+      "raw_sha_by_profile": {
+        "01-MR-CT": "b3c835b3f3e621e204de6a241aec325be87b3056db77f98fad501975d6d15c2a",
+        "01-MR-CW": "e8ae8934fb70d74dc1751658652fb1fc8c6c4841debd16cda4d0a2eb281690a4"
+      },
+      "snapshots": 2500,
+      "worker_counts": {
+        "duplicate_count": 0,
+        "imported_count": 2,
+        "issue_count": 186,
+        "member_count": 2,
+        "parsed_record_count": 5366,
+        "parsed_source_count": 2,
+        "raw_archived_count": 2
+      },
+      "zip_bytes": 518198
+    },
+    {
+      "all_http_and_worker_fields_sha256": "b5df1e6681460024b31656c4b4ba64b9274cb5918475c8f90305a5f1704c280d",
+      "all_response_bytes": 1215814,
+      "attribution": {},
+      "complete_business_receipt_sha256": "13992e8c91332ae5147103a7bca0f855ae90295dcb00e93a30c0637adeaae90b",
+      "complete_receipt_sha256": "de79bc29cb77b297481c29204638f5e0d048434778341f60dabfc9ee776979d0",
+      "e2e": {
+        "cpu_ms": 1808.213,
+        "wall_ms": 1973.153
+      },
+      "full_http_reads": 21,
+      "input_sha256": "802e083374ccdd7b2c7dc5970de7125479712462aad8fad468388ce8f10c1d98",
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 6037504,
+        "rchar": 48545928,
+        "read_bytes": 0,
+        "syscr": 12117,
+        "syscw": 5671,
+        "wchar": 11816478,
+        "write_bytes": 18460672
+      },
+      "members": [
+        {
+          "expanded_bytes": 27268,
+          "expanded_sha256": "cd24e40a3c3f67fd1d0922689023529569440c052221a0d03420058202711b02",
+          "input_lines": 299,
+          "name": "01CTmeshlog.log",
+          "raw_bytes": 27268,
+          "raw_sha256": "cd24e40a3c3f67fd1d0922689023529569440c052221a0d03420058202711b02",
+          "snapshots": 140
+        },
+        {
+          "expanded_bytes": 27241,
+          "expanded_sha256": "d0592650446b0867f71b28fa381b69f5f38381ca332bb04ad7b127ec623f56da",
+          "input_lines": 299,
+          "name": "01CWmeshlog.log.gz",
+          "raw_bytes": 2070,
+          "raw_sha256": "f52d603af1c6e59a8753de90af6d2f9222d8daf7e5fef116f00cf037dccfff95",
+          "snapshots": 140
+        }
+      ],
+      "peak_process_rss_kib_includes_imports_and_setup": 264640,
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 36.815,
+          "wall_ms": 45.58
+        },
+        "http_preview": {
+          "cpu_ms": 555.746,
+          "wall_ms": 556.355
+        },
+        "http_query_all": {
+          "cpu_ms": 504.007,
+          "wall_ms": 542.225
+        },
+        "record_worker_completion": {
+          "cpu_ms": 4.654,
+          "wall_ms": 7.558
+        },
+        "worker": {
+          "cpu_ms": 706.94,
+          "wall_ms": 821.348
+        }
+      },
+      "raw_sha_by_profile": {
+        "01-MR-CT": "cd24e40a3c3f67fd1d0922689023529569440c052221a0d03420058202711b02",
+        "01-MR-CW": "f52d603af1c6e59a8753de90af6d2f9222d8daf7e5fef116f00cf037dccfff95"
+      },
+      "snapshots": 140,
+      "worker_counts": {
+        "duplicate_count": 0,
+        "imported_count": 2,
+        "issue_count": 12,
+        "member_count": 2,
+        "parsed_record_count": 302,
+        "parsed_source_count": 2,
+        "raw_archived_count": 2
+      },
+      "zip_bytes": 29578
+    },
+    {
+      "all_http_and_worker_fields_sha256": "b5df1e6681460024b31656c4b4ba64b9274cb5918475c8f90305a5f1704c280d",
+      "all_response_bytes": 1215814,
+      "attribution": {},
+      "complete_business_receipt_sha256": "13992e8c91332ae5147103a7bca0f855ae90295dcb00e93a30c0637adeaae90b",
+      "complete_receipt_sha256": "ed8200ad03df8be98023cb17eb0417027c6b01e68661d0216e545f4fc3102a86",
+      "e2e": {
+        "cpu_ms": 1894.246,
+        "wall_ms": 2065.924
+      },
+      "full_http_reads": 21,
+      "input_sha256": "802e083374ccdd7b2c7dc5970de7125479712462aad8fad468388ce8f10c1d98",
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 6070272,
+        "rchar": 48545928,
+        "read_bytes": 0,
+        "syscr": 12117,
+        "syscw": 5671,
+        "wchar": 11816477,
+        "write_bytes": 18460672
+      },
+      "members": [
+        {
+          "expanded_bytes": 27268,
+          "expanded_sha256": "cd24e40a3c3f67fd1d0922689023529569440c052221a0d03420058202711b02",
+          "input_lines": 299,
+          "name": "01CTmeshlog.log",
+          "raw_bytes": 27268,
+          "raw_sha256": "cd24e40a3c3f67fd1d0922689023529569440c052221a0d03420058202711b02",
+          "snapshots": 140
+        },
+        {
+          "expanded_bytes": 27241,
+          "expanded_sha256": "d0592650446b0867f71b28fa381b69f5f38381ca332bb04ad7b127ec623f56da",
+          "input_lines": 299,
+          "name": "01CWmeshlog.log.gz",
+          "raw_bytes": 2070,
+          "raw_sha256": "f52d603af1c6e59a8753de90af6d2f9222d8daf7e5fef116f00cf037dccfff95",
+          "snapshots": 140
+        }
+      ],
+      "peak_process_rss_kib_includes_imports_and_setup": 266756,
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 22.793,
+          "wall_ms": 29.112
+        },
+        "http_preview": {
+          "cpu_ms": 601.221,
+          "wall_ms": 601.798
+        },
+        "http_query_all": {
+          "cpu_ms": 555.984,
+          "wall_ms": 574.884
+        },
+        "record_worker_completion": {
+          "cpu_ms": 4.915,
+          "wall_ms": 8.432
+        },
+        "worker": {
+          "cpu_ms": 709.273,
+          "wall_ms": 851.598
+        }
+      },
+      "raw_sha_by_profile": {
+        "01-MR-CT": "cd24e40a3c3f67fd1d0922689023529569440c052221a0d03420058202711b02",
+        "01-MR-CW": "f52d603af1c6e59a8753de90af6d2f9222d8daf7e5fef116f00cf037dccfff95"
+      },
+      "snapshots": 140,
+      "worker_counts": {
+        "duplicate_count": 0,
+        "imported_count": 2,
+        "issue_count": 12,
+        "member_count": 2,
+        "parsed_record_count": 302,
+        "parsed_source_count": 2,
+        "raw_archived_count": 2
+      },
+      "zip_bytes": 29578
+    },
+    {
+      "all_http_and_worker_fields_sha256": "9185bfc267c64a44b7c2001896afcb5dcd904d3816fb502274745abb17411a7b",
+      "all_response_bytes": 3262555,
+      "attribution": {},
+      "complete_business_receipt_sha256": "6aad6a51d67a9be9ee2a5306b01b9c5dffc700f1dc98c1ee132de5087be3e23e",
+      "complete_receipt_sha256": "700e26b495f5d99cc9aef8095f1fe2405e3a810730d564cd799441b7cbf9da27",
+      "e2e": {
+        "cpu_ms": 4596.221,
+        "wall_ms": 4882.641
+      },
+      "full_http_reads": 21,
+      "input_sha256": "cffb5749eb0f8dbb526a2f293b3336bcb93f528b79d49d5b0d370a281213ea72",
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 8302592,
+        "rchar": 217878982,
+        "read_bytes": 0,
+        "syscr": 51514,
+        "syscw": 28983,
+        "wchar": 72683672,
+        "write_bytes": 75751424
+      },
+      "members": [
+        {
+          "expanded_bytes": 485413,
+          "expanded_sha256": "b3c835b3f3e621e204de6a241aec325be87b3056db77f98fad501975d6d15c2a",
+          "input_lines": 5297,
+          "name": "01CTmeshlog.log",
+          "raw_bytes": 485413,
+          "raw_sha256": "b3c835b3f3e621e204de6a241aec325be87b3056db77f98fad501975d6d15c2a",
+          "snapshots": 2500
+        },
+        {
+          "expanded_bytes": 485125,
+          "expanded_sha256": "486666c70ce9303ae1367eb7776532bd340a407cdaf429b60a3d402793b8b776",
+          "input_lines": 5297,
+          "name": "01CWmeshlog.log.gz",
+          "raw_bytes": 32545,
+          "raw_sha256": "e8ae8934fb70d74dc1751658652fb1fc8c6c4841debd16cda4d0a2eb281690a4",
+          "snapshots": 2500
+        }
+      ],
+      "peak_process_rss_kib_includes_imports_and_setup": 295432,
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 94.782,
+          "wall_ms": 118.411
+        },
+        "http_preview": {
+          "cpu_ms": 700.05,
+          "wall_ms": 721.963
+        },
+        "http_query_all": {
+          "cpu_ms": 1382.722,
+          "wall_ms": 1416.566
+        },
+        "record_worker_completion": {
+          "cpu_ms": 4.816,
+          "wall_ms": 8.773
+        },
+        "worker": {
+          "cpu_ms": 2413.794,
+          "wall_ms": 2616.83
+        }
+      },
+      "raw_sha_by_profile": {
+        "01-MR-CT": "b3c835b3f3e621e204de6a241aec325be87b3056db77f98fad501975d6d15c2a",
+        "01-MR-CW": "e8ae8934fb70d74dc1751658652fb1fc8c6c4841debd16cda4d0a2eb281690a4"
+      },
+      "snapshots": 2500,
+      "worker_counts": {
+        "duplicate_count": 0,
+        "imported_count": 2,
+        "issue_count": 186,
+        "member_count": 2,
+        "parsed_record_count": 5366,
+        "parsed_source_count": 2,
+        "raw_archived_count": 2
+      },
+      "zip_bytes": 518198
+    },
+    {
+      "all_http_and_worker_fields_sha256": "9185bfc267c64a44b7c2001896afcb5dcd904d3816fb502274745abb17411a7b",
+      "all_response_bytes": 3262555,
+      "attribution": {
+        "confirm_scan_whole_zip_hash": [
+          {
+            "read_bytes": 518198,
+            "thread_cpu_us": 469.48,
+            "wall_us": 467.478
+          }
+        ],
+        "extracted_member_provenance_rehash": [
+          {
+            "read_bytes": 485413,
+            "thread_cpu_us": 262.512,
+            "wall_us": 261.891
+          },
+          {
+            "read_bytes": 32545,
+            "thread_cpu_us": 30.946,
+            "wall_us": 30.626
+          }
+        ],
+        "extracted_member_verify_read": [
+          {
+            "read_bytes": 485413,
+            "thread_cpu_us": 341.359,
+            "wall_us": 339.877
+          },
+          {
+            "read_bytes": 32545,
+            "thread_cpu_us": 36.174,
+            "wall_us": 35.693
+          }
+        ],
+        "final_zip_verify_read": [
+          {
+            "read_bytes": 518198,
+            "thread_cpu_us": 356.472,
+            "wall_us": 353.908
+          }
+        ],
+        "member_import_metadata_scan": [
+          {
+            "thread_cpu_us": 13839.345,
+            "wall_us": 14063.295
+          },
+          {
+            "thread_cpu_us": 13665.608,
+            "wall_us": 13667.024
+          }
+        ],
+        "preview_scan_whole_zip_hash": [
+          {
+            "read_bytes": 518198,
+            "thread_cpu_us": 315.35,
+            "wall_us": 313.188
+          }
+        ],
+        "staging_status_metadata_scan": [
+          {
+            "thread_cpu_us": 22090.109,
+            "wall_us": 22097.934
+          },
+          {
+            "thread_cpu_us": 34166.498,
+            "wall_us": 34161.485
+          }
+        ],
+        "worker_scan_whole_zip_hash": [
+          {
+            "read_bytes": 518198,
+            "thread_cpu_us": 1636.3,
+            "wall_us": 1633.618
+          }
+        ],
+        "zip_extract_copy": [
+          {
+            "copied_bytes": 485413,
+            "thread_cpu_us": 1578.864,
+            "wall_us": 1574.64
+          },
+          {
+            "copied_bytes": 32545,
+            "thread_cpu_us": 64.686,
+            "wall_us": 63.866
+          }
+        ]
+      },
+      "complete_business_receipt_sha256": "6aad6a51d67a9be9ee2a5306b01b9c5dffc700f1dc98c1ee132de5087be3e23e",
+      "complete_receipt_sha256": "b9128f7dcfc591d4fa6407e7f93cf1eac0278938c33df93bc8187943ffb2663b",
+      "e2e": {
+        "cpu_ms": 4655.34,
+        "wall_ms": 4963.222
+      },
+      "full_http_reads": 21,
+      "input_sha256": "cffb5749eb0f8dbb526a2f293b3336bcb93f528b79d49d5b0d370a281213ea72",
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 8302592,
+        "rchar": 217878982,
+        "read_bytes": 0,
+        "syscr": 51514,
+        "syscw": 28983,
+        "wchar": 72683659,
+        "write_bytes": 75751424
+      },
+      "members": [
+        {
+          "expanded_bytes": 485413,
+          "expanded_sha256": "b3c835b3f3e621e204de6a241aec325be87b3056db77f98fad501975d6d15c2a",
+          "input_lines": 5297,
+          "name": "01CTmeshlog.log",
+          "raw_bytes": 485413,
+          "raw_sha256": "b3c835b3f3e621e204de6a241aec325be87b3056db77f98fad501975d6d15c2a",
+          "snapshots": 2500
+        },
+        {
+          "expanded_bytes": 485125,
+          "expanded_sha256": "486666c70ce9303ae1367eb7776532bd340a407cdaf429b60a3d402793b8b776",
+          "input_lines": 5297,
+          "name": "01CWmeshlog.log.gz",
+          "raw_bytes": 32545,
+          "raw_sha256": "e8ae8934fb70d74dc1751658652fb1fc8c6c4841debd16cda4d0a2eb281690a4",
+          "snapshots": 2500
+        }
+      ],
+      "peak_process_rss_kib_includes_imports_and_setup": 297792,
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 89.071,
+          "wall_ms": 108.7
+        },
+        "http_preview": {
+          "cpu_ms": 664.47,
+          "wall_ms": 665.6
+        },
+        "http_query_all": {
+          "cpu_ms": 1348.775,
+          "wall_ms": 1476.886
+        },
+        "record_worker_completion": {
+          "cpu_ms": 5.486,
+          "wall_ms": 7.797
+        },
+        "worker": {
+          "cpu_ms": 2547.479,
+          "wall_ms": 2704.135
+        }
+      },
+      "raw_sha_by_profile": {
+        "01-MR-CT": "b3c835b3f3e621e204de6a241aec325be87b3056db77f98fad501975d6d15c2a",
+        "01-MR-CW": "e8ae8934fb70d74dc1751658652fb1fc8c6c4841debd16cda4d0a2eb281690a4"
+      },
+      "snapshots": 2500,
+      "worker_counts": {
+        "duplicate_count": 0,
+        "imported_count": 2,
+        "issue_count": 186,
+        "member_count": 2,
+        "parsed_record_count": 5366,
+        "parsed_source_count": 2,
+        "raw_archived_count": 2
+      },
+      "zip_bytes": 518198
+    },
+    {
+      "all_http_and_worker_fields_sha256": "b5df1e6681460024b31656c4b4ba64b9274cb5918475c8f90305a5f1704c280d",
+      "all_response_bytes": 1215814,
+      "attribution": {
+        "confirm_scan_whole_zip_hash": [
+          {
+            "read_bytes": 29578,
+            "thread_cpu_us": 67.05,
+            "wall_us": 65.208
+          }
+        ],
+        "extracted_member_provenance_rehash": [
+          {
+            "read_bytes": 27268,
+            "thread_cpu_us": 25.047,
+            "wall_us": 24.597
+          },
+          {
+            "read_bytes": 2070,
+            "thread_cpu_us": 9.795,
+            "wall_us": 9.434
+          }
+        ],
+        "extracted_member_verify_read": [
+          {
+            "read_bytes": 27268,
+            "thread_cpu_us": 51.537,
+            "wall_us": 50.906
+          },
+          {
+            "read_bytes": 2070,
+            "thread_cpu_us": 13.29,
+            "wall_us": 12.749
+          }
+        ],
+        "final_zip_verify_read": [
+          {
+            "read_bytes": 29578,
+            "thread_cpu_us": 71.807,
+            "wall_us": 70.075
+          }
+        ],
+        "member_import_metadata_scan": [
+          {
+            "thread_cpu_us": 827.474,
+            "wall_us": 825.381
+          },
+          {
+            "thread_cpu_us": 1486.927,
+            "wall_us": 1484.374
+          }
+        ],
+        "preview_scan_whole_zip_hash": [
+          {
+            "read_bytes": 29578,
+            "thread_cpu_us": 71.787,
+            "wall_us": 69.453
+          }
+        ],
+        "staging_status_metadata_scan": [
+          {
+            "thread_cpu_us": 1237.215,
+            "wall_us": 1235.212
+          },
+          {
+            "thread_cpu_us": 1036.716,
+            "wall_us": 1034.032
+          }
+        ],
+        "worker_scan_whole_zip_hash": [
+          {
+            "read_bytes": 29578,
+            "thread_cpu_us": 128.712,
+            "wall_us": 125.757
+          }
+        ],
+        "zip_extract_copy": [
+          {
+            "copied_bytes": 27268,
+            "thread_cpu_us": 71.436,
+            "wall_us": 68.833
+          },
+          {
+            "copied_bytes": 2070,
+            "thread_cpu_us": 34.882,
+            "wall_us": 34.131
+          }
+        ]
+      },
+      "complete_business_receipt_sha256": "13992e8c91332ae5147103a7bca0f855ae90295dcb00e93a30c0637adeaae90b",
+      "complete_receipt_sha256": "00c39f971065192be65e8e8efa30dd3757433fb9eab513863c4d5fa63edb93ca",
+      "e2e": {
+        "cpu_ms": 1870.371,
+        "wall_ms": 2157.839
+      },
+      "full_http_reads": 21,
+      "input_sha256": "802e083374ccdd7b2c7dc5970de7125479712462aad8fad468388ce8f10c1d98",
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 6070272,
+        "rchar": 48545928,
+        "read_bytes": 4096,
+        "syscr": 12117,
+        "syscw": 5671,
+        "wchar": 11816477,
+        "write_bytes": 18460672
+      },
+      "members": [
+        {
+          "expanded_bytes": 27268,
+          "expanded_sha256": "cd24e40a3c3f67fd1d0922689023529569440c052221a0d03420058202711b02",
+          "input_lines": 299,
+          "name": "01CTmeshlog.log",
+          "raw_bytes": 27268,
+          "raw_sha256": "cd24e40a3c3f67fd1d0922689023529569440c052221a0d03420058202711b02",
+          "snapshots": 140
+        },
+        {
+          "expanded_bytes": 27241,
+          "expanded_sha256": "d0592650446b0867f71b28fa381b69f5f38381ca332bb04ad7b127ec623f56da",
+          "input_lines": 299,
+          "name": "01CWmeshlog.log.gz",
+          "raw_bytes": 2070,
+          "raw_sha256": "f52d603af1c6e59a8753de90af6d2f9222d8daf7e5fef116f00cf037dccfff95",
+          "snapshots": 140
+        }
+      ],
+      "peak_process_rss_kib_includes_imports_and_setup": 265032,
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 41.617,
+          "wall_ms": 49.653
+        },
+        "http_preview": {
+          "cpu_ms": 630.066,
+          "wall_ms": 683.342
+        },
+        "http_query_all": {
+          "cpu_ms": 520.243,
+          "wall_ms": 605.738
+        },
+        "record_worker_completion": {
+          "cpu_ms": 5.39,
+          "wall_ms": 10.426
+        },
+        "worker": {
+          "cpu_ms": 673.001,
+          "wall_ms": 808.584
+        }
+      },
+      "raw_sha_by_profile": {
+        "01-MR-CT": "cd24e40a3c3f67fd1d0922689023529569440c052221a0d03420058202711b02",
+        "01-MR-CW": "f52d603af1c6e59a8753de90af6d2f9222d8daf7e5fef116f00cf037dccfff95"
+      },
+      "snapshots": 140,
+      "worker_counts": {
+        "duplicate_count": 0,
+        "imported_count": 2,
+        "issue_count": 12,
+        "member_count": 2,
+        "parsed_record_count": 302,
+        "parsed_source_count": 2,
+        "raw_archived_count": 2
+      },
+      "zip_bytes": 29578
+    },
+    {
+      "all_http_and_worker_fields_sha256": "b5df1e6681460024b31656c4b4ba64b9274cb5918475c8f90305a5f1704c280d",
+      "all_response_bytes": 1215814,
+      "attribution": {
+        "confirm_scan_whole_zip_hash": [
+          {
+            "read_bytes": 29578,
+            "thread_cpu_us": 219.317,
+            "wall_us": 217.074
+          }
+        ],
+        "extracted_member_provenance_rehash": [
+          {
+            "read_bytes": 27268,
+            "thread_cpu_us": 22.012,
+            "wall_us": 21.702
+          },
+          {
+            "read_bytes": 2070,
+            "thread_cpu_us": 7.181,
+            "wall_us": 6.951
+          }
+        ],
+        "extracted_member_verify_read": [
+          {
+            "read_bytes": 27268,
+            "thread_cpu_us": 57.616,
+            "wall_us": 57.165
+          },
+          {
+            "read_bytes": 2070,
+            "thread_cpu_us": 10.246,
+            "wall_us": 9.914
+          }
+        ],
+        "final_zip_verify_read": [
+          {
+            "read_bytes": 29578,
+            "thread_cpu_us": 83.104,
+            "wall_us": 80.831
+          }
+        ],
+        "member_import_metadata_scan": [
+          {
+            "thread_cpu_us": 846.623,
+            "wall_us": 843.499
+          },
+          {
+            "thread_cpu_us": 1234.861,
+            "wall_us": 1268.974
+          }
+        ],
+        "preview_scan_whole_zip_hash": [
+          {
+            "read_bytes": 29578,
+            "thread_cpu_us": 67.471,
+            "wall_us": 65.327
+          }
+        ],
+        "staging_status_metadata_scan": [
+          {
+            "thread_cpu_us": 989.876,
+            "wall_us": 986.923
+          },
+          {
+            "thread_cpu_us": 1292.989,
+            "wall_us": 1353.961
+          }
+        ],
+        "worker_scan_whole_zip_hash": [
+          {
+            "read_bytes": 29578,
+            "thread_cpu_us": 172.147,
+            "wall_us": 169.603
+          }
+        ],
+        "zip_extract_copy": [
+          {
+            "copied_bytes": 27268,
+            "thread_cpu_us": 65.067,
+            "wall_us": 62.483
+          },
+          {
+            "copied_bytes": 2070,
+            "thread_cpu_us": 24.637,
+            "wall_us": 24.136
+          }
+        ]
+      },
+      "complete_business_receipt_sha256": "13992e8c91332ae5147103a7bca0f855ae90295dcb00e93a30c0637adeaae90b",
+      "complete_receipt_sha256": "ce8f60c6e8bd77893a15c69581ce56acf32999da5338945465c7f5acd021c896",
+      "e2e": {
+        "cpu_ms": 2280.825,
+        "wall_ms": 2591.622
+      },
+      "full_http_reads": 21,
+      "input_sha256": "802e083374ccdd7b2c7dc5970de7125479712462aad8fad468388ce8f10c1d98",
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 6070272,
+        "rchar": 48545933,
+        "read_bytes": 0,
+        "syscr": 12117,
+        "syscw": 5671,
+        "wchar": 11816478,
+        "write_bytes": 18460672
+      },
+      "members": [
+        {
+          "expanded_bytes": 27268,
+          "expanded_sha256": "cd24e40a3c3f67fd1d0922689023529569440c052221a0d03420058202711b02",
+          "input_lines": 299,
+          "name": "01CTmeshlog.log",
+          "raw_bytes": 27268,
+          "raw_sha256": "cd24e40a3c3f67fd1d0922689023529569440c052221a0d03420058202711b02",
+          "snapshots": 140
+        },
+        {
+          "expanded_bytes": 27241,
+          "expanded_sha256": "d0592650446b0867f71b28fa381b69f5f38381ca332bb04ad7b127ec623f56da",
+          "input_lines": 299,
+          "name": "01CWmeshlog.log.gz",
+          "raw_bytes": 2070,
+          "raw_sha256": "f52d603af1c6e59a8753de90af6d2f9222d8daf7e5fef116f00cf037dccfff95",
+          "snapshots": 140
+        }
+      ],
+      "peak_process_rss_kib_includes_imports_and_setup": 264680,
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 42.786,
+          "wall_ms": 55.243
+        },
+        "http_preview": {
+          "cpu_ms": 811.808,
+          "wall_ms": 833.162
+        },
+        "http_query_all": {
+          "cpu_ms": 581.085,
+          "wall_ms": 645.173
+        },
+        "record_worker_completion": {
+          "cpu_ms": 6.436,
+          "wall_ms": 13.588
+        },
+        "worker": {
+          "cpu_ms": 838.653,
+          "wall_ms": 1044.354
+        }
+      },
+      "raw_sha_by_profile": {
+        "01-MR-CT": "cd24e40a3c3f67fd1d0922689023529569440c052221a0d03420058202711b02",
+        "01-MR-CW": "f52d603af1c6e59a8753de90af6d2f9222d8daf7e5fef116f00cf037dccfff95"
+      },
+      "snapshots": 140,
+      "worker_counts": {
+        "duplicate_count": 0,
+        "imported_count": 2,
+        "issue_count": 12,
+        "member_count": 2,
+        "parsed_record_count": 302,
+        "parsed_source_count": 2,
+        "raw_archived_count": 2
+      },
+      "zip_bytes": 29578
+    },
+    {
+      "all_http_and_worker_fields_sha256": "9185bfc267c64a44b7c2001896afcb5dcd904d3816fb502274745abb17411a7b",
+      "all_response_bytes": 3262555,
+      "attribution": {
+        "confirm_scan_whole_zip_hash": [
+          {
+            "read_bytes": 518198,
+            "thread_cpu_us": 1787.346,
+            "wall_us": 1784.873
+          }
+        ],
+        "extracted_member_provenance_rehash": [
+          {
+            "read_bytes": 485413,
+            "thread_cpu_us": 261.57,
+            "wall_us": 260.84
+          },
+          {
+            "read_bytes": 32545,
+            "thread_cpu_us": 28.242,
+            "wall_us": 27.992
+          }
+        ],
+        "extracted_member_verify_read": [
+          {
+            "read_bytes": 485413,
+            "thread_cpu_us": 307.819,
+            "wall_us": 306.57
+          },
+          {
+            "read_bytes": 32545,
+            "thread_cpu_us": 32.679,
+            "wall_us": 32.349
+          }
+        ],
+        "final_zip_verify_read": [
+          {
+            "read_bytes": 518198,
+            "thread_cpu_us": 329.451,
+            "wall_us": 327.128
+          }
+        ],
+        "member_import_metadata_scan": [
+          {
+            "thread_cpu_us": 17919.25,
+            "wall_us": 17914.227
+          },
+          {
+            "thread_cpu_us": 21429.495,
+            "wall_us": 21441.684
+          }
+        ],
+        "preview_scan_whole_zip_hash": [
+          {
+            "read_bytes": 518198,
+            "thread_cpu_us": 426.786,
+            "wall_us": 424.286
+          }
+        ],
+        "staging_status_metadata_scan": [
+          {
+            "thread_cpu_us": 23846.979,
+            "wall_us": 23850.558
+          },
+          {
+            "thread_cpu_us": 24092.467,
+            "wall_us": 24648.73
+          }
+        ],
+        "worker_scan_whole_zip_hash": [
+          {
+            "read_bytes": 518198,
+            "thread_cpu_us": 2631.894,
+            "wall_us": 6637.319
+          }
+        ],
+        "zip_extract_copy": [
+          {
+            "copied_bytes": 485413,
+            "thread_cpu_us": 847.944,
+            "wall_us": 844.245
+          },
+          {
+            "copied_bytes": 32545,
+            "thread_cpu_us": 49.104,
+            "wall_us": 48.352
+          }
+        ]
+      },
+      "complete_business_receipt_sha256": "6aad6a51d67a9be9ee2a5306b01b9c5dffc700f1dc98c1ee132de5087be3e23e",
+      "complete_receipt_sha256": "81fb6c6fb36672c571aa579cd99cc239beb779f829af0f99d0b376dcbe47e814",
+      "e2e": {
+        "cpu_ms": 4380.609,
+        "wall_ms": 4616.511
+      },
+      "full_http_reads": 21,
+      "input_sha256": "cffb5749eb0f8dbb526a2f293b3336bcb93f528b79d49d5b0d370a281213ea72",
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 8302592,
+        "rchar": 217878987,
+        "read_bytes": 0,
+        "syscr": 51514,
+        "syscw": 28983,
+        "wchar": 72683659,
+        "write_bytes": 75751424
+      },
+      "members": [
+        {
+          "expanded_bytes": 485413,
+          "expanded_sha256": "b3c835b3f3e621e204de6a241aec325be87b3056db77f98fad501975d6d15c2a",
+          "input_lines": 5297,
+          "name": "01CTmeshlog.log",
+          "raw_bytes": 485413,
+          "raw_sha256": "b3c835b3f3e621e204de6a241aec325be87b3056db77f98fad501975d6d15c2a",
+          "snapshots": 2500
+        },
+        {
+          "expanded_bytes": 485125,
+          "expanded_sha256": "486666c70ce9303ae1367eb7776532bd340a407cdaf429b60a3d402793b8b776",
+          "input_lines": 5297,
+          "name": "01CWmeshlog.log.gz",
+          "raw_bytes": 32545,
+          "raw_sha256": "e8ae8934fb70d74dc1751658652fb1fc8c6c4841debd16cda4d0a2eb281690a4",
+          "snapshots": 2500
+        }
+      ],
+      "peak_process_rss_kib_includes_imports_and_setup": 293880,
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 84.809,
+          "wall_ms": 125.273
+        },
+        "http_preview": {
+          "cpu_ms": 780.025,
+          "wall_ms": 783.221
+        },
+        "http_query_all": {
+          "cpu_ms": 1146.741,
+          "wall_ms": 1159.656
+        },
+        "record_worker_completion": {
+          "cpu_ms": 5.06,
+          "wall_ms": 7.795
+        },
+        "worker": {
+          "cpu_ms": 2363.916,
+          "wall_ms": 2540.467
+        }
+      },
+      "raw_sha_by_profile": {
+        "01-MR-CT": "b3c835b3f3e621e204de6a241aec325be87b3056db77f98fad501975d6d15c2a",
+        "01-MR-CW": "e8ae8934fb70d74dc1751658652fb1fc8c6c4841debd16cda4d0a2eb281690a4"
+      },
+      "snapshots": 2500,
+      "worker_counts": {
+        "duplicate_count": 0,
+        "imported_count": 2,
+        "issue_count": 186,
+        "member_count": 2,
+        "parsed_record_count": 5366,
+        "parsed_source_count": 2,
+        "raw_archived_count": 2
+      },
+      "zip_bytes": 518198
+    }
+  ]
+}

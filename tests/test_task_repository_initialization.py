@@ -87,3 +87,30 @@ def test_legacy_task_result_trigger_is_upgraded_once(tmp_path: Path) -> None:
     TaskRepository(database)
     _checkpoint(database)
     assert _sha256(database) == upgraded
+
+
+def test_repository_releases_initialization_and_query_connections(tmp_path, monkeypatch):
+    import sqlite3
+
+    import pytest
+
+    opened = []
+    connect = TaskRepository._connect
+
+    def track(repository):
+        connection = connect(repository)
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(TaskRepository, "_connect", track)
+    try:
+        repository = TaskRepository(tmp_path / "tasks.db")
+        assert repository.list() == []
+        assert len(opened) == 2
+        # Strong references ensure this checks our explicit close, not GC.
+        for connection in opened:
+            with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+                connection.execute("SELECT 1")
+    finally:
+        for connection in opened:
+            connection.close()

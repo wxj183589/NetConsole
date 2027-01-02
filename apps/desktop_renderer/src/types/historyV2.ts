@@ -1,7 +1,7 @@
 import type { MeshLinkDetail } from './meshAnalysis'
 
 export type HistoryV2Domain = 'ground' | 'mesh' | 'online-mr' | 'mr-archive' | 'syslog'
-export type HistoryV2SourceSelection = 'business' | 'fleet' | 'synthetic' | 'archive'
+export type HistoryV2SourceSelection = 'business' | 'fleet' | 'synthetic' | 'archive' | 'imported-v1'
 
 export type HistoryV2Resolution = 'raw' | '1m' | '5m' | '1h'
 
@@ -17,6 +17,8 @@ export type HistoryV2DataQuality =
 export type HistoryV2TimeSemantic = 'event_time' | 'sample_time' | 'receive_time' | 'archive_time'
 
 export type HistoryV2TrackKind = 'continuous' | 'state' | 'event'
+
+export type HistoryV2State = 'ONLINE' | 'OFFLINE' | 'UNKNOWN' | 'GAP'
 
 export type HistoryV2MetricAdapter =
   | 'fleet_ping_history'
@@ -71,6 +73,7 @@ export interface HistoryV2Viewport {
 }
 
 export interface HistoryV2Query {
+  archive_clock_evidence?: boolean
   source_id?: string
   site_id?: string
   data_root_scope?: string
@@ -95,9 +98,11 @@ export interface HistoryV2Query {
 }
 
 export interface HistoryV2Point {
+  archive_timestamp?: string
   timestamp: string
   metric: string
   value: number | null
+  state?: HistoryV2State
   unit: string
   source_id: string
   data_quality: HistoryV2DataQuality
@@ -106,6 +111,7 @@ export interface HistoryV2Point {
 }
 
 export interface HistoryV2Event {
+  archive_timestamp?: string
   event_id: string
   timestamp: string
   event_type: string
@@ -123,17 +129,67 @@ export interface HistoryV2Result {
   query: HistoryV2Query
   points: HistoryV2Point[]
   events: HistoryV2Event[]
+  /** Switch evidence returned by the source with no unambiguous timeline instant. */
+  unplaced_switch_events?: Array<{
+    event_id: string
+    label: string
+    local_time: string | null
+    device_time: string | null
+    reason: 'offset_unverified' | 'clock_disagreement'
+    raw_ref: string
+  }>
   full_start_time: string
   full_end_time: string
   next_cursor: string | null
   truncated: boolean
+  events_truncated?: boolean
   cache: 'hit' | 'miss'
   source_mode: HistoryV2SourceMode
   business_context?: HistoryV2BusinessContext
+  /** Only set after each Ground archive segment confirms its actual overview scope. */
+  verifiedOverviewSite?: string
   source_status?: string
   page_info?: { count: number; total?: number | null }
   mesh_links?: MeshLinkDetail[]
   identity?: { id: string; label: string; role: 'AC' | 'AP'; relation_status: 'known' | 'unknown' }
+  imported_quick_ping_facts?: Array<{
+    fact_id: string
+    source_run_id: string
+    source_device_id: number
+    device_id: number
+    address_id: number
+    role: 'PRIMARY' | 'BACKUP'
+    run_started_at: string
+    run_ended_at: string | null
+    run_state: string
+    raw_samples: number
+    sent: number
+    received: number
+    lost: number
+    rtt_sum_ms: number
+    min_rtt_ms: number | null
+    avg_rtt_ms: number | null
+    max_rtt_ms: number | null
+    last_sample_at: string | null
+    source_index_sha256: string
+    mapping_status: 'MATCH' | 'CONFLICT'
+  }>
+  imported_quick_ping_run_totals?: Array<{
+    source_run_id: string
+    run_started_at: string
+    run_ended_at: string | null
+    run_state: string
+    raw_samples: number
+    sent: number
+    received: number
+    lost: number
+    rtt_sum_ms: number
+    min_rtt_ms: number | null
+    avg_rtt_ms: number | null
+    max_rtt_ms: number | null
+    last_sample_at: string | null
+    source_index_sha256: string
+  }>
 }
 
 export interface HistoryV2BusinessContext {

@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "flavor": "v2-rc-test",
+  "legacyPackageName": "netconsole-desktop-electron",
+  "installed": {
+    "packageName": "netconsole-desktop-v2-rc-installed",
+    "appId": "com.loveok.netconsole.v2rc.installed",
+    "productName": "NetConsole V2 RC TEST (Installed)",
+    "executableName": "NetConsoleV2RcTestSetup",
+    "artifactStem": "NetConsoleV2RcTest-x64-setup",
+    "profileNamespace": "NetConsoleV2RcTestInstalledProfile",
+    "backendDataNamespace": "NetConsoleV2RcTestInstalledData",
+    "nsisGuid": "7ff24682-1b35-451c-a22d-aa38db33f78a",
+    "registrySubkey": "NetConsoleV2RcTestInstalled",
+    "backendExecutableName": "NetConsoleV2RcBackendInstalled"
+  },
+  "portable": {
+    "packageName": "netconsole-desktop-v2-rc-portable",
+    "appId": "com.loveok.netconsole.v2rc.portable",
+    "productName": "NetConsole V2 RC TEST (Portable)",
+    "executableName": "NetConsoleV2RcTestPortable",
+    "artifactStem": "NetConsoleV2RcTest-x64-portable",
+    "profileNamespace": "NetConsoleV2RcTestPortableProfile",
+    "backendDataNamespace": "NetConsoleV2RcTestPortableData",
+    "modeMarker": "netconsole-v2-rc-portable.mode",
+    "backendExecutableName": "NetConsoleV2RcBackendPortable"
+  }
+}

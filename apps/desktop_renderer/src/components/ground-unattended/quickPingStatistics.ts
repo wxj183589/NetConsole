@@ -1,4 +1,4 @@
-import type { PingChartStatus } from './pingChartStatus'
+import { isPingFailureStatus, type PingChartStatus } from './pingChartStatus'
 
 export interface QuickPingStatistics {
   ping_total: number
@@ -30,7 +30,7 @@ function sampleKey(row: Record<string, unknown>, time: number): string {
 function statusCounts(status: PingChartStatus): Pick<QuickPingStatistics, 'ping_success' | 'ping_lost' | 'ping_unknown'> {
   return {
     ping_success: status === 'SUCCESS' ? 1 : 0,
-    ping_lost: status === 'TIMEOUT' || status === 'PACKET_LOSS' ? 1 : 0,
+    ping_lost: isPingFailureStatus(status) ? 1 : 0,
     ping_unknown: status === 'UNKNOWN' ? 1 : 0,
   }
 }

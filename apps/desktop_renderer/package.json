@@ -8,6 +8,7 @@
     "dev": "vite",
     "build": "vue-tsc -b && vite build",
     "test": "vitest run",
+    "test:build-profile": "node --test vite.build-profile.node.mjs",
     "test:visual": "playwright test -c playwright.config.ts"
   },
   "dependencies": {

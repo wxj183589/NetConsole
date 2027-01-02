@@ -740,10 +740,6 @@ class SiteCleanupApplicationService:
             registry_backup = (
                 self.registry.path.read_bytes() if registry_existed else b""
             )
-            app_existed = self.paths.app_config_path.is_file()
-            app_backup = (
-                self.paths.app_config_path.read_bytes() if app_existed else b""
-            )
             try:
                 _finalize_sqlite_files(source)
                 os.replace(source, destination)
@@ -765,9 +761,10 @@ class SiteCleanupApplicationService:
                     },
                 ) from exc
 
+            recent_write: tuple[bytes, bytes] | None = None
             try:
                 self.registry.unregister(record.site_id, source)
-                self._remove_from_recent_sites(source.name)
+                recent_write = self._publish_trash_recent_sites(source.name)
                 _atomic_json(
                     destination / ".netconsole-trash.json",
                     {
@@ -795,10 +792,8 @@ class SiteCleanupApplicationService:
                     _atomic_bytes(self.registry.path, registry_backup)
                 else:
                     self.registry.path.unlink(missing_ok=True)
-                if app_existed:
-                    _atomic_bytes(self.paths.app_config_path, app_backup)
-                else:
-                    self.paths.app_config_path.unlink(missing_ok=True)
+                if recent_write is not None:
+                    self._rollback_trash_recent_sites(*recent_write)
                 if isinstance(exc, SiteStorageError):
                     raise
                 raise SiteStorageError(
@@ -925,18 +920,21 @@ class SiteCleanupApplicationService:
             registry_backup = recycle / "registry.json"
             app_backup = recycle / "app.json"
             registry_existed = self.registry.path.is_file()
-            app_existed = self.paths.app_config_path.is_file()
             if self.registry.path.is_file():
                 shutil.copy2(self.registry.path, registry_backup)
             if self.paths.app_config_path.is_file():
                 shutil.copy2(self.paths.app_config_path, app_backup)
             moved = recycle / "site"
+            recent_write: tuple[bytes, bytes] | None = None
+            recent_write_known = True
             try:
                 shutil.move(str(record.root_path), str(moved))
                 _atomic_json(transaction_path, {"schema_version": 1, "cleanup_token": cleanup_token, "stage": "site_moved", "updated_at": _now()})
                 self.registry.unregister(site_id, record.root_path)
                 _atomic_json(transaction_path, {"schema_version": 1, "cleanup_token": cleanup_token, "stage": "registry_updated", "updated_at": _now()})
-                self._remove_from_recent_sites(record.root_path.name)
+                recent_write_known = False
+                recent_write = self._publish_trash_recent_sites(record.root_path.name)
+                recent_write_known = True
                 shutil.copy2(self.load_plan_path(cleanup_token), recycle / "cleanup-manifest.json")
                 shutil.copy2(audit_path, recycle / "audit-manifest.json")
                 tombstone = {
@@ -972,13 +970,37 @@ class SiteCleanupApplicationService:
                     shutil.copy2(registry_backup, self.registry.path)
                 elif not registry_existed:
                     self.registry.path.unlink(missing_ok=True)
-                if app_backup.exists():
-                    shutil.copy2(app_backup, self.paths.app_config_path)
-                elif not app_existed:
-                    self.paths.app_config_path.unlink(missing_ok=True)
-                plan["status"] = "rollback_required"
+                if recent_write is not None:
+                    self._rollback_trash_recent_sites(*recent_write)
+                restored = False
+                try:
+                    registry_restored = (
+                        registry_backup.is_file() and self.registry.path.read_bytes() == registry_backup.read_bytes()
+                        if registry_existed else not self.registry.path.exists() and not self.registry.path.is_symlink()
+                    )
+                    restored = (
+                        recent_write_known and registry_restored
+                        and not moved.exists() and not moved.is_symlink()
+                        and not record.root_path.is_junction()
+                        and _verify_file_manifest(record.root_path, expected_manifest)
+                    )
+                except (OSError, ValueError):
+                    # Keep the existing recovery material if restoration cannot be proven.
+                    pass
+                if restored:
+                    # A later startup must not replay an older app.json backup
+                    # after this process has already handled its owned rollback.
+                    _atomic_json(transaction_path, {
+                        "schema_version": 1, "cleanup_token": cleanup_token,
+                        "stage": "rolled_back", "updated_at": _now(),
+                    })
+                plan["status"] = "rolled_back" if restored else "rollback_required"
                 _atomic_json(self.load_plan_path(cleanup_token), plan)
-                raise SiteStorageError("SITE_CLEANUP_FAILED", "局点回收失败，已恢复原目录") from exc
+                message = (
+                    "局点回收失败，已恢复原目录" if restored
+                    else "局点回收失败，回滚尚未确认，请检查恢复记录"
+                )
+                raise SiteStorageError("SITE_CLEANUP_FAILED", message) from exc
         return {"cleanup_token": cleanup_token, "site_id": site_id, "recycle_path": _relative(self.paths.data_root, moved), "recoverable": True}
 
     def restore_cleanup(
@@ -1125,11 +1147,45 @@ class SiteCleanupApplicationService:
             reasons.append("其他局点数据库仍有引用")
         return reasons
 
-    def _remove_from_recent_sites(self, directory_name: str) -> None:
-        config = _read_json(self.paths.app_config_path)
-        recent = [item for item in config.get("recent_sites", []) if isinstance(item, str) and item.casefold() != directory_name.casefold()]
-        config["recent_sites"] = recent
-        _atomic_json(self.paths.app_config_path, config)
+    def _publish_trash_recent_sites(
+        self, directory_name: str
+    ) -> tuple[bytes, bytes] | None:
+        path = self.paths.app_config_path
+        with self.sites.manager.active_pointer_lock():
+            try:
+                previous = path.read_bytes()
+            except FileNotFoundError:
+                return None
+            config = json.loads(previous)
+            if not isinstance(config, dict):
+                raise ValueError("application config is not an object")
+            before = config.get("recent_sites", [])
+            recent = [
+                item for item in before
+                if isinstance(item, str) and item.casefold() != directory_name.casefold()
+            ]
+            if recent == before:
+                return None
+            config["recent_sites"] = recent
+            published = (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            try:
+                _atomic_bytes(path, published)
+            except OSError:
+                # Replacement can succeed before temporary-file cleanup reports failure.
+                if not path.is_file() or path.read_bytes() != published:
+                    raise
+            return previous, published
+
+    def _rollback_trash_recent_sites(self, previous: bytes, published: bytes) -> None:
+        path = self.paths.app_config_path
+        with self.sites.manager.active_pointer_lock():
+            try:
+                current = path.read_bytes()
+            except FileNotFoundError:
+                return
+            # Only undo our publication; never overwrite a later pointer or edit.
+            if current == published:
+                _atomic_bytes(path, previous)
 
 
 class SiteApplicationCurrent:

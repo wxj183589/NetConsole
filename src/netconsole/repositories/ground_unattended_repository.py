@@ -1002,6 +1002,10 @@ _HISTORY_QUERY_INDEXES = (
     "ON ground_unattended_deep_operations(site_id, julianday(started_at) DESC, operation_id ASC)",
     "CREATE INDEX IF NOT EXISTS idx_ground_history_events_time_desc "
     "ON ground_unattended_events(site_id, julianday(ts) DESC, CAST(id AS TEXT) ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_ground_history_events_run_time_desc "
+    "ON ground_unattended_events(site_id, run_id, julianday(ts) DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_ground_history_quick_ping_runs_legacy_time_desc "
+    "ON ground_unattended_quick_ping_runs(site_id, julianday(started_at) DESC, run_id DESC)",
 )
 
 _PING_LOSS_MIGRATION_COLUMNS = {
@@ -1139,6 +1143,10 @@ _RUN_STATES_ACTIVE = {
     "ARCHIVING",
     "ERROR",
 }
+
+
+class GroundRunNoLongerActiveError(RuntimeError):
+    """The run selected by an HTTP stop request is no longer active."""
 
 
 class GroundUnattendedRepository:
@@ -2225,6 +2233,50 @@ class GroundUnattendedRepository:
             raise RuntimeError("ground unattended run was not created")
         return _decode_row(row)
 
+    def create_manual_start_intent(
+        self,
+        *,
+        run_id: str,
+        run_date: str,
+        scheduled_start_at: str,
+        scheduled_end_at: str,
+    ) -> tuple[dict[str, Any], bool]:
+        """Persist an accepted manual start before waking the supervisor."""
+        now = _now()
+        with self._transaction() as conn:
+            placeholders = ",".join("?" for _ in _RUN_STATES_ACTIVE)
+            existing = conn.execute(
+                f"SELECT * FROM ground_unattended_runs WHERE site_id=? "
+                f"AND UPPER(state) IN ({placeholders}) ORDER BY updated_at DESC LIMIT 1",
+                (self.site_id, *sorted(_RUN_STATES_ACTIVE)),
+            ).fetchone()
+            if existing is not None:
+                return _decode_row(existing), False
+            conn.execute(
+                "INSERT INTO ground_unattended_runs("
+                "run_id, site_id, run_date, state, paused, requested_action, "
+                "scheduled_start_at, scheduled_end_at, actual_started_at, "
+                "created_at, updated_at) "
+                "VALUES(?, ?, ?, 'STARTING', 0, 'manual_start', ?, ?, ?, ?, ?)",
+                (
+                    str(run_id),
+                    self.site_id,
+                    str(run_date),
+                    str(scheduled_start_at),
+                    str(scheduled_end_at),
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM ground_unattended_runs WHERE site_id=? AND run_id=?",
+                (self.site_id, str(run_id)),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("ground unattended manual start intent was not created")
+        return _decode_row(row), True
+
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         with self._connection() as conn:
             row = conn.execute(
@@ -2328,7 +2380,16 @@ class GroundUnattendedRepository:
         with self._connection() as conn:
             rows = conn.execute(
                 """
-                SELECT r.*, a.archive_id, a.archive_status, a.relative_path AS archive_relative_path
+                SELECT r.*, a.archive_id, a.archive_status, a.relative_path AS archive_relative_path,
+                       (
+                         SELECT CASE WHEN json_valid(o.result_summary_json)
+                           THEN json_extract(o.result_summary_json, '$.archive_ownership_conflict')
+                           ELSE NULL END
+                         FROM ground_unattended_operations o
+                         WHERE o.site_id=r.site_id AND o.run_id=r.run_id
+                           AND o.operation_type='STOP_AND_ARCHIVE' AND o.operation_state='FAILED'
+                         ORDER BY o.updated_at DESC, o.operation_id DESC LIMIT 1
+                       ) AS archive_ownership_conflict_json
                 FROM ground_unattended_runs r
                 LEFT JOIN ground_unattended_archives a
                   ON a.site_id=r.site_id AND a.run_id=r.run_id
@@ -2419,6 +2480,42 @@ class GroundUnattendedRepository:
                 "WHERE site_id=? AND run_id=?",
                 (*params, self.site_id, run_id),
             )
+
+    def set_run_scheduling_paused(
+        self, run_id: str, *, expected_state: str, paused: bool
+    ) -> bool:
+        if (expected_state, paused) not in {("RUNNING", True), ("PAUSED", False)}:
+            raise ValueError("invalid ground scheduling state transition")
+        next_state = "PAUSED" if paused else "RUNNING"
+        event_type = "scheduling_paused" if paused else "scheduling_resumed"
+        title = "深度采集调度已暂停" if paused else "深度采集调度已继续"
+        message = "全车心跳检测与 AC 轮询继续运行。" if paused else ""
+        now = _now()
+        with self._transaction() as conn:
+            cursor = conn.execute(
+                "UPDATE ground_unattended_runs "
+                "SET state=?, paused=?, updated_at=? "
+                "WHERE site_id=? AND run_id=? AND UPPER(state)=? "
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM ground_unattended_operations "
+                "WHERE site_id=? AND run_id=? "
+                "AND UPPER(operation_state) IN ('PENDING','RUNNING')"
+                ")",
+                (
+                    next_state, int(paused), now, self.site_id, run_id,
+                    expected_state, self.site_id, run_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                return False
+            conn.execute(
+                "INSERT INTO ground_unattended_events("
+                "site_id, run_id, ts, event_type, severity, train_id, mr_id, "
+                "title, message, details_json"
+                ") VALUES(?, ?, ?, ?, 'info', '', '', ?, ?, '{}')",
+                (self.site_id, run_id, now, event_type, title, message),
+            )
+        return True
 
     def upsert_train_state(
         self,
@@ -3830,6 +3927,7 @@ class GroundUnattendedRepository:
         *,
         run_state: str | None = None,
         requested_action: str | None = None,
+        require_active_run: bool = False,
     ) -> tuple[dict[str, Any], bool]:
         """Atomically claim the single active stop-operation slot for one run."""
 
@@ -3843,6 +3941,15 @@ class GroundUnattendedRepository:
             )
         run_id = str(row.get("run_id") or "")
         with self._transaction() as conn:
+            if require_active_run:
+                # The service's earlier active-run read can outlive a completed
+                # stop. Validate the same run under this write transaction.
+                run = conn.execute(
+                    "SELECT state FROM ground_unattended_runs WHERE site_id=? AND run_id=?",
+                    (self.site_id, run_id),
+                ).fetchone()
+                if run is None or str(run["state"]).upper() not in _RUN_STATES_ACTIVE:
+                    raise GroundRunNoLongerActiveError
             existing = conn.execute(
                 "SELECT * FROM ground_unattended_operations "
                 "WHERE site_id=? AND run_id=? "
@@ -3890,6 +3997,33 @@ class GroundUnattendedRepository:
                 (self.site_id, operation_id),
             ).fetchone()
         return _decode_row(row) if row else None
+
+    def reject_stop_operation(self, operation_id: str, *, reason: str) -> bool:
+        """Close a stop operation rejected before supervisor queue admission."""
+        now = _now()
+        with self._transaction() as conn:
+            operation = conn.execute(
+                "SELECT run_id, previous_state FROM ground_unattended_operations "
+                "WHERE site_id=? AND operation_id=? AND UPPER(operation_state)='PENDING'",
+                (self.site_id, operation_id),
+            ).fetchone()
+            if operation is None:
+                return False
+            cursor = conn.execute(
+                "UPDATE ground_unattended_operations SET operation_state='FAILED', "
+                "operation_stage='QUEUE_REJECTED', failure_code='GROUND_ORCHESTRATION_QUEUE_FULL', "
+                "failure_reason=?, message=?, completed_at=?, updated_at=? "
+                "WHERE site_id=? AND operation_id=? AND UPPER(operation_state)='PENDING'",
+                (reason, reason, now, now, self.site_id, operation_id),
+            )
+            if not cursor.rowcount:
+                return False
+            conn.execute(
+                "UPDATE ground_unattended_runs SET state=?, requested_action='', updated_at=? "
+                "WHERE site_id=? AND run_id=? AND UPPER(state)='STOPPING'",
+                (str(operation["previous_state"] or "RUNNING"), now, self.site_id, str(operation["run_id"])),
+            )
+            return True
 
     def latest_operation(
         self, *, run_id: str = "", active_only: bool = False
@@ -3985,6 +4119,14 @@ class GroundUnattendedRepository:
             )
 
     def upsert_raw_file(self, values: dict[str, Any]) -> None:
+        self._store_raw_file(values, unregistered_only=False)
+
+    def insert_unregistered_raw_file(self, values: dict[str, Any]) -> bool:
+        # Disk recovery may discover a file but may not reassign an existing
+        # registration, even if a writer registered it after the scan began.
+        return self._store_raw_file(values, unregistered_only=True)
+
+    def _store_raw_file(self, values: dict[str, Any], *, unregistered_only: bool) -> bool:
         allowed = {
             "file_id",
             "site_id",
@@ -4014,6 +4156,16 @@ class GroundUnattendedRepository:
         row.setdefault("created_at", now)
         row["updated_at"] = now
         fields = tuple(row)
+        if unregistered_only:
+            with self._transaction() as conn:
+                cursor = conn.execute(
+                    f"INSERT INTO ground_unattended_raw_files ({', '.join(fields)}) "
+                    f"SELECT {', '.join('?' for _ in fields)} WHERE NOT EXISTS ("
+                    "SELECT 1 FROM ground_unattended_raw_files WHERE site_id=? AND relative_path=?"
+                    ") ON CONFLICT(file_id) DO NOTHING",
+                    (*tuple(row[field] for field in fields), row["site_id"], row["relative_path"]),
+                )
+                return cursor.rowcount == 1
         updates = ", ".join(
             f"{field}=excluded.{field}"
             for field in fields
@@ -4037,6 +4189,7 @@ class GroundUnattendedRepository:
                 f"ON CONFLICT(file_id) DO UPDATE SET {updates}",
                 tuple(row[field] for field in fields),
             )
+        return True
 
     def syslog_ui_statistics(self, *, run_id: str = "", day_start: str, day_end: str) -> dict[str, Any]:
         """Aggregate the registration index only; never read raw logs for cards.
@@ -4370,6 +4523,27 @@ class GroundUnattendedRepository:
                 (self.site_id, run_id),
             ).fetchall()
         return [_decode_row(row) for row in rows]
+
+    def registered_run_raw_paths_under(
+        self, run_id: str, relative_directory: str, *, foreign: bool,
+    ) -> set[tuple[str, str]]:
+        # The date directory is shared only by the old STANDARD lifecycle.
+        # Use a literal path prefix, not LIKE patterns supplied by a run.
+        prefix = relative_directory.rstrip("/") + "/"
+        if prefix == "/":
+            raise ValueError("raw directory scope is required")
+        relation = "<>" if foreign else "="
+        with self._read_connection() as conn:
+            rows = conn.execute(
+                "SELECT run_id, relative_path, gzip_path FROM ground_unattended_raw_files "
+                f"WHERE site_id=? AND run_id{relation}? AND "
+                "(substr(relative_path,1,length(?))=? OR substr(gzip_path,1,length(?))=?)",
+                (self.site_id, run_id, prefix, prefix, prefix, prefix),
+            ).fetchall()
+        return {
+            (str(row["run_id"]), str(path)) for row in rows for path in (row["relative_path"], row["gzip_path"])
+            if str(path or "").startswith(prefix)
+        }
 
     def raw_registration_states_for_run(self, run_id: str) -> dict[str, tuple[str, str, str]]:
         """Read-only registration index used by exceptional Raw writer recovery."""

@@ -25,7 +25,7 @@ import NcFloatingWindow from '../../components/workspace/NcFloatingWindow.vue'
 import NcLogWorkspace from '../../components/workspace/NcLogWorkspace.vue'
 import { useAdaptiveTableHeight } from '../../composables/useAdaptiveTableHeight'
 import { t } from '../../i18n/runtime'
-import { downloadBackendResource } from '../../platform/runtime'
+import { downloadBackendResource, getRuntimeConfig } from '../../platform/runtime'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { LEGACY_SITE_CONTEXT_CHANGED_EVENT, SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 import type {
@@ -66,7 +66,59 @@ interface SyslogCategoryPage {
   diagnostics: GroundQueryDiagnostics | null
 }
 
-export function createGroundContext(mode: 'live' | 'replay' = 'live') {
+const scheduledNoticeDurationMs = 24 * 60 * 60 * 1_000
+const scheduledNoticeStorageKey = 'netconsole.ground-scheduled-archive-dismissals.v1'
+const scheduledNoticeLimit = 64
+let transientScheduledDismissals: string[] = []
+
+function isScheduledArchiveIncident(operation: GroundOperation | null | undefined): boolean {
+  return operation?.operation_state === 'FAILED'
+    && operation.operation_type === 'STOP_AND_ARCHIVE'
+    && operation.stop_trigger === 'SCHEDULE_END'
+    && (operation.archive_outcome?.kind === 'RAW_INCOMPLETE' || operation.archive_outcome?.kind === 'PROJECTION_DEFERRED')
+}
+
+function scheduledNoticeKey(siteId: string, operationId: string): string {
+  return JSON.stringify([siteId, operationId])
+}
+
+function scheduledNoticeDismissals(): string[] {
+  try {
+    const stored = window.sessionStorage.getItem(scheduledNoticeStorageKey)
+    const parsed: unknown = stored && stored.length < 32_768 ? JSON.parse(stored) : []
+    return Array.isArray(parsed)
+      ? [...new Set([...parsed.slice(0, scheduledNoticeLimit).filter((key): key is string => typeof key === 'string' && key.length <= 384),
+        ...transientScheduledDismissals])].slice(-scheduledNoticeLimit)
+      : transientScheduledDismissals
+  } catch {
+    return transientScheduledDismissals
+  }
+}
+
+function rememberScheduledNotice(operation: GroundOperation): void {
+  const key = scheduledNoticeKey(operation.site_id, operation.operation_id)
+  if (key.length > 384) return
+  transientScheduledDismissals = [...scheduledNoticeDismissals().filter(value => value !== key), key].slice(-scheduledNoticeLimit)
+  try {
+    window.sessionStorage.setItem(scheduledNoticeStorageKey, JSON.stringify(transientScheduledDismissals))
+  } catch { /* Keep in-memory dismissals if storage is unavailable. */ }
+}
+
+function scheduledIncidentAge(operation: GroundOperation): number {
+  return Date.now() - Date.parse(operation.completed_at || operation.updated_at)
+}
+
+function isCurrentScheduledIncident(operation: GroundOperation, status: GroundStatus | null): boolean {
+  const elapsed = scheduledIncidentAge(operation)
+  return Boolean(operation.site_id && operation.run_id && operation.operation_id
+    && operation.site_id === status?.site_id && operation.run_id === status.latest_run_id
+    && operation.operation_id === status.latest_operation_id && status.latest_operation_state === 'FAILED'
+    && elapsed >= 0 && elapsed < scheduledNoticeDurationMs
+    && !scheduledNoticeDismissals().includes(scheduledNoticeKey(operation.site_id, operation.operation_id)))
+}
+
+export function createGroundContext(mode: 'live' | 'replay' | 'native' = 'live') {
+const nativeOnly = mode === 'native'
 const replay = mode === 'replay'
 const activeTab = ref(replay ? 'playback' : 'overview')
 
@@ -280,6 +332,8 @@ const archiveDetailTab = ref('overview')
 const selectedTrain = ref<GroundTrain | null>(null)
 
 const archiveDialog = ref(false)
+const archiveVerification = ref<'checking' | 'integrity-failed' | 'unconfirmed' | ''>('')
+let archiveSelectionRequest = 0
 
 const trainDialog = ref(false)
 
@@ -353,7 +407,13 @@ const monitoringRunning = computed(() => status.value?.state === 'RUNNING')
 
 const operationActive = computed(() => Boolean(activeOperation.value && ['PENDING', 'RUNNING'].includes(activeOperation.value.operation_state)))
 
-const visibleOperation = computed(() => activeOperation.value ?? latestTerminalOperation.value)
+const visibleOperation = computed(() => {
+  const terminal = latestTerminalOperation.value
+  if (activeOperation.value) return activeOperation.value
+  return terminal && (!isScheduledArchiveIncident(terminal) || isCurrentScheduledIncident(terminal, status.value))
+    ? terminal : null
+})
+const visibleScheduledArchiveIncident = computed(() => isScheduledArchiveIncident(visibleOperation.value))
 
 const selectedRun = computed(() => runs.value.find((row) => row.run_id === selectedRunId.value) ?? null)
 
@@ -659,7 +719,7 @@ async function latestRequest<T>(
   fingerprint = '',
   mapError?: (reason: unknown) => Promise<LoadIssue>,
 ): Promise<boolean> {
-  if (disposed || !pageActivated.value || !pageVisible.value) return false
+  if (nativeOnly || disposed || !pageActivated.value || !pageVisible.value) return false
   const current = requestPromises.get(key)
   const currentController = requestControllers.get(key)
   if (
@@ -885,16 +945,40 @@ async function loadOperation(silent = true): Promise<void> {
     const active = await getActiveGroundOperation({ signal })
     if (active) return { active, terminal: null }
     const operationId = status.value?.latest_operation_id
+    const key = scheduledNoticeKey(status.value?.site_id ?? '', operationId ?? '')
     if (
       !operationId
       || dismissedTerminalOperationIds.has(operationId)
+      || scheduledNoticeDismissals().includes(key)
       || !['COMPLETED', 'FAILED'].includes(status.value?.latest_operation_state || '')
     ) return { active: null, terminal: null }
-    if (latestTerminalOperation.value?.operation_id === operationId) {
-      return { active: null, terminal: latestTerminalOperation.value }
+    const terminal = latestTerminalOperation.value?.operation_id === operationId
+      ? latestTerminalOperation.value : await getGroundOperation(operationId, { signal })
+    if (isScheduledArchiveIncident(terminal)) {
+      if (terminal.operation_id === operationId && terminal.site_id === status.value?.site_id
+          && scheduledIncidentAge(terminal) >= scheduledNoticeDurationMs) {
+        dismissedTerminalOperationIds.add(operationId)
+      }
+      if (!isCurrentScheduledIncident(terminal, status.value)) return { active: null, terminal: null }
+      // A later archive registration may repair the same run without rewriting its historical stop receipt.
+      // An unavailable lookup is not recovery evidence; this notice is about what happened at stop time.
+      const exactRun = (await listGroundRuns({ signal }, 1).catch(() => undefined))?.items.find(
+        run => run.site_id === terminal.site_id && run.run_id === terminal.run_id,
+      )
+      if (isCurrentScheduledIncident(terminal, status.value) && exactRun?.archive_status === 'READY' && exactRun.archive_id) {
+        rememberScheduledNotice(terminal)
+        return { active: null, terminal: null }
+      }
+      return { active: null, terminal: isCurrentScheduledIncident(terminal, status.value) ? terminal : null }
     }
-    const terminal = await getGroundOperation(operationId, { signal })
-    if (terminal.operation_state === 'FAILED' && activeOperation.value?.operation_id !== operationId) {
+    if (latestTerminalOperation.value?.operation_id === operationId) {
+      return { active: null, terminal }
+    }
+    // A blocked archive still needs its owners protected after a restart.
+    // Keep this one terminal notice until dismissed; leave the old brief
+    // treatment of unrelated historical terminal notices unchanged.
+    if (terminal.operation_state === 'FAILED' && terminal.archive_outcome?.kind !== 'OWNERSHIP_CONFLICT'
+        && activeOperation.value?.operation_id !== operationId) {
       const updated = Date.parse(terminal.completed_at || terminal.updated_at)
       if (!Number.isFinite(updated) || Date.now() - updated >= 12_000) {
         dismissedTerminalOperationIds.add(operationId)
@@ -913,7 +997,9 @@ function applyOperation(value: { active: GroundOperation | null; terminal: Groun
     return
   }
   const terminal = value.terminal
-  if (!terminal || dismissedTerminalOperationIds.has(terminal.operation_id)) {
+  const wrongConflictSite = terminal?.archive_outcome?.kind === 'OWNERSHIP_CONFLICT'
+    && (!status.value?.site_id || terminal.site_id !== status.value.site_id)
+  if (!terminal || wrongConflictSite || dismissedTerminalOperationIds.has(terminal.operation_id)) {
     latestTerminalOperation.value = null
     return
   }
@@ -939,11 +1025,13 @@ function applyOperation(value: { active: GroundOperation | null; terminal: Groun
 function dismissOperation(): void {
   const operation = latestTerminalOperation.value
   if (!operation) return
+  if (isScheduledArchiveIncident(operation)) rememberScheduledNotice(operation)
   dismissedTerminalOperationIds.add(operation.operation_id)
   latestTerminalOperation.value = null
 }
 
 async function loadActiveTab(silent = true): Promise<void> {
+  if (nativeOnly) return
   if (replay) {
     if (activeTab.value === 'archives') await loadArchives(silent)
     else await loadRuns(silent)
@@ -973,6 +1061,7 @@ function isCurrentPageRead(epoch: number): boolean {
 }
 
 async function loadAll(silent = false): Promise<void> {
+  if (nativeOnly) return
   const epoch = requestEpoch
   if (!isCurrentPageRead(epoch)) return
   if (!silent) loading.value = true
@@ -1018,15 +1107,20 @@ function stopPolling(): void {
 
 function schedulePoll(): void {
   stopPolling()
-  if (replay || disposed || !pageActivated.value || !pageVisible.value) return
+  if (nativeOnly || replay || disposed || !pageActivated.value || !pageVisible.value) return
   pollTimer = window.setTimeout(() => {
     if (!document.hidden && pageActivated.value) {
       pollDue('status', monitoringRunning.value ? 5_000 : 20_000, () => loadStatus())
       if (operationActive.value || status.value?.active_operation_id) {
         pollDue('operation', 2_000, () => loadOperation())
+      } else if (isScheduledArchiveIncident(latestTerminalOperation.value)) {
+        pollDue('operation', 20_000, () => loadOperation())
       } else if (
         status.value?.latest_operation_id
         && !dismissedTerminalOperationIds.has(status.value.latest_operation_id)
+        && !scheduledNoticeDismissals().includes(
+          scheduledNoticeKey(status.value.site_id, status.value.latest_operation_id),
+        )
         && latestTerminalOperation.value?.operation_id !== status.value.latest_operation_id
       ) {
         pollDue('operation', 2_000, () => loadOperation())
@@ -1142,13 +1236,19 @@ async function copyReturnTarget(): Promise<void> {
 }
 
 async function runAction(key: string, callback: () => Promise<unknown>): Promise<void> {
+  if (nativeOnly) return
+  const revision = quickContextRevision.value
+  const currentContext = () => !disposed && quickContextRevision.value === revision
   action.value = key
   try {
     const result = await callback()
+    if (!currentContext()) return
     if (isActionResponse(result)) {
-      ElMessage.success(result.message)
+      if (result.existing_stop_mode) ElMessage.warning(result.message)
+      else ElMessage.success(result.message)
       if (result.operation_id) {
         const operation = await getGroundOperation(result.operation_id)
+        if (!currentContext()) return
         applyOperation({
           active: ['PENDING', 'RUNNING'].includes(operation.operation_state) ? operation : null,
           terminal: ['COMPLETED', 'FAILED'].includes(operation.operation_state) ? operation : null,
@@ -1157,11 +1257,17 @@ async function runAction(key: string, callback: () => Promise<unknown>): Promise
     }
     await loadAll(true)
   }
-  catch (reason) { ElMessage.error(errorText(reason, t('ground.action_failed', '无人值守操作失败'))) }
-  finally { action.value = '' }
+  catch (reason) {
+    if (currentContext()) ElMessage.error(errorText(reason, t('ground.action_failed', '无人值守操作失败')))
+  }
+  finally { if (currentContext()) action.value = '' }
 }
 
 async function submitStop(archive: boolean): Promise<void> {
+  const revision = quickContextRevision.value
+  const siteId = status.value?.site_id
+  const runId = status.value?.active_run_id
+  if (!siteId || !runId) return
   const message = archive
     ? '将先正常停止并关闭全部活动文件，再创建正式归档。仅在 ZIP 生成和完整性校验成功后清理已归档 active 数据；归档失败时保留原始数据。'
     : t('ground.v2.stop_without_archive_note', '将停止新的调度和 UDP 接收，常驻心跳继续运行，清空内存队列并关闭原始文件，保存汇总但不执行归档。')
@@ -1170,7 +1276,13 @@ async function submitStop(archive: boolean): Promise<void> {
     confirmButtonText: archive ? '停止并归档' : '正常停止',
     cancelButtonText: '取消',
   })
-  await runAction(archive ? 'archive' : 'stop', archive ? stopAndArchiveGroundRun : stopGroundRun)
+  if (disposed) return
+  if (quickContextRevision.value !== revision || status.value?.site_id !== siteId || status.value?.active_run_id !== runId) {
+    ElMessage.warning('局点或运行已切换，未提交停止请求。')
+    return
+  }
+  const target = { expected_site_id: siteId, expected_run_id: runId }
+  await runAction(archive ? 'archive' : 'stop', () => archive ? stopAndArchiveGroundRun(target) : stopGroundRun(target))
 }
 
 async function showPingSeries(row: GroundPingTarget, notifyFailure = false): Promise<void> {
@@ -1454,6 +1566,7 @@ function currentSyslogDeleteFilters(): GroundSyslogDeleteFilters {
 }
 
 async function loadSyslog(silent = false): Promise<void> {
+  if (nativeOnly || getRuntimeConfig().integerPersistentReadOnly) return
   if (!syslogRunId.value) return
   if (!silent) syslogLoading.value = true
   const filters = currentSyslogDeleteFilters()
@@ -1731,12 +1844,26 @@ async function openDeepSession(sessionId: string): Promise<void> {
 }
 
 async function showArchive(row: GroundArchive): Promise<void> {
+  const request = ++archiveSelectionRequest
+  const revision = quickContextRevision.value
+  const current = () => !disposed && revision === quickContextRevision.value && request === archiveSelectionRequest
+  if (selectedArchive.value) {
+    archiveDialog.value = false
+    selectedArchive.value = null
+  }
+  archiveVerification.value = ''
   try {
-    selectedArchive.value = await getGroundArchiveDetail(row.archive_id)
+    const detail = await getGroundArchiveDetail(row.archive_id)
+    if (!current()) return
+    if (detail.archive.archive_id !== row.archive_id || detail.archive.site_id !== row.site_id) {
+      throw new Error('归档回执不属于所选归档')
+    }
+    selectedArchive.value = detail
     archiveDetailTab.value = 'overview'
     archiveDialog.value = true
+  } catch (reason) {
+    if (current()) ElMessage.error(errorText(reason, t('ground.archive_load_failed', '归档汇总读取失败')))
   }
-  catch (reason) { ElMessage.error(errorText(reason, t('ground.archive_load_failed', '归档汇总读取失败'))) }
 }
 
 async function removeArchive(row: GroundArchive): Promise<void> {
@@ -1812,12 +1939,29 @@ async function downloadArchiveZip(row: GroundArchive): Promise<void> {
 }
 
 async function verifyArchive(): Promise<void> {
-  if (!selectedArchive.value) return
+  const selection = selectedArchive.value?.archive
+  if (!selection || !archiveDialog.value || archiveVerification.value === 'checking') return
+  const request = archiveSelectionRequest
+  const revision = quickContextRevision.value
+  const current = () => !disposed && revision === quickContextRevision.value
+    && request === archiveSelectionRequest && archiveDialog.value
+  archiveVerification.value = 'checking'
   try {
-    selectedArchive.value = await verifyGroundArchive(selectedArchive.value.archive.archive_id)
+    const checked = await verifyGroundArchive(selection.archive_id)
+    if (!current()) return
+    if (checked.archive.archive_id !== selection.archive_id || checked.archive.site_id !== selection.site_id
+        || checked.validation.status !== 'READY') {
+      throw new Error('归档复核回执不属于所选归档或未确认完整性')
+    }
+    selectedArchive.value = checked
+    archiveVerification.value = ''
     ElMessage.success('归档完整性校验通过')
   } catch (reason) {
-    ElMessage.error(errorText(reason, '归档完整性校验失败'))
+    if (!current()) return
+    const detail = apiErrorDetail(reason)
+    const confirmedFailure = detail.status === 409 && detail.code === 'ARCHIVE_INTEGRITY_FAILED'
+    archiveVerification.value = confirmedFailure ? 'integrity-failed' : 'unconfirmed'
+    ElMessage.error(confirmedFailure ? '当前 ZIP 未通过完整性校验' : '本次未能确认归档完整性')
   }
 }
 
@@ -1926,6 +2070,7 @@ function handleVisibilityChange(): void {
 
 function resetPageStateForSiteContext(): void {
   quickContextRevision.value += 1
+  action.value = ''
   abortRequests()
   lastPollAt.clear()
   dismissedTerminalOperationIds.clear()
@@ -1985,6 +2130,8 @@ function resetPageStateForSiteContext(): void {
   localIpv4Addresses.value = []
   sourceRecommendation.value = null
   udpPortCheck.value = null
+  archiveDialog.value = false
+  archiveVerification.value = ''
   selectedArchive.value = null
   selectedTrain.value = null
   deepWindowOpen.value = false
@@ -2183,6 +2330,16 @@ function restoreDeepPingDefault(): void {
   if (preset) applyDeepPingPreset(preset.key)
 }
 
+if (nativeOnly) {
+  // Reuse the mature page context's typed state and props, not its legacy
+  // request lifecycle. Native child pages own their independently approved
+  // API scope. Visibility/KeepAlive only controls native page activation.
+  const updateNativeVisibility = () => { pageVisible.value = !document.hidden }
+  onMounted(() => document.addEventListener('visibilitychange', updateNativeVisibility))
+  onActivated(() => { pageActivated.value = true; updateNativeVisibility() })
+  onDeactivated(() => { pageActivated.value = false })
+  onBeforeUnmount(() => document.removeEventListener('visibilitychange', updateNativeVisibility))
+} else {
 onMounted(() => {
   document.addEventListener('visibilitychange', handleVisibilityChange)
   window.addEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
@@ -2269,6 +2426,7 @@ onBeforeUnmount(() => {
     positionTimingFrame = undefined
   }
 })
+}
 return {
 computed,
 onActivated,
@@ -2465,6 +2623,7 @@ selectedArchive,
 archiveDetailTab,
 selectedTrain,
 archiveDialog,
+archiveVerification,
 trainDialog,
 openingSessionId,
 trainFilter,
@@ -2495,6 +2654,7 @@ running,
 monitoringRunning,
 operationActive,
 visibleOperation,
+visibleScheduledArchiveIncident,
 selectedRun,
 historicalRun,
 runHistoryDeleteBlocked,
@@ -2636,7 +2796,7 @@ restoreDeepPingDefault
 
 type GroundContext = ReturnType<typeof createGroundContext>
 const groundContextKey: InjectionKey<GroundContext> = Symbol('ground-unattended')
-export function provideGroundContext(mode: 'live' | 'replay' = 'live') {
+export function provideGroundContext(mode: 'live' | 'replay' | 'native' = 'live') {
   const context = createGroundContext(mode)
   provide(groundContextKey, context)
   return context

@@ -1,0 +1,2823 @@
+{
+  "stage": "E17",
+  "base_commit": "bca4e94409004e68c7a7d91db6d5794005a54072",
+  "frozen_parser_commit": "b8ae8de960804b4803470a5e04c9ada31eda036c",
+  "frozen_parser_sha256": "058d6cd458298b6c245db88031ddd9061a6b79823a52e6c6ee20db986b885048",
+  "decision": "V2_PYTHON_DEFAULT_UNCHANGED",
+  "test_boundary": "Linux cloud shared CPU, exact real backend HTTP routes and registered Worker, synthetic fixture process delivery; no Windows, live device, production databases, production subprocess or cold disk claim",
+  "environment": {
+    "os": "Debian 13 x86_64",
+    "cpu": "AMD EPYC 9V45",
+    "cpu_affinity": "0-8 (9 logical CPUs)",
+    "shared_host": true,
+    "tmp_filesystem": "ext4",
+    "python": "3.13.5",
+    "sqlite": "3.46.1",
+    "timezone": "UTC",
+    "profile_one_minute_load": {
+      "current": 1.41,
+      "archive-python": 1.87,
+      "archive-rust": 1.89
+    },
+    "unprofiled_per_run_background_load": "not separately captured"
+  },
+  "shared_correctness": {
+    "input_sha256": "cffb5749eb0f8dbb526a2f293b3336bcb93f528b79d49d5b0d370a281213ea72",
+    "zip_bytes": 518198,
+    "members": [
+      {
+        "expanded_bytes": 485413,
+        "expanded_sha256": "b3c835b3f3e621e204de6a241aec325be87b3056db77f98fad501975d6d15c2a",
+        "input_lines": 5297,
+        "name": "01CTmeshlog.log",
+        "raw_bytes": 485413,
+        "raw_sha256": "b3c835b3f3e621e204de6a241aec325be87b3056db77f98fad501975d6d15c2a",
+        "snapshots": 2500
+      },
+      {
+        "expanded_bytes": 485125,
+        "expanded_sha256": "486666c70ce9303ae1367eb7776532bd340a407cdaf429b60a3d402793b8b776",
+        "input_lines": 5297,
+        "name": "01CWmeshlog.log.gz",
+        "raw_bytes": 32545,
+        "raw_sha256": "e8ae8934fb70d74dc1751658652fb1fc8c6c4841debd16cda4d0a2eb281690a4",
+        "snapshots": 2500
+      }
+    ],
+    "full_http_reads": 21,
+    "all_response_bytes": 3262555,
+    "worker_counts": {
+      "duplicate_count": 0,
+      "imported_count": 2,
+      "issue_count": 186,
+      "member_count": 2,
+      "parsed_record_count": 5366,
+      "parsed_source_count": 2,
+      "raw_archived_count": 2
+    },
+    "all_http_and_worker_fields_sha256": "9185bfc267c64a44b7c2001896afcb5dcd904d3816fb502274745abb17411a7b",
+    "complete_business_receipt_sha256": "6aad6a51d67a9be9ee2a5306b01b9c5dffc700f1dc98c1ee132de5087be3e23e",
+    "raw_sha_by_profile": {
+      "01-MR-CT": "b3c835b3f3e621e204de6a241aec325be87b3056db77f98fad501975d6d15c2a",
+      "01-MR-CW": "e8ae8934fb70d74dc1751658652fb1fc8c6c4841debd16cda4d0a2eb281690a4"
+    }
+  },
+  "strict_full_receipt_physical_differences": "parsed_db_size observed size and mesh_session_index source_revision tied to path / detail mtime / physical size are retained separately. No HTTP fields dropped. Entire database-file byte checksum is not a comparison.",
+  "logical_sqlite_tables": {
+    "01-MR-CT/mesh.sqlite": {
+      "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+      "table_rows_and_business_hash": {
+        "active_points": [
+          0,
+          "777442678b4794ab155724b60a1b2cc9f0a63394b758f38a8116ac3a98a02ec0"
+        ],
+        "active_segments": [
+          0,
+          "71dfa8b8c1304c7eb1ac7ca9b5f72a323f089f79ea49f307d03838f229e1a99b"
+        ],
+        "diagnosis_events": [
+          0,
+          "78d43ef41c7cd4eb9b820926446178933c627a5d8f21885710ab2e7f7f8344dd"
+        ],
+        "mesh_links": [
+          0,
+          "1f0f51d3100ab93b3d0a6bf2431bf6d6608c95f5c0b0689668a18cc794ccc675"
+        ],
+        "mesh_peer_mapping": [
+          0,
+          "7b6cb58ddd437047a805711acd4ad69f24083a73379e1cb6ebfdd318653db68f"
+        ],
+        "mesh_peer_resolve_cache": [
+          0,
+          "a1ab900965b019884a3a157d9ae11e2280561ff8d13805c0ac7a8de577a1add6"
+        ],
+        "mesh_sessions": [
+          0,
+          "139279b0a1ec404e00a3f92e8d83252c4f03697fcb1049f77d72810511bc0ae2"
+        ],
+        "meta": [
+          9,
+          "3c725e1901996ca91f3fc77b15c3839651d7c7753f39afecd0bd4141f42cfaff"
+        ],
+        "parse_issues": [
+          0,
+          "b8c023168ba9bf028cef27654365f11d3f0377052c1a793ac9bc3a40612792ac"
+        ],
+        "rssi_stats": [
+          0,
+          "4b038f0a99c771e447a7a44b7b3da073382b63dd203a8860907e11da9f1eaa05"
+        ],
+        "samples": [
+          0,
+          "2ffab2f28ebe9537e0cc82dd3acfb7785d17338377bff0659b9bd24ce2f849ff"
+        ],
+        "schema_meta": [
+          2,
+          "9658c2e173de5cb96646b91013fcfee74bde0297704d3c30c0c8c549a26ad0cb"
+        ],
+        "source_files": [
+          1,
+          "7d528b151216e8ee82eb22837067b3be9b9ef440253bc7c2b27184eb56ed40f0"
+        ],
+        "switch_events": [
+          0,
+          "398758f7cc22769e639f9b2a9b847db1f4677e2ef9cca928201b3d3c3622699a"
+        ]
+      }
+    },
+    "01-MR-CT/parsed/01CTmeshlog.mesh.sqlite": {
+      "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+      "table_rows_and_business_hash": {
+        "active_points": [
+          2432,
+          "f0b8b4f7521980454dc108c4dff3fd391bcf122dc6e9fad52bba3e4163034082"
+        ],
+        "active_segments": [
+          1250,
+          "bcad74202f0a5c0f4544ad39d9a2527293dab5e6b1136f6cf689bc46277338fd"
+        ],
+        "diagnosis_events": [
+          1273,
+          "4ec69d262fd4bca5a042630f7aa73f74cf6b9cc65ff6c808474bd848a6ccd410"
+        ],
+        "mesh_links": [
+          2653,
+          "41ba6b28fa50e2226684b6cac3a7258879062f45a42df6a9bc96f93be73d71bb"
+        ],
+        "mesh_peer_mapping": [
+          40,
+          "79f6f211d6d82d832538fec020d8e7c83117e4b46199539d3c4a042f8836de50"
+        ],
+        "mesh_peer_resolve_cache": [
+          40,
+          "e167cd853fb279eb51780de836ca30ca3e94f854903323d27eae9faedd51bdbb"
+        ],
+        "mesh_sessions": [
+          2653,
+          "86ace1082f4baeabc2c3a03a9b7a17c09f9b56665428e138c0db28018c540f73"
+        ],
+        "meta": [
+          9,
+          "e095b9fc5e91cbf21c0de441cd3847f0b88bf9544d5c935453a6ef76626d7131"
+        ],
+        "parse_issues": [
+          93,
+          "be4efe3e7fe768d43c8e0176abc70b3dbf2b9a0e1a40661d78227908fe65cfbc"
+        ],
+        "rssi_stats": [
+          35,
+          "422f9880adf931812323e8fe3906c467c1c41a9c85a7c203c2643eafb82f761d"
+        ],
+        "samples": [
+          2432,
+          "38cd1492278c0716485b8b84b36556037852f2e2df7db9a7ae9988ae3d6b49d8"
+        ],
+        "schema_meta": [
+          2,
+          "9658c2e173de5cb96646b91013fcfee74bde0297704d3c30c0c8c549a26ad0cb"
+        ],
+        "source_files": [
+          1,
+          "0e01849434a8b8c07cb804a8f86cb847afe3d8a92ec22deccb0f4ff4423cc23d"
+        ],
+        "switch_events": [
+          1248,
+          "f4e7bff1256cad8b7819b7429792466c260675338656230569656004292cd200"
+        ]
+      }
+    },
+    "01-MR-CW/mesh.sqlite": {
+      "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+      "table_rows_and_business_hash": {
+        "active_points": [
+          0,
+          "777442678b4794ab155724b60a1b2cc9f0a63394b758f38a8116ac3a98a02ec0"
+        ],
+        "active_segments": [
+          0,
+          "71dfa8b8c1304c7eb1ac7ca9b5f72a323f089f79ea49f307d03838f229e1a99b"
+        ],
+        "diagnosis_events": [
+          0,
+          "78d43ef41c7cd4eb9b820926446178933c627a5d8f21885710ab2e7f7f8344dd"
+        ],
+        "mesh_links": [
+          0,
+          "1f0f51d3100ab93b3d0a6bf2431bf6d6608c95f5c0b0689668a18cc794ccc675"
+        ],
+        "mesh_peer_mapping": [
+          0,
+          "7b6cb58ddd437047a805711acd4ad69f24083a73379e1cb6ebfdd318653db68f"
+        ],
+        "mesh_peer_resolve_cache": [
+          0,
+          "a1ab900965b019884a3a157d9ae11e2280561ff8d13805c0ac7a8de577a1add6"
+        ],
+        "mesh_sessions": [
+          0,
+          "139279b0a1ec404e00a3f92e8d83252c4f03697fcb1049f77d72810511bc0ae2"
+        ],
+        "meta": [
+          9,
+          "3c725e1901996ca91f3fc77b15c3839651d7c7753f39afecd0bd4141f42cfaff"
+        ],
+        "parse_issues": [
+          0,
+          "b8c023168ba9bf028cef27654365f11d3f0377052c1a793ac9bc3a40612792ac"
+        ],
+        "rssi_stats": [
+          0,
+          "4b038f0a99c771e447a7a44b7b3da073382b63dd203a8860907e11da9f1eaa05"
+        ],
+        "samples": [
+          0,
+          "2ffab2f28ebe9537e0cc82dd3acfb7785d17338377bff0659b9bd24ce2f849ff"
+        ],
+        "schema_meta": [
+          2,
+          "9658c2e173de5cb96646b91013fcfee74bde0297704d3c30c0c8c549a26ad0cb"
+        ],
+        "source_files": [
+          1,
+          "860100e3e40f9f45c832c9277c964ace463121b4e1ee7fac40876d4f92a56032"
+        ],
+        "switch_events": [
+          0,
+          "398758f7cc22769e639f9b2a9b847db1f4677e2ef9cca928201b3d3c3622699a"
+        ]
+      }
+    },
+    "01-MR-CW/parsed/01CWmeshlog.mesh.sqlite": {
+      "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+      "table_rows_and_business_hash": {
+        "active_points": [
+          2432,
+          "be5ad745aa5b1687b21deae3f86674711361c9009c0ac687f9f1f86be7225c33"
+        ],
+        "active_segments": [
+          1250,
+          "24bd48733cd9e62a1465e5d85e32f59cc46b1f852a0dcf0378f272c0c1310530"
+        ],
+        "diagnosis_events": [
+          1273,
+          "44b491f565668cf73a701981ca71b7554a49755e1773bed7bf8da96e584e15ee"
+        ],
+        "mesh_links": [
+          2653,
+          "f5b35eb0680f335cb09d72d640862bc4544a8bd985814a9d48d0887a5db17931"
+        ],
+        "mesh_peer_mapping": [
+          40,
+          "3a8216cb08ca366ff48b3a8f2769f715bc1e5e1fc4ab3f72d4c2fde7d0079427"
+        ],
+        "mesh_peer_resolve_cache": [
+          40,
+          "5d41a1bab9510ff454380509fbf6822dc529c23dbebe385dbdce5f1c005d2935"
+        ],
+        "mesh_sessions": [
+          2653,
+          "ec169743aade0a323b1d50314478e67d0f72f2ad9e4acf1f3d956aef9f9c74db"
+        ],
+        "meta": [
+          9,
+          "e095b9fc5e91cbf21c0de441cd3847f0b88bf9544d5c935453a6ef76626d7131"
+        ],
+        "parse_issues": [
+          93,
+          "0248e8ac075d3827f0e9b503b133003f4d7d1ab257172cf1fff51feb6b51d9c7"
+        ],
+        "rssi_stats": [
+          35,
+          "08f1e13a99b6c2a3ee8e953b5c285fd6cced8f9b4926ef62c1380c8f4ece0503"
+        ],
+        "samples": [
+          2432,
+          "16a9df2619f885e765a753897c3d2b4667b6a8e3f52aae313d0a971e69d9ea33"
+        ],
+        "schema_meta": [
+          2,
+          "9658c2e173de5cb96646b91013fcfee74bde0297704d3c30c0c8c549a26ad0cb"
+        ],
+        "source_files": [
+          1,
+          "422de06262f0cfd516771cee711ac93fb0691139bcf91b696f4aaf6d2a2a1fa5"
+        ],
+        "switch_events": [
+          1248,
+          "f1f1e03f21d4992bcc62ef4886d7c2cb337a8dea52563c059481f7ad7a525bea"
+        ]
+      }
+    },
+    "catalog.sqlite": {
+      "schema_sha256": "91a253e07443eac739f63836567fb72875a48bff28c765b75cdb513e7772e477",
+      "table_rows_and_business_hash": {
+        "mesh_catalog_index_state": [
+          1,
+          "7d3669d9bc2fd1a10a6e7f7945d8b0ddb1a01fd6cfebd68cfa5ecb7422574c4c"
+        ],
+        "mesh_session_index": [
+          2,
+          "4483b305af242a24e176db2087243006acff371240b2d4d143dbded4806d310b"
+        ],
+        "mesh_source_fingerprints": [
+          2,
+          "2830eda96cc9293d65c90a3d3f0594262a509bd878a0a2e0c6e0033b73a8a05f"
+        ],
+        "mesh_source_lifecycle": [
+          0,
+          "d26cb8593753ba139aebb6a2513a2f1373a1b6302b362b86d15cb8f7db872a22"
+        ],
+        "mesh_source_lifecycle_events": [
+          0,
+          "90f53ab3d8c199bec4237136bc3d9ce79f5e18876a4ac7b043b84eee0acebad0"
+        ],
+        "mr_profiles": [
+          2,
+          "33f350cfb0a2e062bc970f80eb5b538a9b6be947c530e1658b36dc686ea65467"
+        ],
+        "schema_meta": [
+          1,
+          "ea36ff1483d35f6b93a7393c462219e074d1a0e1a1c2aa71d9a6172bdd961730"
+        ]
+      }
+    }
+  },
+  "sequential_orders": [
+    [
+      "current",
+      "archive-python",
+      "archive-rust"
+    ],
+    [
+      "archive-python",
+      "archive-rust",
+      "current"
+    ],
+    [
+      "archive-rust",
+      "current",
+      "archive-python"
+    ],
+    [
+      "current",
+      "archive-rust",
+      "archive-python"
+    ]
+  ],
+  "unprofiled_samples": [
+    {
+      "arm": "current",
+      "profiled": false,
+      "e2e": {
+        "cpu_ms": 4356.406,
+        "wall_ms": 4554.804
+      },
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 69.546,
+          "wall_ms": 84.873
+        },
+        "http_preview": {
+          "cpu_ms": 683.048,
+          "wall_ms": 693.276
+        },
+        "http_query_all": {
+          "cpu_ms": 1117.406,
+          "wall_ms": 1135.251
+        },
+        "record_worker_completion": {
+          "cpu_ms": 5.862,
+          "wall_ms": 8.342
+        },
+        "worker": {
+          "cpu_ms": 2480.479,
+          "wall_ms": 2632.945
+        }
+      },
+      "peak_process_rss_kib_includes_imports_and_setup": 296036,
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 8269824,
+        "rchar": 217837518,
+        "read_bytes": 0,
+        "syscr": 51510,
+        "syscw": 28975,
+        "wchar": 72683682,
+        "write_bytes": 75718656
+      },
+      "io_setup_delta_kernel": {
+        "cancelled_write_bytes": 483328,
+        "rchar": 4868936,
+        "read_bytes": 0,
+        "syscr": 1363,
+        "syscw": 3202,
+        "wchar": 7659080,
+        "write_bytes": 8343552
+      },
+      "complete_receipt_sha256": "4c5aee3295aa97e4c62a83e5a0b35e361be29c2411f7c80ab8b7962da8222fd5",
+      "native_abi": null,
+      "native_sha256": null,
+      "native_calls": {
+        "attempts": 0,
+        "fallback": 0,
+        "hit": 0
+      },
+      "stages": {},
+      "trace_counts": {},
+      "observed_physical_sqlite": {
+        "01-MR-CT/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6103040
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "6ac6c117cd05733d91ddda817ebc82caa88266f2bc7d94cc49e3d8414c137e3b"
+          }
+        },
+        "01-MR-CT/parsed/01CTmeshlog.mesh.sqlite": {
+          "file_bytes": 6103040,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "e3ed44765d700df323765cdbc78aa09bf37165095e8af8dff68856ee82a32657"
+          }
+        },
+        "01-MR-CW/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6098944
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "510b9df846ac9defefc3824291119c03ecc40d66b7697afa8a7fbe5b77f282f0"
+          }
+        },
+        "01-MR-CW/parsed/01CWmeshlog.mesh.sqlite": {
+          "file_bytes": 6098944,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "27ca1d475ca0d38a189d7c8dd30592fe3f24defe3b8126ec1a7f93c4ab131596"
+          }
+        },
+        "catalog.sqlite": {
+          "file_bytes": 102400,
+          "schema_sha256": "91a253e07443eac739f63836567fb72875a48bff28c765b75cdb513e7772e477",
+          "physical_fields_by_table": {
+            "mesh_session_index": [
+              "351f5b726dfafe86f55cc64bf23a2dd0769e3440af41f4870a5ef39a0252c0ff",
+              "0783850499d4be4c193f8a70445a8f4913f1def0a7c8a119964839ad4fc7e5a0"
+            ]
+          },
+          "raw_table_hashes": {
+            "mesh_session_index": "c2bd8df8d4165f3a9865383b863b59bd896d05683a22065a7a48dc0b166fec41"
+          }
+        }
+      }
+    },
+    {
+      "arm": "archive-python",
+      "profiled": false,
+      "e2e": {
+        "cpu_ms": 4158.528,
+        "wall_ms": 4387.102
+      },
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 65.859,
+          "wall_ms": 95.718
+        },
+        "http_preview": {
+          "cpu_ms": 596.261,
+          "wall_ms": 596.986
+        },
+        "http_query_all": {
+          "cpu_ms": 1223.016,
+          "wall_ms": 1258.858
+        },
+        "record_worker_completion": {
+          "cpu_ms": 6.512,
+          "wall_ms": 10.062
+        },
+        "worker": {
+          "cpu_ms": 2266.821,
+          "wall_ms": 2425.37
+        }
+      },
+      "peak_process_rss_kib_includes_imports_and_setup": 297292,
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 8237056,
+        "rchar": 217886670,
+        "read_bytes": 0,
+        "syscr": 51522,
+        "syscw": 28979,
+        "wchar": 72728761,
+        "write_bytes": 75735040
+      },
+      "io_setup_delta_kernel": {
+        "cancelled_write_bytes": 454656,
+        "rchar": 4901252,
+        "read_bytes": 0,
+        "syscr": 1367,
+        "syscw": 3194,
+        "wchar": 7659072,
+        "write_bytes": 8314880
+      },
+      "complete_receipt_sha256": "c19f0aa6400046d97d4c47f837cb10b18c5b5d24ad6dd8fde00f1f7f849e2eb9",
+      "native_abi": null,
+      "native_sha256": null,
+      "native_calls": {
+        "attempts": 0,
+        "fallback": 0,
+        "hit": 0
+      },
+      "stages": {},
+      "trace_counts": {},
+      "observed_physical_sqlite": {
+        "01-MR-CT/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6103040
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "6ac6c117cd05733d91ddda817ebc82caa88266f2bc7d94cc49e3d8414c137e3b"
+          }
+        },
+        "01-MR-CT/parsed/01CTmeshlog.mesh.sqlite": {
+          "file_bytes": 6103040,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "e3ed44765d700df323765cdbc78aa09bf37165095e8af8dff68856ee82a32657"
+          }
+        },
+        "01-MR-CW/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6098944
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "510b9df846ac9defefc3824291119c03ecc40d66b7697afa8a7fbe5b77f282f0"
+          }
+        },
+        "01-MR-CW/parsed/01CWmeshlog.mesh.sqlite": {
+          "file_bytes": 6098944,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "27ca1d475ca0d38a189d7c8dd30592fe3f24defe3b8126ec1a7f93c4ab131596"
+          }
+        },
+        "catalog.sqlite": {
+          "file_bytes": 102400,
+          "schema_sha256": "91a253e07443eac739f63836567fb72875a48bff28c765b75cdb513e7772e477",
+          "physical_fields_by_table": {
+            "mesh_session_index": [
+              "2727d985584135613ff9d0915497febd7cab61c335ca33ef864a9a98e724ac14",
+              "7393c3a65199fab1cbc69c459417d22f5eef57518c67f3571c39bb4bc5aebdd4"
+            ]
+          },
+          "raw_table_hashes": {
+            "mesh_session_index": "1c20bebd10b2f19d7d7d1368a88d92a6d8ec9c407e5d80176fce2ffea38b1d0f"
+          }
+        }
+      }
+    },
+    {
+      "arm": "archive-rust",
+      "profiled": false,
+      "e2e": {
+        "cpu_ms": 4247.433,
+        "wall_ms": 4445.263
+      },
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 68.153,
+          "wall_ms": 87.525
+        },
+        "http_preview": {
+          "cpu_ms": 630.94,
+          "wall_ms": 631.158
+        },
+        "http_query_all": {
+          "cpu_ms": 1227.787,
+          "wall_ms": 1241.503
+        },
+        "record_worker_completion": {
+          "cpu_ms": 8.684,
+          "wall_ms": 14.565
+        },
+        "worker": {
+          "cpu_ms": 2311.811,
+          "wall_ms": 2470.412
+        }
+      },
+      "peak_process_rss_kib_includes_imports_and_setup": 300504,
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 8237056,
+        "rchar": 217886676,
+        "read_bytes": 0,
+        "syscr": 51522,
+        "syscw": 28979,
+        "wchar": 72728761,
+        "write_bytes": 75735040
+      },
+      "io_setup_delta_kernel": {
+        "cancelled_write_bytes": 454656,
+        "rchar": 5488609,
+        "read_bytes": 0,
+        "syscr": 1371,
+        "syscw": 3194,
+        "wchar": 7659072,
+        "write_bytes": 8314880
+      },
+      "complete_receipt_sha256": "11fe8454e08347bc81a7367d5049a329903d04281cad8066b3323a1fcc95f11c",
+      "native_abi": 1,
+      "native_sha256": "a53eca222fb806ed7a197053a5b86dd4b819259234140ca351d329ac6611b92b",
+      "native_calls": {
+        "attempts": 0,
+        "fallback": 0,
+        "hit": 0
+      },
+      "stages": {},
+      "trace_counts": {},
+      "observed_physical_sqlite": {
+        "01-MR-CT/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6103040
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "6ac6c117cd05733d91ddda817ebc82caa88266f2bc7d94cc49e3d8414c137e3b"
+          }
+        },
+        "01-MR-CT/parsed/01CTmeshlog.mesh.sqlite": {
+          "file_bytes": 6103040,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "e3ed44765d700df323765cdbc78aa09bf37165095e8af8dff68856ee82a32657"
+          }
+        },
+        "01-MR-CW/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6098944
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "510b9df846ac9defefc3824291119c03ecc40d66b7697afa8a7fbe5b77f282f0"
+          }
+        },
+        "01-MR-CW/parsed/01CWmeshlog.mesh.sqlite": {
+          "file_bytes": 6098944,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "27ca1d475ca0d38a189d7c8dd30592fe3f24defe3b8126ec1a7f93c4ab131596"
+          }
+        },
+        "catalog.sqlite": {
+          "file_bytes": 102400,
+          "schema_sha256": "91a253e07443eac739f63836567fb72875a48bff28c765b75cdb513e7772e477",
+          "physical_fields_by_table": {
+            "mesh_session_index": [
+              "5c4905f2f75d7b7ba4fc78bfbe0eda6f97636b297e7899bdcf87a4889a5f2a89",
+              "a9d9e59084c80c4105308e072a29f82c8ac2bbf93972c8ee18a636872c5cbe5d"
+            ]
+          },
+          "raw_table_hashes": {
+            "mesh_session_index": "2ab791fae948a25a92e5064c3df33d9b4177b113732a517e4846095317c71389"
+          }
+        }
+      }
+    },
+    {
+      "arm": "archive-python",
+      "profiled": false,
+      "e2e": {
+        "cpu_ms": 4720.036,
+        "wall_ms": 4896.014
+      },
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 100.047,
+          "wall_ms": 117.298
+        },
+        "http_preview": {
+          "cpu_ms": 664.65,
+          "wall_ms": 665.829
+        },
+        "http_query_all": {
+          "cpu_ms": 1348.792,
+          "wall_ms": 1367.756
+        },
+        "record_worker_completion": {
+          "cpu_ms": 5.365,
+          "wall_ms": 8.205
+        },
+        "worker": {
+          "cpu_ms": 2601.122,
+          "wall_ms": 2736.819
+        }
+      },
+      "peak_process_rss_kib_includes_imports_and_setup": 300256,
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 8237056,
+        "rchar": 217886670,
+        "read_bytes": 0,
+        "syscr": 51522,
+        "syscw": 28979,
+        "wchar": 72728761,
+        "write_bytes": 75735040
+      },
+      "io_setup_delta_kernel": {
+        "cancelled_write_bytes": 454656,
+        "rchar": 4901252,
+        "read_bytes": 0,
+        "syscr": 1367,
+        "syscw": 3194,
+        "wchar": 7659072,
+        "write_bytes": 8314880
+      },
+      "complete_receipt_sha256": "b6c2d067c0c62b85d99e7e11d1037a3378d097c4e6070f06350e280c2aa3c26b",
+      "native_abi": null,
+      "native_sha256": null,
+      "native_calls": {
+        "attempts": 0,
+        "fallback": 0,
+        "hit": 0
+      },
+      "stages": {},
+      "trace_counts": {},
+      "observed_physical_sqlite": {
+        "01-MR-CT/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6103040
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "6ac6c117cd05733d91ddda817ebc82caa88266f2bc7d94cc49e3d8414c137e3b"
+          }
+        },
+        "01-MR-CT/parsed/01CTmeshlog.mesh.sqlite": {
+          "file_bytes": 6103040,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "e3ed44765d700df323765cdbc78aa09bf37165095e8af8dff68856ee82a32657"
+          }
+        },
+        "01-MR-CW/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6098944
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "510b9df846ac9defefc3824291119c03ecc40d66b7697afa8a7fbe5b77f282f0"
+          }
+        },
+        "01-MR-CW/parsed/01CWmeshlog.mesh.sqlite": {
+          "file_bytes": 6098944,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "27ca1d475ca0d38a189d7c8dd30592fe3f24defe3b8126ec1a7f93c4ab131596"
+          }
+        },
+        "catalog.sqlite": {
+          "file_bytes": 102400,
+          "schema_sha256": "91a253e07443eac739f63836567fb72875a48bff28c765b75cdb513e7772e477",
+          "physical_fields_by_table": {
+            "mesh_session_index": [
+              "69b04668ded85f63f5265c5a9b3022375469b8a9c5fe1b782725d2b62a5c2ef5",
+              "5ac554012519d601a63ecfbb839736cb66e992ff68eb9114cd278837e47cdeb2"
+            ]
+          },
+          "raw_table_hashes": {
+            "mesh_session_index": "46c8b33f70c729f9c967f382f8fb1df5c6b728d4637c774dbd613156b020e899"
+          }
+        }
+      }
+    },
+    {
+      "arm": "archive-rust",
+      "profiled": false,
+      "e2e": {
+        "cpu_ms": 4303.372,
+        "wall_ms": 4482.597
+      },
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 66.732,
+          "wall_ms": 72.005
+        },
+        "http_preview": {
+          "cpu_ms": 702.826,
+          "wall_ms": 702.856
+        },
+        "http_query_all": {
+          "cpu_ms": 1244.29,
+          "wall_ms": 1274.991
+        },
+        "record_worker_completion": {
+          "cpu_ms": 6.862,
+          "wall_ms": 11.74
+        },
+        "worker": {
+          "cpu_ms": 2282.583,
+          "wall_ms": 2420.878
+        }
+      },
+      "peak_process_rss_kib_includes_imports_and_setup": 300024,
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 8409088,
+        "rchar": 217837518,
+        "read_bytes": 0,
+        "syscr": 51510,
+        "syscw": 29015,
+        "wchar": 72683721,
+        "write_bytes": 75857920
+      },
+      "io_setup_delta_kernel": {
+        "cancelled_write_bytes": 454656,
+        "rchar": 5490100,
+        "read_bytes": 0,
+        "syscr": 1373,
+        "syscw": 3194,
+        "wchar": 7659072,
+        "write_bytes": 8314880
+      },
+      "complete_receipt_sha256": "0e2d3f955ebce0609824e510138166d43ce348568bd575f573ce03a939121a70",
+      "native_abi": 1,
+      "native_sha256": "a53eca222fb806ed7a197053a5b86dd4b819259234140ca351d329ac6611b92b",
+      "native_calls": {
+        "attempts": 0,
+        "fallback": 0,
+        "hit": 0
+      },
+      "stages": {},
+      "trace_counts": {},
+      "observed_physical_sqlite": {
+        "01-MR-CT/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6103040
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "6ac6c117cd05733d91ddda817ebc82caa88266f2bc7d94cc49e3d8414c137e3b"
+          }
+        },
+        "01-MR-CT/parsed/01CTmeshlog.mesh.sqlite": {
+          "file_bytes": 6103040,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "e3ed44765d700df323765cdbc78aa09bf37165095e8af8dff68856ee82a32657"
+          }
+        },
+        "01-MR-CW/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6098944
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "510b9df846ac9defefc3824291119c03ecc40d66b7697afa8a7fbe5b77f282f0"
+          }
+        },
+        "01-MR-CW/parsed/01CWmeshlog.mesh.sqlite": {
+          "file_bytes": 6098944,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "27ca1d475ca0d38a189d7c8dd30592fe3f24defe3b8126ec1a7f93c4ab131596"
+          }
+        },
+        "catalog.sqlite": {
+          "file_bytes": 102400,
+          "schema_sha256": "91a253e07443eac739f63836567fb72875a48bff28c765b75cdb513e7772e477",
+          "physical_fields_by_table": {
+            "mesh_session_index": [
+              "f4e0857f73e51238edec3fe99227a32827b72e3aacf8763b20763d924ca676e8",
+              "4388abe255b5ebd59b2ff671e6d4eb17cb561e65ca382ee370251d8b608ae5a0"
+            ]
+          },
+          "raw_table_hashes": {
+            "mesh_session_index": "8ee58e25d05e3cb32464b81453582cd6d8c17088ac976af94e92152a182e597d"
+          }
+        }
+      }
+    },
+    {
+      "arm": "current",
+      "profiled": false,
+      "e2e": {
+        "cpu_ms": 4617.962,
+        "wall_ms": 4810.633
+      },
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 80.002,
+          "wall_ms": 111.843
+        },
+        "http_preview": {
+          "cpu_ms": 738.257,
+          "wall_ms": 739.731
+        },
+        "http_query_all": {
+          "cpu_ms": 1177.07,
+          "wall_ms": 1194.378
+        },
+        "record_worker_completion": {
+          "cpu_ms": 5.129,
+          "wall_ms": 7.956
+        },
+        "worker": {
+          "cpu_ms": 2617.449,
+          "wall_ms": 2756.617
+        }
+      },
+      "peak_process_rss_kib_includes_imports_and_setup": 301220,
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 8269824,
+        "rchar": 217837523,
+        "read_bytes": 4096,
+        "syscr": 51510,
+        "syscw": 28975,
+        "wchar": 72683694,
+        "write_bytes": 75718656
+      },
+      "io_setup_delta_kernel": {
+        "cancelled_write_bytes": 483328,
+        "rchar": 4868941,
+        "read_bytes": 0,
+        "syscr": 1363,
+        "syscw": 3202,
+        "wchar": 7659080,
+        "write_bytes": 8343552
+      },
+      "complete_receipt_sha256": "7ad33c4620489618e83595723cfd61d4c5a4eab1d35cb76c8fe573475bc466fa",
+      "native_abi": null,
+      "native_sha256": null,
+      "native_calls": {
+        "attempts": 0,
+        "fallback": 0,
+        "hit": 0
+      },
+      "stages": {},
+      "trace_counts": {},
+      "observed_physical_sqlite": {
+        "01-MR-CT/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6103040
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "6ac6c117cd05733d91ddda817ebc82caa88266f2bc7d94cc49e3d8414c137e3b"
+          }
+        },
+        "01-MR-CT/parsed/01CTmeshlog.mesh.sqlite": {
+          "file_bytes": 6103040,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "e3ed44765d700df323765cdbc78aa09bf37165095e8af8dff68856ee82a32657"
+          }
+        },
+        "01-MR-CW/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6098944
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "510b9df846ac9defefc3824291119c03ecc40d66b7697afa8a7fbe5b77f282f0"
+          }
+        },
+        "01-MR-CW/parsed/01CWmeshlog.mesh.sqlite": {
+          "file_bytes": 6098944,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "27ca1d475ca0d38a189d7c8dd30592fe3f24defe3b8126ec1a7f93c4ab131596"
+          }
+        },
+        "catalog.sqlite": {
+          "file_bytes": 102400,
+          "schema_sha256": "91a253e07443eac739f63836567fb72875a48bff28c765b75cdb513e7772e477",
+          "physical_fields_by_table": {
+            "mesh_session_index": [
+              "f387ff71c93539561bae07a8b953e2e35bb2a98b9777daaf8c7592b910ce8f47",
+              "b4dcaef94d3a1afb4b67a2cb9ff8472327605c6b2d2a6581abc073de5d9fa54b"
+            ]
+          },
+          "raw_table_hashes": {
+            "mesh_session_index": "24b1803ef2ef8ecf60fb9bd3e758a3c8f3b1885e20ca8f03bc78ac9a9282d9b8"
+          }
+        }
+      }
+    },
+    {
+      "arm": "archive-rust",
+      "profiled": false,
+      "e2e": {
+        "cpu_ms": 4070.239,
+        "wall_ms": 4424.956
+      },
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 95.034,
+          "wall_ms": 103.078
+        },
+        "http_preview": {
+          "cpu_ms": 609.101,
+          "wall_ms": 609.32
+        },
+        "http_query_all": {
+          "cpu_ms": 1263.212,
+          "wall_ms": 1296.993
+        },
+        "record_worker_completion": {
+          "cpu_ms": 4.44,
+          "wall_ms": 8.8
+        },
+        "worker": {
+          "cpu_ms": 2098.404,
+          "wall_ms": 2406.682
+        }
+      },
+      "peak_process_rss_kib_includes_imports_and_setup": 300760,
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 8409088,
+        "rchar": 217837523,
+        "read_bytes": 0,
+        "syscr": 51510,
+        "syscw": 29015,
+        "wchar": 72683758,
+        "write_bytes": 75857920
+      },
+      "io_setup_delta_kernel": {
+        "cancelled_write_bytes": 454656,
+        "rchar": 5488608,
+        "read_bytes": 0,
+        "syscr": 1371,
+        "syscw": 3194,
+        "wchar": 7659072,
+        "write_bytes": 8314880
+      },
+      "complete_receipt_sha256": "a530181dc8bf94efd57bd188afd2e8ce829385c7ffc4f6990d942afa9990dfef",
+      "native_abi": 1,
+      "native_sha256": "a53eca222fb806ed7a197053a5b86dd4b819259234140ca351d329ac6611b92b",
+      "native_calls": {
+        "attempts": 0,
+        "fallback": 0,
+        "hit": 0
+      },
+      "stages": {},
+      "trace_counts": {},
+      "observed_physical_sqlite": {
+        "01-MR-CT/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6103040
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "6ac6c117cd05733d91ddda817ebc82caa88266f2bc7d94cc49e3d8414c137e3b"
+          }
+        },
+        "01-MR-CT/parsed/01CTmeshlog.mesh.sqlite": {
+          "file_bytes": 6103040,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "e3ed44765d700df323765cdbc78aa09bf37165095e8af8dff68856ee82a32657"
+          }
+        },
+        "01-MR-CW/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6098944
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "510b9df846ac9defefc3824291119c03ecc40d66b7697afa8a7fbe5b77f282f0"
+          }
+        },
+        "01-MR-CW/parsed/01CWmeshlog.mesh.sqlite": {
+          "file_bytes": 6098944,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "27ca1d475ca0d38a189d7c8dd30592fe3f24defe3b8126ec1a7f93c4ab131596"
+          }
+        },
+        "catalog.sqlite": {
+          "file_bytes": 102400,
+          "schema_sha256": "91a253e07443eac739f63836567fb72875a48bff28c765b75cdb513e7772e477",
+          "physical_fields_by_table": {
+            "mesh_session_index": [
+              "f1cbaf68c48d9617915014f9d5cea4e7def0711458a710000d98ad448830d155",
+              "2f2dd91363bdf254ba8a36e62aec41e0b8cc7911ac6760b1f130829b354d3f99"
+            ]
+          },
+          "raw_table_hashes": {
+            "mesh_session_index": "fb63568a6856ba95b73631771293d9dff11a5c3b2ad56cc8325cbf2497df9ac5"
+          }
+        }
+      }
+    },
+    {
+      "arm": "current",
+      "profiled": false,
+      "e2e": {
+        "cpu_ms": 4638.174,
+        "wall_ms": 4848.49
+      },
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 77.443,
+          "wall_ms": 94.207
+        },
+        "http_preview": {
+          "cpu_ms": 650.47,
+          "wall_ms": 651.035
+        },
+        "http_query_all": {
+          "cpu_ms": 1452.22,
+          "wall_ms": 1491.16
+        },
+        "record_worker_completion": {
+          "cpu_ms": 6.428,
+          "wall_ms": 10.924
+        },
+        "worker": {
+          "cpu_ms": 2451.554,
+          "wall_ms": 2601.03
+        }
+      },
+      "peak_process_rss_kib_includes_imports_and_setup": 299048,
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 8269824,
+        "rchar": 217837518,
+        "read_bytes": 0,
+        "syscr": 51510,
+        "syscw": 28975,
+        "wchar": 72683681,
+        "write_bytes": 75718656
+      },
+      "io_setup_delta_kernel": {
+        "cancelled_write_bytes": 483328,
+        "rchar": 4870433,
+        "read_bytes": 0,
+        "syscr": 1365,
+        "syscw": 3202,
+        "wchar": 7659080,
+        "write_bytes": 8343552
+      },
+      "complete_receipt_sha256": "bb2eab31149abd6e805ae1256dc58a9db6bcf7185ad466695040538bda6caa37",
+      "native_abi": null,
+      "native_sha256": null,
+      "native_calls": {
+        "attempts": 0,
+        "fallback": 0,
+        "hit": 0
+      },
+      "stages": {},
+      "trace_counts": {},
+      "observed_physical_sqlite": {
+        "01-MR-CT/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6103040
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "6ac6c117cd05733d91ddda817ebc82caa88266f2bc7d94cc49e3d8414c137e3b"
+          }
+        },
+        "01-MR-CT/parsed/01CTmeshlog.mesh.sqlite": {
+          "file_bytes": 6103040,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "e3ed44765d700df323765cdbc78aa09bf37165095e8af8dff68856ee82a32657"
+          }
+        },
+        "01-MR-CW/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6098944
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "510b9df846ac9defefc3824291119c03ecc40d66b7697afa8a7fbe5b77f282f0"
+          }
+        },
+        "01-MR-CW/parsed/01CWmeshlog.mesh.sqlite": {
+          "file_bytes": 6098944,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "27ca1d475ca0d38a189d7c8dd30592fe3f24defe3b8126ec1a7f93c4ab131596"
+          }
+        },
+        "catalog.sqlite": {
+          "file_bytes": 102400,
+          "schema_sha256": "91a253e07443eac739f63836567fb72875a48bff28c765b75cdb513e7772e477",
+          "physical_fields_by_table": {
+            "mesh_session_index": [
+              "d260769ac2b73b1a4f7fb5e52562e487c8af505ffdd16205e3e93cb76cfea640",
+              "655939c27a144fdca4708f66381cacfac1ecdc5545b70bfa631b8ef6be72f3ba"
+            ]
+          },
+          "raw_table_hashes": {
+            "mesh_session_index": "1ac2cf11b972db491a5d012fa42bc589c6b4580bccc991d73b1129147241c003"
+          }
+        }
+      }
+    },
+    {
+      "arm": "archive-python",
+      "profiled": false,
+      "e2e": {
+        "cpu_ms": 4265.607,
+        "wall_ms": 4458.822
+      },
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 72.036,
+          "wall_ms": 96.068
+        },
+        "http_preview": {
+          "cpu_ms": 719.272,
+          "wall_ms": 719.664
+        },
+        "http_query_all": {
+          "cpu_ms": 1144.18,
+          "wall_ms": 1157.703
+        },
+        "record_worker_completion": {
+          "cpu_ms": 4.736,
+          "wall_ms": 7.132
+        },
+        "worker": {
+          "cpu_ms": 2325.32,
+          "wall_ms": 2478.143
+        }
+      },
+      "peak_process_rss_kib_includes_imports_and_setup": 299388,
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 8237056,
+        "rchar": 217886675,
+        "read_bytes": 0,
+        "syscr": 51522,
+        "syscw": 28979,
+        "wchar": 72728761,
+        "write_bytes": 75735040
+      },
+      "io_setup_delta_kernel": {
+        "cancelled_write_bytes": 454656,
+        "rchar": 4899760,
+        "read_bytes": 0,
+        "syscr": 1365,
+        "syscw": 3194,
+        "wchar": 7659072,
+        "write_bytes": 8314880
+      },
+      "complete_receipt_sha256": "791911f11f89cf479cb5c66d1900894c9ab3042fa61b3843dc2e12641743a763",
+      "native_abi": null,
+      "native_sha256": null,
+      "native_calls": {
+        "accepted_after_abi_guard": 0,
+        "attempts": 0,
+        "fallback": 0,
+        "hit": 0
+      },
+      "stages": {},
+      "trace_counts": {},
+      "observed_physical_sqlite": {
+        "01-MR-CT/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6103040
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "6ac6c117cd05733d91ddda817ebc82caa88266f2bc7d94cc49e3d8414c137e3b"
+          }
+        },
+        "01-MR-CT/parsed/01CTmeshlog.mesh.sqlite": {
+          "file_bytes": 6103040,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "e3ed44765d700df323765cdbc78aa09bf37165095e8af8dff68856ee82a32657"
+          }
+        },
+        "01-MR-CW/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6098944
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "510b9df846ac9defefc3824291119c03ecc40d66b7697afa8a7fbe5b77f282f0"
+          }
+        },
+        "01-MR-CW/parsed/01CWmeshlog.mesh.sqlite": {
+          "file_bytes": 6098944,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "27ca1d475ca0d38a189d7c8dd30592fe3f24defe3b8126ec1a7f93c4ab131596"
+          }
+        },
+        "catalog.sqlite": {
+          "file_bytes": 102400,
+          "schema_sha256": "91a253e07443eac739f63836567fb72875a48bff28c765b75cdb513e7772e477",
+          "physical_fields_by_table": {
+            "mesh_session_index": [
+              "89d47965521ab888a995f60bdc5ca1d3639c8ffaacc05902558a2b79058441c2",
+              "3e7333cc079ad163348c553f21dcfd889258bfb2b5fb0f66182cebfaa126fb9d"
+            ]
+          },
+          "raw_table_hashes": {
+            "mesh_session_index": "4edbc4dc2a2aaf8b67d4f84b909794c5405c25a9820c40823bfb53ccfef03786"
+          }
+        }
+      }
+    },
+    {
+      "arm": "current",
+      "profiled": false,
+      "e2e": {
+        "cpu_ms": 4409.152,
+        "wall_ms": 4609.289
+      },
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 74.979,
+          "wall_ms": 99.323
+        },
+        "http_preview": {
+          "cpu_ms": 588.679,
+          "wall_ms": 588.938
+        },
+        "http_query_all": {
+          "cpu_ms": 1323.565,
+          "wall_ms": 1346.859
+        },
+        "record_worker_completion": {
+          "cpu_ms": 6.412,
+          "wall_ms": 9.626
+        },
+        "worker": {
+          "cpu_ms": 2415.448,
+          "wall_ms": 2564.422
+        }
+      },
+      "peak_process_rss_kib_includes_imports_and_setup": 294772,
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 8269824,
+        "rchar": 217837518,
+        "read_bytes": 0,
+        "syscr": 51510,
+        "syscw": 28976,
+        "wchar": 72684705,
+        "write_bytes": 75722752
+      },
+      "io_setup_delta_kernel": {
+        "cancelled_write_bytes": 483328,
+        "rchar": 4870434,
+        "read_bytes": 0,
+        "syscr": 1365,
+        "syscw": 3202,
+        "wchar": 7659080,
+        "write_bytes": 8343552
+      },
+      "complete_receipt_sha256": "24f0b30907510fd9598b58e304e0a9338df474ab560e9dbe7b4a18d1b607241c",
+      "native_abi": null,
+      "native_sha256": null,
+      "native_calls": {
+        "accepted_after_abi_guard": 0,
+        "attempts": 0,
+        "fallback": 0,
+        "hit": 0
+      },
+      "stages": {},
+      "trace_counts": {},
+      "observed_physical_sqlite": {
+        "01-MR-CT/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6103040
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "6ac6c117cd05733d91ddda817ebc82caa88266f2bc7d94cc49e3d8414c137e3b"
+          }
+        },
+        "01-MR-CT/parsed/01CTmeshlog.mesh.sqlite": {
+          "file_bytes": 6103040,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "e3ed44765d700df323765cdbc78aa09bf37165095e8af8dff68856ee82a32657"
+          }
+        },
+        "01-MR-CW/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6098944
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "510b9df846ac9defefc3824291119c03ecc40d66b7697afa8a7fbe5b77f282f0"
+          }
+        },
+        "01-MR-CW/parsed/01CWmeshlog.mesh.sqlite": {
+          "file_bytes": 6098944,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "27ca1d475ca0d38a189d7c8dd30592fe3f24defe3b8126ec1a7f93c4ab131596"
+          }
+        },
+        "catalog.sqlite": {
+          "file_bytes": 102400,
+          "schema_sha256": "91a253e07443eac739f63836567fb72875a48bff28c765b75cdb513e7772e477",
+          "physical_fields_by_table": {
+            "mesh_session_index": [
+              "b9dc5762da4639e3471e78a852f50cd88aaddf5013105347ba916c5013ec02f6",
+              "c72ec19bd82e4ec5d069810cb278b0f29f4719bd3ad0c1dbb6cd928b42342661"
+            ]
+          },
+          "raw_table_hashes": {
+            "mesh_session_index": "f9fb90bbfbbdee4c1f6e4dcb82be12b0252fd3bfee6271af23f5788ce986eb20"
+          }
+        }
+      }
+    },
+    {
+      "arm": "archive-rust",
+      "profiled": false,
+      "e2e": {
+        "cpu_ms": 3757.051,
+        "wall_ms": 3890.144
+      },
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 78.828,
+          "wall_ms": 84.786
+        },
+        "http_preview": {
+          "cpu_ms": 519.37,
+          "wall_ms": 519.376
+        },
+        "http_query_all": {
+          "cpu_ms": 1042.977,
+          "wall_ms": 1054.934
+        },
+        "record_worker_completion": {
+          "cpu_ms": 5.063,
+          "wall_ms": 7.185
+        },
+        "worker": {
+          "cpu_ms": 2110.757,
+          "wall_ms": 2223.769
+        }
+      },
+      "peak_process_rss_kib_includes_imports_and_setup": 299812,
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 8409088,
+        "rchar": 217837518,
+        "read_bytes": 0,
+        "syscr": 51510,
+        "syscw": 29015,
+        "wchar": 72683721,
+        "write_bytes": 75857920
+      },
+      "io_setup_delta_kernel": {
+        "cancelled_write_bytes": 421888,
+        "rchar": 5490101,
+        "read_bytes": 0,
+        "syscr": 1373,
+        "syscw": 3194,
+        "wchar": 7659072,
+        "write_bytes": 8314880
+      },
+      "complete_receipt_sha256": "f01937448711725c3fc019a9ee8ec82cd384c740e144d7b9f6d755c0069f4ab8",
+      "native_abi": 1,
+      "native_sha256": "a53eca222fb806ed7a197053a5b86dd4b819259234140ca351d329ac6611b92b",
+      "native_calls": {
+        "accepted_after_abi_guard": 0,
+        "attempts": 0,
+        "fallback": 0,
+        "hit": 0
+      },
+      "stages": {},
+      "trace_counts": {},
+      "observed_physical_sqlite": {
+        "01-MR-CT/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6103040
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "6ac6c117cd05733d91ddda817ebc82caa88266f2bc7d94cc49e3d8414c137e3b"
+          }
+        },
+        "01-MR-CT/parsed/01CTmeshlog.mesh.sqlite": {
+          "file_bytes": 6103040,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "e3ed44765d700df323765cdbc78aa09bf37165095e8af8dff68856ee82a32657"
+          }
+        },
+        "01-MR-CW/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6098944
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "510b9df846ac9defefc3824291119c03ecc40d66b7697afa8a7fbe5b77f282f0"
+          }
+        },
+        "01-MR-CW/parsed/01CWmeshlog.mesh.sqlite": {
+          "file_bytes": 6098944,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "27ca1d475ca0d38a189d7c8dd30592fe3f24defe3b8126ec1a7f93c4ab131596"
+          }
+        },
+        "catalog.sqlite": {
+          "file_bytes": 102400,
+          "schema_sha256": "91a253e07443eac739f63836567fb72875a48bff28c765b75cdb513e7772e477",
+          "physical_fields_by_table": {
+            "mesh_session_index": [
+              "c38cb7456b9d75531409c40188e1829625c34cb8d18cd3a882ac7fce62067da1",
+              "f1b438db9fd8c20ebd574f31deb67211813cc1e875cb7dcf9aa339553ba5609e"
+            ]
+          },
+          "raw_table_hashes": {
+            "mesh_session_index": "177d253c7ca4cc06a9c5fad344606509af25d957e3ea73490f393235059ad2d1"
+          }
+        }
+      }
+    },
+    {
+      "arm": "archive-python",
+      "profiled": false,
+      "e2e": {
+        "cpu_ms": 3880.876,
+        "wall_ms": 4038.062
+      },
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 72.478,
+          "wall_ms": 92.243
+        },
+        "http_preview": {
+          "cpu_ms": 556.761,
+          "wall_ms": 557.349
+        },
+        "http_query_all": {
+          "cpu_ms": 1094.601,
+          "wall_ms": 1112.442
+        },
+        "record_worker_completion": {
+          "cpu_ms": 4.704,
+          "wall_ms": 7.23
+        },
+        "worker": {
+          "cpu_ms": 2152.276,
+          "wall_ms": 2268.703
+        }
+      },
+      "peak_process_rss_kib_includes_imports_and_setup": 299952,
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 8237056,
+        "rchar": 217886670,
+        "read_bytes": 0,
+        "syscr": 51522,
+        "syscw": 28979,
+        "wchar": 72728762,
+        "write_bytes": 75735040
+      },
+      "io_setup_delta_kernel": {
+        "cancelled_write_bytes": 454656,
+        "rchar": 4901253,
+        "read_bytes": 0,
+        "syscr": 1367,
+        "syscw": 3194,
+        "wchar": 7659072,
+        "write_bytes": 8314880
+      },
+      "complete_receipt_sha256": "767c32f0d592186b22edce85df775aa41edb57db1971556095f12934fb119261",
+      "native_abi": null,
+      "native_sha256": null,
+      "native_calls": {
+        "accepted_after_abi_guard": 0,
+        "attempts": 0,
+        "fallback": 0,
+        "hit": 0
+      },
+      "stages": {},
+      "trace_counts": {},
+      "observed_physical_sqlite": {
+        "01-MR-CT/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6103040
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "6ac6c117cd05733d91ddda817ebc82caa88266f2bc7d94cc49e3d8414c137e3b"
+          }
+        },
+        "01-MR-CT/parsed/01CTmeshlog.mesh.sqlite": {
+          "file_bytes": 6103040,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "e3ed44765d700df323765cdbc78aa09bf37165095e8af8dff68856ee82a32657"
+          }
+        },
+        "01-MR-CW/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6098944
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "510b9df846ac9defefc3824291119c03ecc40d66b7697afa8a7fbe5b77f282f0"
+          }
+        },
+        "01-MR-CW/parsed/01CWmeshlog.mesh.sqlite": {
+          "file_bytes": 6098944,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "27ca1d475ca0d38a189d7c8dd30592fe3f24defe3b8126ec1a7f93c4ab131596"
+          }
+        },
+        "catalog.sqlite": {
+          "file_bytes": 102400,
+          "schema_sha256": "91a253e07443eac739f63836567fb72875a48bff28c765b75cdb513e7772e477",
+          "physical_fields_by_table": {
+            "mesh_session_index": [
+              "639905b1b13e3a75d2f2f0de0bc35abf48a65f944ca6d4db7d4232fd20ec9e0b",
+              "5603df85ba66e48258fb404f812695fecc422d2841df8a5ab7d9e508f8451454"
+            ]
+          },
+          "raw_table_hashes": {
+            "mesh_session_index": "df047413896525ef7a1a69e45526b9797034f24c1c319d1767ef66a67292729a"
+          }
+        }
+      }
+    }
+  ],
+  "p50_unprofiled": {
+    "current": {
+      "sample_count": 4,
+      "e2e_wall_ms_p50": 4709.961,
+      "e2e_cpu_ms_p50": 4513.557,
+      "worker_wall_ms_p50": 2616.988,
+      "read_21_http_wall_ms_p50": 1270.619,
+      "process_peak_rss_kib_including_setup_p50": 297542.0,
+      "logical_rchar_p50": 217837518.0,
+      "logical_wchar_p50": 72683688.0,
+      "linux_read_bytes_min": 0,
+      "linux_read_bytes_max": 4096,
+      "linux_write_bytes_p50": 75718656.0
+    },
+    "archive-python": {
+      "sample_count": 4,
+      "e2e_wall_ms_p50": 4422.962,
+      "e2e_cpu_ms_p50": 4212.068,
+      "worker_wall_ms_p50": 2451.756,
+      "read_21_http_wall_ms_p50": 1208.28,
+      "process_peak_rss_kib_including_setup_p50": 299670.0,
+      "logical_rchar_p50": 217886670.0,
+      "logical_wchar_p50": 72728761.0,
+      "linux_read_bytes_min": 0,
+      "linux_read_bytes_max": 0,
+      "linux_write_bytes_p50": 75735040.0
+    },
+    "archive-rust": {
+      "sample_count": 4,
+      "e2e_wall_ms_p50": 4435.11,
+      "e2e_cpu_ms_p50": 4158.836,
+      "worker_wall_ms_p50": 2413.78,
+      "read_21_http_wall_ms_p50": 1258.247,
+      "process_peak_rss_kib_including_setup_p50": 300264.0,
+      "logical_rchar_p50": 217837520.5,
+      "logical_wchar_p50": 72683739.5,
+      "linux_read_bytes_min": 0,
+      "linux_read_bytes_max": 0,
+      "linux_write_bytes_p50": 75857920.0
+    }
+  },
+  "separate_instrumented_samples": [
+    {
+      "arm": "current",
+      "profiled": true,
+      "e2e": {
+        "cpu_ms": 4668.867,
+        "wall_ms": 4863.575
+      },
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 95.329,
+          "wall_ms": 120.087
+        },
+        "http_preview": {
+          "cpu_ms": 620.196,
+          "wall_ms": 623.278
+        },
+        "http_query_all": {
+          "cpu_ms": 1110.667,
+          "wall_ms": 1137.479
+        },
+        "record_worker_completion": {
+          "cpu_ms": 4.796,
+          "wall_ms": 7.672
+        },
+        "worker": {
+          "cpu_ms": 2837.825,
+          "wall_ms": 2974.969
+        }
+      },
+      "peak_process_rss_kib_includes_imports_and_setup": 299612,
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 8335360,
+        "rchar": 217837518,
+        "read_bytes": 0,
+        "syscr": 51510,
+        "syscw": 28991,
+        "wchar": 72683687,
+        "write_bytes": 75784192
+      },
+      "io_setup_delta_kernel": {
+        "cancelled_write_bytes": 483328,
+        "rchar": 4870499,
+        "read_bytes": 0,
+        "syscr": 1365,
+        "syscw": 3202,
+        "wchar": 7659130,
+        "write_bytes": 8343552
+      },
+      "complete_receipt_sha256": "7f4179da39da0ad47848851d19b814c6d22c97e5ee7d899b1a30299ae0b1f799",
+      "native_abi": null,
+      "native_sha256": null,
+      "native_calls": {
+        "accepted_after_abi_guard": 0,
+        "attempts": 0,
+        "fallback": 0,
+        "hit": 0
+      },
+      "stages": {
+        "archive_manifest_and_zip_publish": {
+          "calls": 1,
+          "cpu_ms": 2.0692,
+          "self_cpu_ms": 1.7256,
+          "self_wall_ms": 1.7275,
+          "wall_ms": 2.0717
+        },
+        "bundle_raw_hash_pass": {
+          "calls": 12,
+          "cpu_ms": 2.4638,
+          "self_cpu_ms": 2.4638,
+          "self_wall_ms": 2.4669,
+          "wall_ms": 2.4669
+        },
+        "chart_query_and_dto": {
+          "calls": 2,
+          "cpu_ms": 309.9159,
+          "self_cpu_ms": 297.1927,
+          "self_wall_ms": 297.347,
+          "wall_ms": 310.083
+        },
+        "events_query_and_dto": {
+          "calls": 2,
+          "cpu_ms": 62.9435,
+          "self_cpu_ms": 62.9435,
+          "self_wall_ms": 62.9713,
+          "wall_ms": 62.9713
+        },
+        "import_files": {
+          "calls": 2,
+          "cpu_ms": 2130.294,
+          "self_cpu_ms": 123.7504,
+          "self_wall_ms": 148.4832,
+          "wall_ms": 2219.7085
+        },
+        "links_query_and_dto": {
+          "calls": 6,
+          "cpu_ms": 152.6162,
+          "self_cpu_ms": 152.6162,
+          "self_wall_ms": 152.8346,
+          "wall_ms": 152.8346
+        },
+        "log_hash_scan": {
+          "calls": 2,
+          "cpu_ms": 46.6426,
+          "self_cpu_ms": 33.0819,
+          "self_wall_ms": 33.0292,
+          "wall_ms": 46.6441
+        },
+        "parse_file": {
+          "calls": 2,
+          "cpu_ms": 866.4514,
+          "self_cpu_ms": 68.4252,
+          "self_wall_ms": 67.7649,
+          "wall_ms": 874.0721
+        },
+        "parser_read_plus_decode": {
+          "calls": 10596,
+          "cpu_ms": 409.5255,
+          "self_cpu_ms": 31.0697,
+          "self_wall_ms": 32.6915,
+          "wall_ms": 412.2136
+        },
+        "peer_identity_projection": {
+          "calls": 2,
+          "cpu_ms": 331.5593,
+          "self_cpu_ms": 321.8265,
+          "self_wall_ms": 330.0333,
+          "wall_ms": 343.0573
+        },
+        "publish_staging": {
+          "calls": 1,
+          "cpu_ms": 33.0322,
+          "self_cpu_ms": 30.8282,
+          "self_wall_ms": 49.6682,
+          "wall_ms": 51.878
+        },
+        "python_duration": {
+          "calls": 5504,
+          "cpu_ms": 16.2617,
+          "self_cpu_ms": 15.0521,
+          "self_wall_ms": 15.2857,
+          "wall_ms": 16.4942
+        },
+        "python_gc": {
+          "calls": 154,
+          "cpu_ms": 859.7147,
+          "self_cpu_ms": 859.7147,
+          "self_wall_ms": 878.4112,
+          "wall_ms": 878.4112
+        },
+        "python_metric_pair": {
+          "calls": 77056,
+          "cpu_ms": 64.3903,
+          "self_cpu_ms": 64.3903,
+          "self_wall_ms": 65.1397,
+          "wall_ms": 65.1397
+        },
+        "response_validation_and_serialization": {
+          "calls": 23,
+          "cpu_ms": 13.2914,
+          "self_cpu_ms": 13.2914,
+          "self_wall_ms": 14.2471,
+          "wall_ms": 14.2471
+        },
+        "single_record_parse": {
+          "calls": 5554,
+          "cpu_ms": 388.2837,
+          "self_cpu_ms": 307.6316,
+          "self_wall_ms": 312.2412,
+          "wall_ms": 393.8752
+        },
+        "source_archive_write": {
+          "calls": 2,
+          "cpu_ms": 2.607,
+          "self_cpu_ms": 2.607,
+          "self_wall_ms": 2.6066,
+          "wall_ms": 2.6066
+        },
+        "sqlite_derived_analysis": {
+          "calls": 6,
+          "cpu_ms": 780.5462,
+          "self_cpu_ms": 536.3815,
+          "self_wall_ms": 561.0677,
+          "wall_ms": 813.1579
+        },
+        "sqlite_write_pipeline": {
+          "calls": 2,
+          "cpu_ms": 451.4633,
+          "self_cpu_ms": 211.4624,
+          "self_wall_ms": 232.2858,
+          "wall_ms": 482.7297
+        },
+        "stage_snapshot_and_identity_copy": {
+          "calls": 1,
+          "cpu_ms": 6.3079,
+          "self_cpu_ms": 6.3079,
+          "self_wall_ms": 13.5328,
+          "wall_ms": 13.5328
+        },
+        "text_decode": {
+          "calls": 63564,
+          "cpu_ms": 100.1376,
+          "self_cpu_ms": 94.536,
+          "self_wall_ms": 94.4602,
+          "wall_ms": 101.1608
+        },
+        "zip_extract_and_copy": {
+          "calls": 2,
+          "cpu_ms": 1.4495,
+          "self_cpu_ms": 1.4495,
+          "self_wall_ms": 1.4495,
+          "wall_ms": 1.4495
+        },
+        "zip_scan_and_verify": {
+          "calls": 3,
+          "cpu_ms": 217.9821,
+          "self_cpu_ms": 169.9341,
+          "self_wall_ms": 170.0348,
+          "wall_ms": 218.029
+        },
+        "zip_upload_write": {
+          "calls": 1,
+          "cpu_ms": 1.4384,
+          "self_cpu_ms": 1.4384,
+          "self_wall_ms": 1.4387,
+          "wall_ms": 1.4387
+        }
+      },
+      "trace_counts": {
+        "mesh_mr:BEGIN": 36,
+        "mesh_mr:COMMIT": 36,
+        "mesh_mr:CREATE": 810,
+        "mesh_mr:DELETE": 28,
+        "mesh_mr:INSERT": 36736,
+        "mesh_mr:PRAGMA": 1444,
+        "mesh_mr:SELECT": 314,
+        "mesh_mr:UPDATE": 20414,
+        "mesh_mr:WITH": 2,
+        "query:--": 36,
+        "query:PRAGMA": 67,
+        "query:SELECT": 222,
+        "query:WITH": 8
+      },
+      "observed_physical_sqlite": {
+        "01-MR-CT/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6103040
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "6ac6c117cd05733d91ddda817ebc82caa88266f2bc7d94cc49e3d8414c137e3b"
+          }
+        },
+        "01-MR-CT/parsed/01CTmeshlog.mesh.sqlite": {
+          "file_bytes": 6103040,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "e3ed44765d700df323765cdbc78aa09bf37165095e8af8dff68856ee82a32657"
+          }
+        },
+        "01-MR-CW/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6098944
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "510b9df846ac9defefc3824291119c03ecc40d66b7697afa8a7fbe5b77f282f0"
+          }
+        },
+        "01-MR-CW/parsed/01CWmeshlog.mesh.sqlite": {
+          "file_bytes": 6098944,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "27ca1d475ca0d38a189d7c8dd30592fe3f24defe3b8126ec1a7f93c4ab131596"
+          }
+        },
+        "catalog.sqlite": {
+          "file_bytes": 102400,
+          "schema_sha256": "91a253e07443eac739f63836567fb72875a48bff28c765b75cdb513e7772e477",
+          "physical_fields_by_table": {
+            "mesh_session_index": [
+              "74c77dce14b8a32644da1d35ca69894ad61359186ed7e27683bf059c93bc4522",
+              "67c9d38eb67b8c533aa9eedd330cb1c886ec95947b3a0c81a29d9add8d250a56"
+            ]
+          },
+          "raw_table_hashes": {
+            "mesh_session_index": "379baf397a7eb51a9d4bbe9c5ebcbb9b8b408788517ab795ea70932090f8d9e3"
+          }
+        }
+      }
+    },
+    {
+      "arm": "archive-python",
+      "profiled": true,
+      "e2e": {
+        "cpu_ms": 4738.354,
+        "wall_ms": 4913.699
+      },
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 103.434,
+          "wall_ms": 109.832
+        },
+        "http_preview": {
+          "cpu_ms": 624.626,
+          "wall_ms": 625.137
+        },
+        "http_query_all": {
+          "cpu_ms": 1186.541,
+          "wall_ms": 1220.223
+        },
+        "record_worker_completion": {
+          "cpu_ms": 9.54,
+          "wall_ms": 12.854
+        },
+        "worker": {
+          "cpu_ms": 2814.09,
+          "wall_ms": 2945.478
+        }
+      },
+      "peak_process_rss_kib_includes_imports_and_setup": 301256,
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 8409088,
+        "rchar": 217837518,
+        "read_bytes": 0,
+        "syscr": 51510,
+        "syscw": 29015,
+        "wchar": 72683711,
+        "write_bytes": 75857920
+      },
+      "io_setup_delta_kernel": {
+        "cancelled_write_bytes": 454656,
+        "rchar": 4901318,
+        "read_bytes": 0,
+        "syscr": 1367,
+        "syscw": 3194,
+        "wchar": 7659122,
+        "write_bytes": 8314880
+      },
+      "complete_receipt_sha256": "91130aa11e38a0bcc51e28a65a3fb7b3a2627f3b802eb885a73e66fcbac9e013",
+      "native_abi": null,
+      "native_sha256": null,
+      "native_calls": {
+        "accepted_after_abi_guard": 0,
+        "attempts": 0,
+        "fallback": 0,
+        "hit": 0
+      },
+      "stages": {
+        "archive_manifest_and_zip_publish": {
+          "calls": 1,
+          "cpu_ms": 2.1621,
+          "self_cpu_ms": 1.8182,
+          "self_wall_ms": 1.8195,
+          "wall_ms": 2.1645
+        },
+        "bundle_raw_hash_pass": {
+          "calls": 12,
+          "cpu_ms": 3.7903,
+          "self_cpu_ms": 3.7903,
+          "self_wall_ms": 3.7935,
+          "wall_ms": 3.7935
+        },
+        "chart_query_and_dto": {
+          "calls": 2,
+          "cpu_ms": 301.2285,
+          "self_cpu_ms": 286.4034,
+          "self_wall_ms": 286.6523,
+          "wall_ms": 301.4962
+        },
+        "events_query_and_dto": {
+          "calls": 2,
+          "cpu_ms": 75.0429,
+          "self_cpu_ms": 75.0429,
+          "self_wall_ms": 75.0796,
+          "wall_ms": 75.0796
+        },
+        "import_files": {
+          "calls": 2,
+          "cpu_ms": 2133.336,
+          "self_cpu_ms": 126.7731,
+          "self_wall_ms": 157.0408,
+          "wall_ms": 2226.7897
+        },
+        "links_query_and_dto": {
+          "calls": 6,
+          "cpu_ms": 164.299,
+          "self_cpu_ms": 164.299,
+          "self_wall_ms": 167.0073,
+          "wall_ms": 167.0073
+        },
+        "log_hash_scan": {
+          "calls": 2,
+          "cpu_ms": 56.9357,
+          "self_cpu_ms": 39.9199,
+          "self_wall_ms": 39.9552,
+          "wall_ms": 56.9518
+        },
+        "parse_file": {
+          "calls": 2,
+          "cpu_ms": 736.6994,
+          "self_cpu_ms": 46.097,
+          "self_wall_ms": 46.133,
+          "wall_ms": 737.8505
+        },
+        "parser_read_plus_decode": {
+          "calls": 10596,
+          "cpu_ms": 53.2233,
+          "self_cpu_ms": 26.8091,
+          "self_wall_ms": 27.1398,
+          "wall_ms": 53.4792
+        },
+        "peer_identity_projection": {
+          "calls": 2,
+          "cpu_ms": 359.3867,
+          "self_cpu_ms": 351.1226,
+          "self_wall_ms": 359.0084,
+          "wall_ms": 368.2926
+        },
+        "publish_staging": {
+          "calls": 1,
+          "cpu_ms": 47.1646,
+          "self_cpu_ms": 44.8274,
+          "self_wall_ms": 59.2822,
+          "wall_ms": 61.6249
+        },
+        "python_duration": {
+          "calls": 5504,
+          "cpu_ms": 16.4108,
+          "self_cpu_ms": 14.0192,
+          "self_wall_ms": 14.0265,
+          "wall_ms": 17.2999
+        },
+        "python_gc": {
+          "calls": 156,
+          "cpu_ms": 765.8099,
+          "self_cpu_ms": 765.8099,
+          "self_wall_ms": 786.7084,
+          "wall_ms": 786.7084
+        },
+        "python_metric_pair": {
+          "calls": 77056,
+          "cpu_ms": 53.4274,
+          "self_cpu_ms": 53.4274,
+          "self_wall_ms": 53.4687,
+          "wall_ms": 53.4687
+        },
+        "response_validation_and_serialization": {
+          "calls": 23,
+          "cpu_ms": 11.3908,
+          "self_cpu_ms": 11.3908,
+          "self_wall_ms": 12.2336,
+          "wall_ms": 12.2336
+        },
+        "single_record_parse": {
+          "calls": 5554,
+          "cpu_ms": 637.0238,
+          "self_cpu_ms": 233.5185,
+          "self_wall_ms": 233.3832,
+          "wall_ms": 637.882
+        },
+        "source_archive_write": {
+          "calls": 2,
+          "cpu_ms": 2.206,
+          "self_cpu_ms": 2.206,
+          "self_wall_ms": 2.2059,
+          "wall_ms": 2.2059
+        },
+        "sqlite_derived_analysis": {
+          "calls": 6,
+          "cpu_ms": 836.8097,
+          "self_cpu_ms": 577.914,
+          "self_wall_ms": 601.0674,
+          "wall_ms": 867.3174
+        },
+        "sqlite_write_pipeline": {
+          "calls": 2,
+          "cpu_ms": 533.9291,
+          "self_cpu_ms": 259.5656,
+          "self_wall_ms": 289.4919,
+          "wall_ms": 573.118
+        },
+        "stage_snapshot_and_identity_copy": {
+          "calls": 1,
+          "cpu_ms": 6.297,
+          "self_cpu_ms": 6.297,
+          "self_wall_ms": 15.6472,
+          "wall_ms": 15.6472
+        },
+        "text_decode": {
+          "calls": 63564,
+          "cpu_ms": 101.8449,
+          "self_cpu_ms": 96.0921,
+          "self_wall_ms": 95.963,
+          "wall_ms": 101.7138
+        },
+        "zip_extract_and_copy": {
+          "calls": 2,
+          "cpu_ms": 1.525,
+          "self_cpu_ms": 1.525,
+          "self_wall_ms": 1.5252,
+          "wall_ms": 1.5252
+        },
+        "zip_scan_and_verify": {
+          "calls": 3,
+          "cpu_ms": 215.486,
+          "self_cpu_ms": 168.6602,
+          "self_wall_ms": 168.6777,
+          "wall_ms": 215.566
+        },
+        "zip_upload_write": {
+          "calls": 1,
+          "cpu_ms": 1.226,
+          "self_cpu_ms": 1.226,
+          "self_wall_ms": 1.2262,
+          "wall_ms": 1.2262
+        }
+      },
+      "trace_counts": {
+        "mesh_mr:BEGIN": 36,
+        "mesh_mr:COMMIT": 36,
+        "mesh_mr:CREATE": 810,
+        "mesh_mr:DELETE": 28,
+        "mesh_mr:INSERT": 36736,
+        "mesh_mr:PRAGMA": 1444,
+        "mesh_mr:SELECT": 314,
+        "mesh_mr:UPDATE": 20414,
+        "mesh_mr:WITH": 2,
+        "query:--": 36,
+        "query:PRAGMA": 67,
+        "query:SELECT": 222,
+        "query:WITH": 8
+      },
+      "observed_physical_sqlite": {
+        "01-MR-CT/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6103040
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "6ac6c117cd05733d91ddda817ebc82caa88266f2bc7d94cc49e3d8414c137e3b"
+          }
+        },
+        "01-MR-CT/parsed/01CTmeshlog.mesh.sqlite": {
+          "file_bytes": 6103040,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "e3ed44765d700df323765cdbc78aa09bf37165095e8af8dff68856ee82a32657"
+          }
+        },
+        "01-MR-CW/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6098944
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "510b9df846ac9defefc3824291119c03ecc40d66b7697afa8a7fbe5b77f282f0"
+          }
+        },
+        "01-MR-CW/parsed/01CWmeshlog.mesh.sqlite": {
+          "file_bytes": 6098944,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "27ca1d475ca0d38a189d7c8dd30592fe3f24defe3b8126ec1a7f93c4ab131596"
+          }
+        },
+        "catalog.sqlite": {
+          "file_bytes": 102400,
+          "schema_sha256": "91a253e07443eac739f63836567fb72875a48bff28c765b75cdb513e7772e477",
+          "physical_fields_by_table": {
+            "mesh_session_index": [
+              "7d39fb5e53623271ef225caef35d96ecec54e52fabcce35fd280b977adf26282",
+              "27313bcdaf3a1b72695385a6ee5172faeb403a6a17feb86cfe9a929ff1272475"
+            ]
+          },
+          "raw_table_hashes": {
+            "mesh_session_index": "5d96b6be3aecf3f66e223026d51a58f0f9e4744ed6c6188024998ea897e898a4"
+          }
+        }
+      }
+    },
+    {
+      "arm": "archive-rust",
+      "profiled": true,
+      "e2e": {
+        "cpu_ms": 4313.236,
+        "wall_ms": 4497.598
+      },
+      "phases": {
+        "http_confirm": {
+          "cpu_ms": 95.631,
+          "wall_ms": 115.899
+        },
+        "http_preview": {
+          "cpu_ms": 576.152,
+          "wall_ms": 584.444
+        },
+        "http_query_all": {
+          "cpu_ms": 1158.308,
+          "wall_ms": 1184.023
+        },
+        "record_worker_completion": {
+          "cpu_ms": 8.378,
+          "wall_ms": 10.663
+        },
+        "worker": {
+          "cpu_ms": 2474.708,
+          "wall_ms": 2602.394
+        }
+      },
+      "peak_process_rss_kib_includes_imports_and_setup": 299828,
+      "io_delta_kernel": {
+        "cancelled_write_bytes": 8237056,
+        "rchar": 217837523,
+        "read_bytes": 0,
+        "syscr": 51510,
+        "syscw": 28967,
+        "wchar": 72683664,
+        "write_bytes": 75685888
+      },
+      "io_setup_delta_kernel": {
+        "cancelled_write_bytes": 454656,
+        "rchar": 5488673,
+        "read_bytes": 0,
+        "syscr": 1371,
+        "syscw": 3194,
+        "wchar": 7659122,
+        "write_bytes": 8314880
+      },
+      "complete_receipt_sha256": "bced914513c2993d8e8e9e14237a13cea21086bfbf5ecc7e32f5cc619fc02b58",
+      "native_abi": 1,
+      "native_sha256": "a53eca222fb806ed7a197053a5b86dd4b819259234140ca351d329ac6611b92b",
+      "native_calls": {
+        "accepted_after_abi_guard": 5408,
+        "attempts": 5504,
+        "fallback": 96,
+        "hit": 5408
+      },
+      "stages": {
+        "archive_manifest_and_zip_publish": {
+          "calls": 1,
+          "cpu_ms": 1.8352,
+          "self_cpu_ms": 1.3753,
+          "self_wall_ms": 1.3772,
+          "wall_ms": 1.8374
+        },
+        "bundle_raw_hash_pass": {
+          "calls": 12,
+          "cpu_ms": 2.3584,
+          "self_cpu_ms": 2.3584,
+          "self_wall_ms": 2.3609,
+          "wall_ms": 2.3609
+        },
+        "chart_query_and_dto": {
+          "calls": 2,
+          "cpu_ms": 294.3836,
+          "self_cpu_ms": 272.8535,
+          "self_wall_ms": 272.9385,
+          "wall_ms": 294.5235
+        },
+        "events_query_and_dto": {
+          "calls": 2,
+          "cpu_ms": 55.8248,
+          "self_cpu_ms": 55.8248,
+          "self_wall_ms": 55.8225,
+          "wall_ms": 55.8225
+        },
+        "import_files": {
+          "calls": 2,
+          "cpu_ms": 1860.8195,
+          "self_cpu_ms": 107.2268,
+          "self_wall_ms": 128.0949,
+          "wall_ms": 1942.6199
+        },
+        "links_query_and_dto": {
+          "calls": 6,
+          "cpu_ms": 147.6737,
+          "self_cpu_ms": 147.6737,
+          "self_wall_ms": 148.0753,
+          "wall_ms": 148.0753
+        },
+        "log_hash_scan": {
+          "calls": 2,
+          "cpu_ms": 43.3533,
+          "self_cpu_ms": 30.6398,
+          "self_wall_ms": 30.5886,
+          "wall_ms": 43.3586
+        },
+        "native_kernel_call": {
+          "calls": 5504,
+          "cpu_ms": 4.6502,
+          "self_cpu_ms": 4.6502,
+          "self_wall_ms": 4.6065,
+          "wall_ms": 4.6065
+        },
+        "native_plus_abi_guard": {
+          "calls": 5504,
+          "cpu_ms": 28.0704,
+          "self_cpu_ms": 21.3735,
+          "self_wall_ms": 21.3985,
+          "wall_ms": 29.0694
+        },
+        "parse_file": {
+          "calls": 2,
+          "cpu_ms": 592.9973,
+          "self_cpu_ms": 43.2637,
+          "self_wall_ms": 43.3075,
+          "wall_ms": 595.6821
+        },
+        "parser_read_plus_decode": {
+          "calls": 10596,
+          "cpu_ms": 420.1923,
+          "self_cpu_ms": 24.602,
+          "self_wall_ms": 26.2855,
+          "wall_ms": 421.8893
+        },
+        "peer_identity_projection": {
+          "calls": 2,
+          "cpu_ms": 364.0572,
+          "self_cpu_ms": 352.0536,
+          "self_wall_ms": 359.0322,
+          "wall_ms": 373.4717
+        },
+        "publish_staging": {
+          "calls": 1,
+          "cpu_ms": 27.4053,
+          "self_cpu_ms": 25.4659,
+          "self_wall_ms": 45.5741,
+          "wall_ms": 47.5186
+        },
+        "python_duration": {
+          "calls": 96,
+          "cpu_ms": 0.4675,
+          "self_cpu_ms": 0.4675,
+          "self_wall_ms": 0.4663,
+          "wall_ms": 0.4663
+        },
+        "python_gc": {
+          "calls": 156,
+          "cpu_ms": 792.2286,
+          "self_cpu_ms": 792.2286,
+          "self_wall_ms": 798.5287,
+          "wall_ms": 798.5287
+        },
+        "python_metric_pair": {
+          "calls": 1344,
+          "cpu_ms": 1.1682,
+          "self_cpu_ms": 1.1682,
+          "self_wall_ms": 1.1685,
+          "wall_ms": 1.1685
+        },
+        "response_validation_and_serialization": {
+          "calls": 23,
+          "cpu_ms": 13.9439,
+          "self_cpu_ms": 13.9439,
+          "self_wall_ms": 14.7801,
+          "wall_ms": 14.7801
+        },
+        "single_record_parse": {
+          "calls": 5554,
+          "cpu_ms": 129.1883,
+          "self_cpu_ms": 99.4821,
+          "self_wall_ms": 99.4273,
+          "wall_ms": 130.1315
+        },
+        "source_archive_write": {
+          "calls": 2,
+          "cpu_ms": 2.0976,
+          "self_cpu_ms": 2.0976,
+          "self_wall_ms": 2.0972,
+          "wall_ms": 2.0972
+        },
+        "sqlite_derived_analysis": {
+          "calls": 6,
+          "cpu_ms": 806.5743,
+          "self_cpu_ms": 549.0341,
+          "self_wall_ms": 573.8275,
+          "wall_ms": 839.5738
+        },
+        "sqlite_write_pipeline": {
+          "calls": 2,
+          "cpu_ms": 445.4868,
+          "self_cpu_ms": 189.6594,
+          "self_wall_ms": 213.6598,
+          "wall_ms": 479.2843
+        },
+        "stage_snapshot_and_identity_copy": {
+          "calls": 1,
+          "cpu_ms": 6.8854,
+          "self_cpu_ms": 6.8854,
+          "self_wall_ms": 13.5284,
+          "wall_ms": 13.5284
+        },
+        "text_decode": {
+          "calls": 63564,
+          "cpu_ms": 93.0419,
+          "self_cpu_ms": 91.6581,
+          "self_wall_ms": 93.0291,
+          "wall_ms": 94.4119
+        },
+        "zip_extract_and_copy": {
+          "calls": 2,
+          "cpu_ms": 1.112,
+          "self_cpu_ms": 1.112,
+          "self_wall_ms": 1.1119,
+          "wall_ms": 1.1119
+        },
+        "zip_scan_and_verify": {
+          "calls": 3,
+          "cpu_ms": 209.567,
+          "self_cpu_ms": 157.6642,
+          "self_wall_ms": 164.3917,
+          "wall_ms": 217.706
+        },
+        "zip_upload_write": {
+          "calls": 1,
+          "cpu_ms": 1.049,
+          "self_cpu_ms": 1.049,
+          "self_wall_ms": 1.0493,
+          "wall_ms": 1.0493
+        }
+      },
+      "trace_counts": {
+        "mesh_mr:BEGIN": 36,
+        "mesh_mr:COMMIT": 36,
+        "mesh_mr:CREATE": 810,
+        "mesh_mr:DELETE": 28,
+        "mesh_mr:INSERT": 36736,
+        "mesh_mr:PRAGMA": 1444,
+        "mesh_mr:SELECT": 314,
+        "mesh_mr:UPDATE": 20414,
+        "mesh_mr:WITH": 2,
+        "query:--": 36,
+        "query:PRAGMA": 67,
+        "query:SELECT": 222,
+        "query:WITH": 8
+      },
+      "observed_physical_sqlite": {
+        "01-MR-CT/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6103040
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "6ac6c117cd05733d91ddda817ebc82caa88266f2bc7d94cc49e3d8414c137e3b"
+          }
+        },
+        "01-MR-CT/parsed/01CTmeshlog.mesh.sqlite": {
+          "file_bytes": 6103040,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "e3ed44765d700df323765cdbc78aa09bf37165095e8af8dff68856ee82a32657"
+          }
+        },
+        "01-MR-CW/mesh.sqlite": {
+          "file_bytes": 249856,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              6098944
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "510b9df846ac9defefc3824291119c03ecc40d66b7697afa8a7fbe5b77f282f0"
+          }
+        },
+        "01-MR-CW/parsed/01CWmeshlog.mesh.sqlite": {
+          "file_bytes": 6098944,
+          "schema_sha256": "1abf93095223ad21ed7c5e904a1525b2d7cd2731fd5d87985927dd4fa93a68e5",
+          "physical_fields_by_table": {
+            "source_files": [
+              0
+            ]
+          },
+          "raw_table_hashes": {
+            "source_files": "27ca1d475ca0d38a189d7c8dd30592fe3f24defe3b8126ec1a7f93c4ab131596"
+          }
+        },
+        "catalog.sqlite": {
+          "file_bytes": 102400,
+          "schema_sha256": "91a253e07443eac739f63836567fb72875a48bff28c765b75cdb513e7772e477",
+          "physical_fields_by_table": {
+            "mesh_session_index": [
+              "e05638f1155ff83d72ad37cb24c8fa6ac9bbaac65402cd34261d189148578e0e",
+              "b2e8febaf1ed8259df71237cda98905bff1326dc4d430915577079f982a97319"
+            ]
+          },
+          "raw_table_hashes": {
+            "mesh_session_index": "be9f56a4af3510e36ad363f35cd0583afeb8008c8a8844af2d2150501a498df9"
+          }
+        }
+      }
+    }
+  ],
+  "sample_limit": "4 independent processes per arm, no meaningful P95/P99 or low-power/Windows extrapolation. GC phase is tracked separately; inclusive nested CPU stage values must not be added.",
+  "regression": {
+    "benchmark_runs": 15,
+    "focused_python_passed": 104,
+    "focused_python_failed": 1,
+    "known_failing_case": "tests/test_mesh_monitor_nearest.py::test_nearest_api_passes_parameter_and_retains_all_counter_metadata (default tool bootstrap before API, unsupported linux/x86_64)",
+    "frontend_passed": 82,
+    "architecture_gates": "12/12",
+    "ruff": "PASS",
+    "non_test_guard_exit_code": 1
+  }
+}

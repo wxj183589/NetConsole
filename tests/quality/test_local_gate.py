@@ -127,6 +127,9 @@ def test_pytest_step_uses_a_separate_conftest_namespace(tmp_path: Path) -> None:
         run_root=tmp_path / "_runs" / "local-gate" / "gate-unit",
     )
     step = _pytest_step("python-full", (), context)
+    assert "-v" in step.argv and "-q" not in step.argv
+    targeted = _pytest_step("python-direct", ("tests/example.py",), context)
+    assert "-q" in targeted.argv and "-v" not in targeted.argv
     basetemp = Path(step.argv[-1])
     assert basetemp == tmp_path / "_runs" / "local-gate-tests" / "gate-unit-python-full" / "pytest-python-full"
     assert not basetemp.exists()
@@ -145,6 +148,26 @@ def test_run_step_namespaces_each_pytest_run_id(monkeypatch: pytest.MonkeyPatch,
         {"NETCONSOLE_TEST_RUN_ID": "gate-unit"},
     ) == 0
     assert observed == {"run_id": "gate-unit-docs-path-guards"}
+
+
+def test_electron_contract_uses_gate_python_without_changing_other_steps(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_run(_argv, *, env, **_kwargs):
+        calls.append(env)
+        return type("Completed", (), {"returncode": 0})()
+
+    monkeypatch.setattr(local_gate.subprocess, "run", fake_run)
+    env = {}
+    for label, overrides in (
+        ("electron-tests", env),
+        ("electron-tests", {"NETCONSOLE_PYTHON": "/explicit/venv/python"}),
+        ("electron-typecheck", env),
+    ):
+        assert _run_step(CommandStep(label, ("vitest",), tmp_path), overrides) == 0
+    assert calls[0]["NETCONSOLE_PYTHON"] == local_gate.sys.executable
+    assert calls[1]["NETCONSOLE_PYTHON"] == "/explicit/venv/python"
+    assert "NETCONSOLE_PYTHON" not in calls[2] and env == {}
 
 
 def test_consumer_and_full_build_renderer_before_python(tmp_path: Path) -> None:

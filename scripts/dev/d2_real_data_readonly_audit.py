@@ -1,10 +1,8 @@
 """Read-only HZL10 D2 audit for real MESH/archive evidence.
 
-The command deliberately does not use any repository/store initializer.  The
-input data root is opened through ``PathResolver(data_root=...)`` only for
-path derivation and every SQLite connection uses ``mode=ro&immutable=1``.
-The command prints JSON to stdout; callers should redirect it to a project
-diagnostic directory, never to the source backup.
+Only accepts an offline working copy named d2-audit-input inside a canonical
+TEST run. Never initialize a repository or open an installed DataRoot. Quiesce
+the source and create a self-contained snapshot before running this tool.
 """
 
 from __future__ import annotations
@@ -12,10 +10,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import stat
 import sqlite3
 import sys
 import time
 from collections import Counter
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -25,6 +27,9 @@ if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from netconsole.core.paths import PathResolver  # noqa: E402
+from netconsole.core.runtime_environment import repository_workspace_root, runtime_mode  # noqa: E402
+from netconsole.core.runtime_mode import RuntimeMode  # noqa: E402
+from netconsole.core.test_storage import safe_path  # noqa: E402
 from netconsole.services.vehicle_mr_online import (  # noqa: E402
     H3CComwareV9VehicleMrMeshLinkParser,
 )
@@ -38,22 +43,85 @@ GROUND_TABLES = (
 )
 
 
-def _immutable_connection(path: Path) -> sqlite3.Connection:
-    if not path.is_file():
-        raise FileNotFoundError(path)
-    uri = f"{path.resolve().as_uri()}?mode=ro&immutable=1"
-    connection = sqlite3.connect(uri, uri=True)
-    connection.execute("PRAGMA query_only=ON")
-    return connection
+@dataclass(frozen=True)
+class AuditInput:
+    root: Path
+    site: str
+
+    def resolver(self) -> PathResolver:
+        if runtime_mode() != RuntimeMode.TEST:
+            raise ValueError("D2 audit requires explicit TEST mode")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}", self.site):
+            raise ValueError("invalid site identifier")
+        if re.fullmatch(r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", self.site, re.I):
+            raise ValueError("invalid site identifier")
+        # Inspect lexical components before resolving an alias on the TEST base.
+        base = safe_path(repository_workspace_root(REPO_ROOT) / "test-data" / "NetConsole" / "_runs")
+        if not self.root.is_absolute() or not self.root.is_relative_to(base):
+            raise ValueError("source is not an isolated D2 working copy")
+        root = safe_path(self.root)
+        if root.name != "d2-audit-input" or len(root.relative_to(base).parts) < 3:
+            raise ValueError("source must be a d2-audit-input under a task/run")
+        active = os.environ.get("NETCONSOLE_DATA_ROOT")
+        if active:
+            configured = Path(active).resolve()
+            if root.is_relative_to(configured) or configured.is_relative_to(root):
+                raise ValueError("active DataRoot overlaps audit input")
+        return PathResolver(data_root=root)
+
+    def database(self, kind: str) -> Path:
+        resolver = self.resolver()
+        if kind == "online":
+            return safe_path(resolver.online_mr_root(self.site) / "parsed" / "vehicle_mr_online.sqlite")
+        if kind == "ground":
+            return safe_path(resolver.ground_unattended_db_path(self.site))
+        raise ValueError("unregistered D2 database")
+
+
+def _ordinary_file(path: Path) -> Path:
+    path = safe_path(path)
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("D2 audit requires an unshared regular file")
+    return path
+
+
+@contextmanager
+def _immutable_connection(source: AuditInput, kind: str) -> Iterator[sqlite3.Connection]:
+    path = _ordinary_file(source.database(kind))
+    # Immutable SQLite deliberately ignores journals: silently accepting a hot
+    # copy here could certify stale or partially committed business facts.
+    if any(os.path.lexists(f"{path}{ext}") for ext in ("-wal", "-shm", "-journal")):
+        raise ValueError("uncheckpointed or active audit snapshot")
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)) as connection:
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("PRAGMA trusted_schema=OFF")
+        connection.execute("PRAGMA temp_store=MEMORY")
+        # Restrict this handle to the SELECTs/metadata used below. query_only
+        # alone would not fence off ATTACH or PRAGMA changes.
+        def allow(action, arg1, arg2, _db, _source):
+            allowed = (
+                action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ)
+                or (action == sqlite3.SQLITE_FUNCTION and arg2 in {"min", "max", "count", "sum", "coalesce"})
+                or (action == sqlite3.SQLITE_PRAGMA and arg2 is None and arg1 in {"query_only", "journal_mode"})
+            )
+            return sqlite3.SQLITE_OK if allowed else sqlite3.SQLITE_DENY
+
+        connection.set_authorizer(allow)
+        yield connection
 
 
 def _iter_files(root: Path) -> Iterator[Path]:
-    for directory, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = [name for name in dirnames if not (Path(directory) / name).is_symlink()]
-        for filename in filenames:
-            path = Path(directory) / filename
-            if not path.is_symlink() and path.is_file():
-                yield path
+    def fail(exc: OSError) -> None:
+        raise exc
+
+    if not safe_path(root).exists():
+        return
+    for directory, dirnames, filenames in os.walk(root, onerror=fail, followlinks=False):
+        for name in dirnames:
+            safe_path(Path(directory) / name)
+        for name in filenames:
+            yield _ordinary_file(Path(directory) / name)
 
 
 def _tree_inventory(root: Path) -> dict[str, Any]:
@@ -76,11 +144,7 @@ def _tree_inventory(root: Path) -> dict[str, Any]:
     }
 
 
-def _read_json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _mesh_snapshot_audit(mesh_root: Path, online_db: Path) -> dict[str, Any]:
+def _mesh_snapshot_audit(mesh_root: Path, source: AuditInput) -> dict[str, Any]:
     snapshot_dirs = sorted(
         path for path in (mesh_root / "snapshots").iterdir() if path.is_dir() and not path.is_symlink()
     )
@@ -92,27 +156,25 @@ def _mesh_snapshot_audit(mesh_root: Path, online_db: Path) -> dict[str, Any]:
     raw_link_count = 0
     raw_files = 0
     raw_empty = 0
-    raw_failures: list[dict[str, str]] = []
+    raw_failures = 0
     for snapshot_dir in snapshot_dirs:
         raw_path = snapshot_dir / "raw" / "mesh_link_raw.log"
         if not raw_path.is_file():
             continue
         raw_files += 1
-        raw_text = raw_path.read_text(encoding="utf-8", errors="replace")
+        raw_text = _ordinary_file(raw_path).read_text(encoding="utf-8", errors="replace")
         if not raw_text.strip():
             raw_empty += 1
         result = parser.parse(raw_text)
         parse_status[result.parse_status] += 1
         if result.parse_status != "OK":
-            raw_failures.append(
-                {"snapshot": snapshot_dir.name, "error": result.error_message or "unknown"}
-            )
+            raw_failures += 1
         raw_time_keys.append(result.ac_time)
         raw_link_count += len(result.links)
         link_status.update(link.status for link in result.links)
     elapsed_seconds = time.perf_counter() - started
 
-    with _immutable_connection(online_db) as connection:
+    with _immutable_connection(source, "online") as connection:
         snapshot_row = connection.execute(
             """
             SELECT COUNT(*), COALESCE(SUM(link_count), 0), MIN(ac_time), MAX(ac_time),
@@ -137,7 +199,7 @@ def _mesh_snapshot_audit(mesh_root: Path, online_db: Path) -> dict[str, Any]:
         "raw_files": raw_files,
         "raw_empty_files": raw_empty,
         "raw_parse_status": dict(parse_status),
-        "raw_failures": raw_failures[:20],
+        "raw_failure_count": raw_failures,
         "raw_unique_ac_times": len(raw_unique_times),
         "raw_link_count": raw_link_count,
         "raw_link_status": dict(link_status),
@@ -162,10 +224,10 @@ def _mesh_snapshot_audit(mesh_root: Path, online_db: Path) -> dict[str, Any]:
     }
 
 
-def _ground_sqlite_audit(path: Path) -> dict[str, Any]:
-    if not path.is_file():
+def _ground_sqlite_audit(source: AuditInput, kind: str) -> dict[str, Any]:
+    if not source.database(kind).exists():
         return {"exists": False}
-    with _immutable_connection(path) as connection:
+    with _immutable_connection(source, kind) as connection:
         table_names = {
             row[0]
             for row in connection.execute(
@@ -187,19 +249,19 @@ def _ground_sqlite_audit(path: Path) -> dict[str, Any]:
 
 
 def audit(data_root: Path, site_id: str) -> dict[str, Any]:
-    data_root = data_root.resolve()
-    resolver = PathResolver(data_root=data_root)
-    site_root = resolver.site_dir(site_id)
-    rail_root = resolver.rail_transit_root(site_id)
+    source = AuditInput(data_root, site_id)
+    resolver = source.resolver()
+    site_root = safe_path(resolver.site_dir(site_id))
+    rail_root = safe_path(resolver.rail_transit_root(site_id))
     if not site_root.is_dir() or not rail_root.is_dir():
         raise ValueError(f"site or rail_transit root is missing: {site_root}")
 
     ac_mesh_root = resolver.ac_mesh_link_root(site_id)
-    online_db = resolver.online_mr_root(site_id) / "parsed" / "vehicle_mr_online.sqlite"
     ground_root = resolver.ground_unattended_root(site_id)
     mesh_root = resolver.site_mesh_root(site_id)
-    snapshot_meta = sorted((ac_mesh_root / "snapshots").glob("*/snapshot_meta.json"))
-    meta_sample = _read_json(snapshot_meta[0]) if snapshot_meta else None
+    # Validate the entire candidate tree before reading metadata, logs or SQLite.
+    inventory = _tree_inventory(site_root)
+    meta_count = sum(1 for _ in (ac_mesh_root / "snapshots").glob("*/snapshot_meta.json"))
     return {
         "contract": {
             "data_root": str(data_root),
@@ -217,26 +279,25 @@ def audit(data_root: Path, site_id: str) -> dict[str, Any]:
             "legacy_mr_raw_mesh_exists": mesh_root.is_dir(),
         },
         "inventory": {
-            "site": _tree_inventory(site_root),
+            "site": inventory,
             "ground_unattended": _tree_inventory(ground_root),
             "ac_mesh_link": _tree_inventory(ac_mesh_root),
             "online_mr": _tree_inventory(resolver.online_mr_root(site_id)),
         },
         "ac_mesh_link": {
-            "snapshot_meta_count": len(snapshot_meta),
-            "sample_snapshot_meta": meta_sample,
-            "reconciliation": _mesh_snapshot_audit(ac_mesh_root, online_db),
+            "snapshot_meta_count": meta_count,
+            "reconciliation": _mesh_snapshot_audit(ac_mesh_root, source),
         },
         "sqlite": {
-            "ground_index": _ground_sqlite_audit(ground_root / "index.sqlite"),
-            "vehicle_mr_online": _ground_sqlite_audit(online_db),
+            "ground_index": _ground_sqlite_audit(source, "ground"),
+            "vehicle_mr_online": _ground_sqlite_audit(source, "online"),
         },
     }
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-root", type=Path, required=True, help="NetConsole data root containing sites/")
+    parser.add_argument("--data-root", type=Path, required=True, help="Offline d2-audit-input in a canonical TEST task/run containing sites/")
     parser.add_argument("--site", default="hzl10")
     args = parser.parse_args()
     result = audit(args.data_root, args.site)

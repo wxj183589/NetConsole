@@ -1,9 +1,15 @@
 export type BackendState = 'starting' | 'ready' | 'stopped' | 'failed'
 
+/** VERIFIED identifies the current authenticated Backend's own build declaration. */
+export type BackendBuildIdentity =
+  | { readonly status: 'UNKNOWN' }
+  | { readonly status: 'VERIFIED'; readonly buildId: string; readonly version: string; readonly commit: string }
+
 export interface AppInfo {
   version: string
   platform: string
   isPackaged: boolean
+  readonly backendBuild?: BackendBuildIdentity
 }
 
 export interface BackendStatus {
@@ -13,9 +19,193 @@ export interface BackendStatus {
 }
 
 export interface DesktopRuntimeConfig {
+  readonly integerPersistentReadOnly?: { readonly siteId: string; readonly launchId: string }
+  readonly v2NativeCollectionScopes?: readonly V2NativeCollectionScope[]
+  readonly v2LocalSshConfiguration?: true
+  readonly v2MeshCycle?: true
+  readonly v2ConfigBatch?: true
+  readonly v2ConfigSaveForce?: true
+  readonly v2OpticalBatch?: true
+  readonly v2AcResourceBatch?: true
+  readonly v2SwitchBatch?: true
+  readonly v2RuntimeCollectionOperations?: readonly V2NativeCollectionOperation[]
+  readonly v2RuntimeTerminal?: true
   apiBaseUrl: string
   apiToken: string
+  integerTest?: { siteId: string; launchId: string }
 }
+
+export type V2NativeCollectionOperation = 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources' | 'mr-mesh-link' | 'mr-mesh-switch-history' | 'mr-channel-busy' | 'mr-radio-statistics' | 'ac-mesh-link' | 'config-snapshot' | 'device-diagnostic'
+
+export interface V2NativeCollectionScope {
+  readonly operation: V2NativeCollectionOperation
+  readonly deviceId: string
+  readonly addressId: string
+}
+
+export interface V2ConfigExportSelection {
+  readonly deviceId:string;readonly addressId:string;readonly taskId:string;readonly configType:'running'|'saved'
+}
+export type V2ConfigExportRequest =
+  | {readonly kind:'snapshot';readonly format:'txt'|'json';readonly snapshot:V2ConfigExportSelection}
+  | {readonly kind:'comparison';readonly format:'txt'|'json';readonly left:V2ConfigExportSelection;readonly right:V2ConfigExportSelection}
+  | {readonly kind:'batch';readonly format:'zip';readonly selections:readonly V2ConfigExportSelection[]}
+export type V2ConfigExportResult = {status:'saved'|'cancelled'|'exists'|'failed'}
+
+export interface V2ConfigSaveForceRequest {
+  readonly deviceId: string
+  readonly addressId: string
+}
+
+export interface V2ConfigSaveForceResult extends V2ConfigSaveForceRequest {
+  readonly status: 'observed' | 'failed' | 'cancelled' | 'unconfirmed'
+  readonly siteId: string
+  readonly launchId: string
+  readonly taskId?: string
+  readonly sessionId?: string
+  readonly drain?: 'DRAINED' | 'DRAIN_PENDING'
+  readonly rawReceiptSha256?: string
+}
+
+export interface V2NativeCollectionRequest {
+  readonly operation: V2NativeCollectionOperation
+  readonly deviceId: string
+  readonly addressId: string
+  readonly radio?: 1 | 2 | 3
+  readonly opticalSelection?: V2FitApOpticalSelection
+}
+
+export interface V2FitApOpticalSelection {
+  readonly ac_id: string
+  readonly role: 'PRIMARY' | 'BACKUP'
+  readonly address: string
+  readonly assignment_period: string
+}
+
+export interface V2NativeCollectionResult {
+  readonly status: 'observed' | 'raw_only' | 'failed' | 'cancelled' | 'unconfirmed'
+  readonly task_id?: string | number
+  readonly session_id?: string | number
+  readonly fact_count?: number | null
+  readonly raw_receipt_sha256?: string
+}
+
+export interface V2DeviceDiagnosticBatchTarget {
+  readonly device_id: string
+  readonly address_id: string
+}
+export interface V2DeviceDiagnosticBatchItem extends V2DeviceDiagnosticBatchTarget {
+  readonly status: V2NativeCollectionResult['status'] | 'not_submitted'
+  readonly task_id?: V2NativeCollectionResult['task_id']
+  readonly session_id?: V2NativeCollectionResult['session_id']
+  readonly fact_count?: V2NativeCollectionResult['fact_count']
+  readonly raw_receipt_sha256?: V2NativeCollectionResult['raw_receipt_sha256']
+}
+export interface V2DeviceDiagnosticBatchResult {
+  readonly status: 'completed' | 'partial' | 'failed' | 'cancelled' | 'unconfirmed'
+  readonly items: readonly V2DeviceDiagnosticBatchItem[]
+}
+
+export type V2SwitchBatchOperation = 'switch-lldp' | 'switch-port-inventory'
+export interface V2SwitchBatchTarget {
+  readonly device_id: string
+  readonly address_id: string
+  readonly role: 'PRIMARY' | 'BACKUP'
+  readonly address: string
+}
+export interface V2SwitchBatchRequest {
+  readonly request_id:string
+  readonly operation: V2SwitchBatchOperation
+  readonly targets: readonly V2SwitchBatchTarget[]
+}
+export interface V2SwitchBatchItemResult extends V2SwitchBatchTarget {
+  readonly status: V2NativeCollectionResult['status'] | 'cancelled' | 'not_submitted'
+  readonly reason?: 'target_changed' | 'saved_credential_unavailable' | 'cancelled' | 'parse_failed' | 'not_published'
+  readonly task_id?: V2NativeCollectionResult['task_id']
+  readonly session_id?: V2NativeCollectionResult['session_id']
+  readonly fact_count?: V2NativeCollectionResult['fact_count']
+  readonly raw_receipt_sha256?: V2NativeCollectionResult['raw_receipt_sha256']
+}
+export type V2SwitchBatchResult = {
+  readonly status: 'completed' | 'partial' | 'failed' | 'cancelled' | 'unconfirmed'
+  readonly items: readonly V2SwitchBatchItemResult[]
+}
+
+export type V2MeshBatchOperation = 'mr-mesh-link' | 'ac-mesh-link'
+export interface V2MeshBatchTarget {
+  readonly device_id: string
+  readonly address_id: string
+  readonly role: 'PRIMARY' | 'BACKUP'
+  readonly address: string
+}
+export type V2MrRadioCycleTarget = V2MeshBatchTarget & { readonly radio: 1 | 2 | 3 }
+export type V2MeshCycleRequest = {readonly periodSeconds:number} & (
+  {readonly operation:V2MeshBatchOperation} &
+  ({readonly target:V2MeshBatchTarget;readonly targets?:never}|{readonly targets:readonly V2MeshBatchTarget[];readonly target?:never})
+  | {readonly operation:'mr-channel-busy'|'mr-radio-statistics';readonly target:V2MrRadioCycleTarget;readonly targets?:never}
+)
+export type V2MeshCycleResult = {status:'accepted';cycleId:string}|{status:'failed'|'cancelled'|'unconfirmed'}
+export interface V2MeshBatchRequest {
+  readonly operation: V2MeshBatchOperation
+  readonly targets: readonly V2MeshBatchTarget[]
+}
+export interface V2MeshBatchItemResult extends V2MeshBatchTarget {
+  readonly status: V2NativeCollectionResult['status']
+  readonly reason?: V2SwitchBatchItemResult['reason']
+  readonly task_id?: V2NativeCollectionResult['task_id']
+  readonly session_id?: V2NativeCollectionResult['session_id']
+  readonly fact_count?: V2NativeCollectionResult['fact_count']
+  readonly raw_receipt_sha256?: V2NativeCollectionResult['raw_receipt_sha256']
+}
+export type V2MeshBatchResult = {
+  readonly status: 'completed' | 'partial' | 'failed' | 'cancelled' | 'unconfirmed'
+  readonly items: readonly V2MeshBatchItemResult[]
+}
+export type V2MeshBatchCancelResult = { readonly status: 'requested' | 'idle' }
+
+export interface V2NativeTerminalRequest {
+  readonly deviceId: string
+  readonly addressId: string
+  readonly protocol: 'SSH' | 'TELNET'
+}
+export interface V2NativeTerminalSnapshotRequest extends V2NativeTerminalRequest {
+  readonly siteId:string
+  readonly launchId:string
+  readonly handle:string
+  readonly role:'PRIMARY'|'BACKUP'
+  readonly text:string
+  readonly truncated:boolean
+}
+export interface V2NativeTerminalSession {
+  readonly session_handle: number | string
+  readonly device_id: number | string
+  readonly address_id: number | string
+  readonly role: 'PRIMARY' | 'BACKUP'
+  readonly address: string
+  readonly protocol: 'SSH' | 'TELNET'
+  readonly state: 'OPEN' | 'CONNECTING' | 'CLOSING' | 'DRAIN_UNCONFIRMED'
+}
+export interface V2NativeTerminalDrain extends V2NativeTerminalSession {
+  readonly site_id: string
+  readonly launch_id: string
+  readonly session_handle: string
+  readonly device_id: string
+  readonly address_id: string
+  readonly state: 'DRAIN_UNCONFIRMED'
+}
+export type V2NativeTerminalResult = { readonly status: 'opened'; readonly session: V2NativeTerminalSession }
+  | { readonly status: 'unconfirmed'; readonly drain?: V2NativeTerminalDrain }
+  | { readonly status: 'failed' | 'cancelled' }
+export type V2ConfigBatchTarget = Omit<V2OpticalBatchTarget, "ac_id">
+export type V2AcResourceBatchTarget = Omit<V2OpticalBatchTarget, "device_id" | "ac_id"> & { readonly ac_id: string }
+export interface V2OpticalBatchTarget {
+  readonly device_id: string
+  readonly address_id: string
+  readonly ac_id: string
+  readonly role: 'PRIMARY' | 'BACKUP'
+  readonly address: string
+}
+export type V2OpticalBatchResult = { status: 'accepted'; batchId: string } | { status: 'unconfirmed'; batchId?: string } | { status: 'cancelled' | 'failed' }
 
 export interface FileFilter {
   name: string
@@ -404,6 +594,24 @@ export interface TraySiteSwitchRequest {
   siteId: string
 }
 
+export const V2_MESH_PREVIEW_CHECKPOINT_KEY = 'v2.mesh-preview.checkpoint'
+export const V2_MESH_PREVIEW_CHECKPOINT_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000
+export const V2_MESH_PREVIEW_IPC = Object.freeze({
+  load: 'netconsole:v2-catalog:load-mesh-preview-checkpoint',
+  save: 'netconsole:v2-catalog:save-mesh-preview-checkpoint',
+})
+
+export interface V2MeshPreviewCheckpoint {
+  version: 1
+  expiresAt: number
+  gzip: boolean
+  raw_sha256: string
+  content_sha256: string
+  raw_size: number
+  expanded_size: number
+  next_preview_offset: number
+}
+
 export const UI_PREFERENCE_KEYS = Object.freeze([
   'console.layout',
   'console.sftp-download-directory',
@@ -439,7 +647,7 @@ export const UI_PREFERENCE_KEYS = Object.freeze([
   'rail.trackside-ap-business.table.unmatched-online',
 ] as const)
 
-export type UiPreferenceKey = typeof UI_PREFERENCE_KEYS[number]
+export type UiPreferenceKey = typeof UI_PREFERENCE_KEYS[number] | typeof V2_MESH_PREVIEW_CHECKPOINT_KEY
 
 export interface DailyRestartSettings {
   enabled: boolean
@@ -471,6 +679,31 @@ export interface NetConsoleDesktopBridge {
   getAppInfo(): Promise<AppInfo>
   getBackendStatus(): Promise<BackendStatus>
   getRuntimeConfig(): Promise<DesktopRuntimeConfig>
+  requestV2NativeCollection?(request: V2NativeCollectionRequest): Promise<V2NativeCollectionResult>
+  startV2DeviceDiagnosticBatch?(request: {readonly targets: readonly V2DeviceDiagnosticBatchTarget[]}): Promise<V2DeviceDiagnosticBatchResult>
+  startV2MeshCycle?(request:V2MeshCycleRequest):Promise<V2MeshCycleResult>
+  startV2ConfigBatch?(targets: readonly V2ConfigBatchTarget[]): Promise<V2OpticalBatchResult>
+  startV2ConfigSaveForce?(request: V2ConfigSaveForceRequest): Promise<V2ConfigSaveForceResult>
+  startV2OpticalBatch?(targets: readonly V2OpticalBatchTarget[]): Promise<V2OpticalBatchResult>
+  startV2AcResourceBatch?(targets: readonly V2AcResourceBatchTarget[]): Promise<V2OpticalBatchResult>
+  startV2SwitchBatch?(request: V2SwitchBatchRequest): Promise<V2SwitchBatchResult>
+  cancelV2SwitchBatch?(requestId:string):Promise<{status:'requested'|'idle'}>
+  startV2MeshBatch?(request: V2MeshBatchRequest): Promise<V2MeshBatchResult>
+  cancelV2MeshBatch?(): Promise<V2MeshBatchCancelResult>
+  loadV2MeshPreviewCheckpoint?(): Promise<V2MeshPreviewCheckpoint | null>
+  saveV2MeshPreviewCheckpoint?(value: V2MeshPreviewCheckpoint | null): Promise<void>
+  recoverV2NativeCollection?(request: V2NativeCollectionRequest): Promise<{status:"drained"|"unconfirmed"}>
+  configureV2Ssh?(request: {deviceId:string,addressId:string}): Promise<{status:'accepted' | 'cancelled' | 'failed' | 'unconfirmed'}>
+  saveV2PeerDescriptor?(request:{siteId:string;launchId:string;descriptor:Record<string,unknown>}):Promise<{status:'saved'|'cancelled'|'exists'|'failed'}>
+  saveV2NativeTerminalSnapshot?(request:V2NativeTerminalSnapshotRequest):Promise<{status:'saved'|'cancelled'|'exists'|'failed'}>
+  requestV2NativeTerminal?(request: V2NativeTerminalRequest): Promise<V2NativeTerminalResult>
+  exportV2ConfigSnapshot?(request:V2ConfigExportRequest):Promise<V2ConfigExportResult>
+  downloadV2NativeSftp?(request:{handle:string;remotePath:string}):Promise<{status:'saved'|'cancelled'|'exists'|'failed';receipt?:string}>
+  revealV2NativeSftp?(request:{handle:string;receipt:string}):Promise<{revealed:boolean}>
+  mkdirV2NativeSftp?(request:{handle:string;remoteDirectory:string;name:string}):Promise<{status:'created'|'cancelled'|'exists'|'failed'|'unconfirmed'}>
+  renameV2NativeSftp?(request:{handle:string;remoteSource:string;name:string}):Promise<{status:'renamed'|'cancelled'|'exists'|'failed'|'unconfirmed'}>
+  deleteV2NativeSftp?(request:{handle:string;remoteSource:string}):Promise<{status:'deleted'|'cancelled'|'failed'|'unconfirmed'}>
+  uploadV2NativeSftp?(request:{handle:string;remoteDirectory:string}):Promise<{status:'uploaded'|'cancelled'|'exists'|'failed'|'unconfirmed'}>
   getUiPreference?(key: UiPreferenceKey): Promise<unknown | null>
   setUiPreference?(key: UiPreferenceKey, value: unknown | null): Promise<void>
   openTaskWindow(context?: TaskWindowContext): Promise<NativeActionResult>

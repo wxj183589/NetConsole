@@ -420,3 +420,31 @@ def test_nuitka_startup_context_does_not_create_development_dirs(tmp_path, monke
     assert not (tmp_path / "docs").exists()
     assert not (tmp_path / "tests").exists()
     assert not (tmp_path / "project").exists()
+
+
+@pytest.mark.parametrize("category", ["development", "verification", "build"])
+def test_typed_worktree_still_uses_canonical_workspace_test_data(tmp_path, category):
+    workspace = tmp_path / "NetConsole-Workspace"
+    (workspace / "NetConsole" / ".git").mkdir(parents=True)
+    checkout = workspace / "worktrees" / category / "owned"
+    checkout.mkdir(parents=True)
+    (checkout / ".git").write_text("gitdir: linked", encoding="utf-8")
+    assert runtime_environment.test_data_root_base(checkout) == workspace / "test-data" / "NetConsole"
+
+
+@pytest.mark.parametrize("folder", ["NetConsoleData-dev", "NETCONSOLEDATA-dev-v2"])
+def test_long_lived_development_roots_refuse_test_even_when_empty(tmp_path, folder, monkeypatch):
+    business = tmp_path / folder
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    data = business / "_runs" / "old" / "active"
+    with pytest.raises(RuntimeError, match="业务数据根"):
+        runtime_environment.validate_data_root(data, mode=RuntimeMode.TEST)
+    with pytest.raises(RuntimeError, match="业务数据根"):
+        runtime_environment.validate_runtime_root(business / "runtime", tmp_path / "test")
+    assert not business.exists()
+
+
+def test_retired_test_enrollment_cannot_override_workspace(tmp_path, monkeypatch):
+    monkeypatch.setenv("NETCONSOLE_V2_TEST_HOME", str(tmp_path / "enrollment"))
+    with pytest.raises(RuntimeError, match="已停用"):
+        runtime_environment.validate_data_root(tmp_path / "otherwise-safe", mode=RuntimeMode.TEST)

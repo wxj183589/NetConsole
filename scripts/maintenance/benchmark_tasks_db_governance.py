@@ -8,6 +8,7 @@ import json
 import math
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -57,8 +58,16 @@ def _snapshot(task_id: str, *, updated_time: str, result: dict[str, Any] | None 
     )
 
 
+def _fresh_database(path: Path) -> TaskRepository:
+    if path.exists() or path.is_symlink():
+        raise ValueError("benchmark requires a fresh output database")
+    return TaskRepository(path)
+
+
 def _database_metrics(path: Path) -> dict[str, int]:
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn:
+        if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() != (0, 0, 0):
+            raise RuntimeError("benchmark WAL checkpoint did not finish cleanly")
         tasks = int(conn.execute("SELECT COUNT(*) FROM task_snapshots").fetchone()[0])
         events = int(conn.execute("SELECT COUNT(*) FROM task_events").fetchone()[0])
         results = int(conn.execute("SELECT COUNT(*) FROM task_results").fetchone()[0])
@@ -70,6 +79,8 @@ def _database_metrics(path: Path) -> dict[str, int]:
         "database_bytes": path.stat().st_size,
         "wal_bytes": wal.stat().st_size if wal.is_file() else 0,
     }
+    if metrics["wal_bytes"] != 0:
+        raise RuntimeError("benchmark WAL grew after the checkpoint")
     metrics["total_storage_bytes"] = metrics["database_bytes"] + metrics["wal_bytes"]
     return metrics
 
@@ -96,7 +107,7 @@ def _terminal_layout_case(
     root: Path, *, layout: str, profile: str, count: int
 ) -> dict[str, Any]:
     path = root / f"terminal-{profile}-{count}-{layout}.db"
-    repository = TaskRepository(path)
+    repository = _fresh_database(path)
     result = _result_fixture(profile)
     canonical = TaskRepository._canonical_result_json(result).encode("utf-8")
     started = time.monotonic()
@@ -124,6 +135,7 @@ def _terminal_layout_case(
     return {
         "layout": layout,
         "measurement_state": "checkpointed",
+        "storage_path": "legacy_baseline" if layout == "legacy_dual_full" else "current_repository",
         "read_path": "legacy_full" if layout == "legacy_dual_full" else "task_results_read_through",
         "requested_tasks": count,
         "result_canonical_bytes": len(canonical),
@@ -163,7 +175,7 @@ def _terminal_comparison(root: Path, *, profile: str, count: int) -> dict[str, A
 
 def _task_scale(root: Path, count: int) -> dict[str, Any]:
     path = root / f"tasks-{count}.db"
-    repository = TaskRepository(path)
+    repository = _fresh_database(path)
     started = time.monotonic()
     latencies: list[float] = []
     result = {"summary": "x" * 1024}
@@ -196,7 +208,7 @@ def _task_scale(root: Path, count: int) -> dict[str, Any]:
 
 
 def _legacy_record(repository: TaskRepository, snapshot: TaskSnapshot, event: TaskEvent) -> None:
-    with repository._connect() as conn:
+    with closing(repository._connect()) as conn, conn:
         repository._upsert(conn, snapshot)
         conn.execute(
             "INSERT INTO task_events(event_id,task_id,event_type,event_time,source,payload_json) "
@@ -216,7 +228,7 @@ def _legacy_record(repository: TaskRepository, snapshot: TaskSnapshot, event: Ta
 def _progress_case(root: Path, *, sampled: bool, events: int, interval_seconds: float) -> dict[str, Any]:
     name = "sampled" if sampled else "legacy"
     path = root / f"progress-{name}.db"
-    repository = TaskRepository(path)
+    repository = _fresh_database(path)
     base_time = datetime(2026, 8, 15, tzinfo=UTC)
     snapshot = _snapshot("progress-task", updated_time=base_time.isoformat().replace("+00:00", "Z"))
     repository.save(snapshot)
@@ -309,7 +321,8 @@ def run_benchmark(
             "result_size_samples": result_size_samples,
             "space_claim": (
                 "Terminal tasks use immutable task_results authority rows; "
-                "legacy full payload is retained only as a comparison baseline."
+                "legacy full payload is retained only as a comparison baseline. "
+                "Non-legacy labels exercise the same current repository, not distinct write layouts."
             ),
         },
         "progress_before": legacy,

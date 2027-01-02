@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
 
@@ -109,7 +110,7 @@ class OnlineMrAnalysisReportExporter:
         if not db_path.exists():
             return rows
         try:
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 overview = build_iperf_traffic_overview(conn)
         except sqlite3.Error:
             return rows
@@ -164,7 +165,7 @@ class OnlineMrAnalysisReportExporter:
         rows: list[list[object]] = [["采样时间", "设备时间", "射频ID", "链路状态", "对端名称", "对端MAC", "MR侧RSSI", "归属站点", "归属区间", "归属类型", "归属来源"]]
         if not db_path.exists():
             return rows
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn:
             try:
                 data = conn.execute(
                     """
@@ -187,7 +188,7 @@ class OnlineMrAnalysisReportExporter:
         if not db_path.exists():
             return rows
         try:
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 data = conn.execute(
                     """
                     SELECT collector_time, COALESCE(NULLIF(device_time, ''), device_clock, collector_time),
@@ -210,7 +211,7 @@ class OnlineMrAnalysisReportExporter:
         if not db_path.exists():
             return rows
         try:
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 data = conn.execute(
                     """
                     SELECT device_time, radio, ctl_channel, bandwidth, record_interval, ctl_busy, tx_busy, rx_busy
@@ -229,7 +230,7 @@ class OnlineMrAnalysisReportExporter:
         if not db_path.exists():
             return rows
         try:
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 data = conn.execute(
                     """
                     SELECT device_time, direction, COALESCE(NULLIF(interface_normalized, ''), interface_name),
@@ -249,7 +250,7 @@ class OnlineMrAnalysisReportExporter:
         if not db_path.exists():
             return rows
         try:
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 data = conn.execute(
                     """
                     SELECT COALESCE(NULLIF(device_bucket_time, ''), NULLIF(bucket_time, ''), local_bucket_time),
@@ -277,7 +278,7 @@ class OnlineMrAnalysisReportExporter:
         if not db_path.exists():
             return rows
         try:
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 samples = conn.execute(
                     """
                     SELECT COALESCE(NULLIF(p.local_time, ''), p.collector_time),
@@ -323,7 +324,7 @@ class OnlineMrAnalysisReportExporter:
         if not db_path.exists():
             return rows
         try:
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 events = conn.execute(
                     """
                     SELECT event_time_local, radio, old_peer_name, new_peer_name, old_peer_mac, new_peer_mac,
@@ -362,7 +363,7 @@ class OnlineMrAnalysisReportExporter:
         if not db_path.exists():
             return rows
         try:
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 data = conn.execute(
                     """
                     SELECT device_time, device_name,
@@ -392,7 +393,7 @@ class OnlineMrAnalysisReportExporter:
             for key in ("session_id", "mr_name", "device_name", "host", "started_at", "ended_at", "status"):
                 rows.append([key, meta.get(key) or "N/A"])
         if db_path.exists():
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 table_counts = []
                 for table in ("main_link_samples", "channel_busy_records", "radio_statistics_samples", "switch_history_events", "switch_realtime_events", "time_sync_samples", "fping_samples", "interface_rate_samples"):
                     try:
@@ -421,7 +422,7 @@ class OnlineMrAnalysisReportExporter:
             "fping对齐模式": "local_fallback",
         }
         if db_path.exists():
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 stats["主链路切换次数"] = conn.execute("SELECT COUNT(*) FROM switch_realtime_events").fetchone()[0]
                 stats["空链路次数"] = conn.execute("SELECT COUNT(*) FROM switch_realtime_events WHERE old_peer_mac IS NULL OR new_peer_mac IS NULL").fetchone()[0]
                 rssi = conn.execute("SELECT AVG(mr_rssi), MIN(mr_rssi) FROM main_link_samples WHERE UPPER(link_state) LIKE 'ACTIVE%' AND mr_rssi IS NOT NULL").fetchone()
@@ -446,12 +447,8 @@ class OnlineMrAnalysisReportExporter:
     def _write_chart_data(self, sheet, chart_data: ChartData) -> None:
         headers = ["时间/类别"] + [series.name for series in chart_data.series]
         sheet.append(headers)
-        x_values: list[object] = []
-        for series in chart_data.series:
-            for x_value, _y_value in series.points:
-                if x_value not in x_values:
-                    x_values.append(x_value)
         values_by_series = [{x: y for x, y in series.points} for series in chart_data.series]
+        x_values = dict.fromkeys(x for values in values_by_series for x in values)
         for x_value in x_values:
             sheet.append([x_value] + [values.get(x_value) for values in values_by_series])
 

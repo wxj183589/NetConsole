@@ -44,6 +44,7 @@ from netconsole.services.ground_unattended.eligibility import (
     GroundUnattendedEligibilityClassifier,
     StationaryTracker,
 )
+from netconsole.services.ground_unattended.heartbeat_v2 import HeartbeatV2Output
 from netconsole.services.ground_unattended.heartbeat_supervisor import HeartbeatSupervisor
 from netconsole.services.ground_unattended.fleet_ping import (
     FleetPingTarget,
@@ -69,6 +70,10 @@ from netconsole.services.ground_unattended.schedule import (
 from netconsole.services.ground_unattended.boot_config import MrSyslogConfigService
 from netconsole.services.ground_unattended.arp_collection import GroundArpCollector
 from netconsole.services.ground_unattended.arp_identity import GroundMrIdentityService
+from netconsole.services.ground_unattended.syslog_ingress_policy import (
+    INGRESS_SPOOL_ENV,
+    pending_ingress_evidence,
+)
 from netconsole.services.ground_unattended.syslog_runtime import (
     SyslogUdpReceiver,
     recover_raw_files,
@@ -124,6 +129,7 @@ class GroundUnattendedSupervisor:
         tick_seconds: float = 1.0,
         ap_identity_query_service: ApIdentityMapService | None = None,
         task_service: Any | None = None,
+        heartbeat_v2_output: HeartbeatV2Output | None = None,
     ) -> None:
         self.paths = paths
         self.site_id = site_id
@@ -143,6 +149,7 @@ class GroundUnattendedSupervisor:
         self.heartbeat = HeartbeatSupervisor(
             paths, site_id=site_id, repository=repository, base_query=base_query,
             now_provider=self.now_provider, tick_seconds=self.tick_seconds,
+            **({"v2_output": heartbeat_v2_output} if heartbeat_v2_output is not None else {}),
         )
         self.fleet_ping = self.heartbeat.fleet_ping
         self.task_scheduler = GroundTaskScheduler()
@@ -229,6 +236,8 @@ class GroundUnattendedSupervisor:
         self._manual_syslog_queue: list[dict[str, Any]] = []
         self._syslog_task_progress: dict[str, dict[str, Any]] = {}
         self._syslog_task_devices: dict[str, set[str]] = {}
+        self._syslog_batch_recovery_pending = False
+        self._next_syslog_batch_recovery_monotonic = 0.0
         self._cancelled_syslog_tasks: set[str] = set()
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
@@ -238,6 +247,9 @@ class GroundUnattendedSupervisor:
         self._active_profile: GroundUnattendedProfileDTO | None = None
         self._last_ac_poll_monotonic = 0.0
         self._last_disk_check_monotonic = 0.0
+        self._next_archive_retry_monotonic = 0.0
+        self._operation_recovery_pending = False
+        self._next_operation_recovery_monotonic = 0.0
         self._manual_start = False
         self._last_valid_ping_targets: dict[str, tuple[FleetPingTarget, datetime]] = {}
         self._archive_delete_requests: list[str] = []
@@ -249,6 +261,7 @@ class GroundUnattendedSupervisor:
         self._tick_error_summary_at = 0.0
         self._tick_error_count = 0
         self._tick_consecutive_failure_count = 0
+        self._startup_recovery_pending = False
         self._syslog_recovery_pending = False
         self._syslog_auto_start_state: bool | None = None
         self._mesh_link_auto_collection_state: bool | None = None
@@ -270,7 +283,8 @@ class GroundUnattendedSupervisor:
             self._thread.start()
 
     def close(
-        self, timeout_seconds: float = 30.0, *, shutdown_reason: str = "application_exit"
+        self, timeout_seconds: float = 30.0, *, shutdown_reason: str = "application_exit",
+        record_run_checkpoint: bool = True,
     ) -> None:
         started_at = self._now().isoformat(timespec="milliseconds")
         started = time.monotonic()
@@ -283,27 +297,46 @@ class GroundUnattendedSupervisor:
                 raise RuntimeError("Ground supervisor did not stop before its shutdown deadline")
         self._thread = None
         before = self.syslog_receiver.health_snapshot()
-        drain = self.syslog_receiver.stop(
-            timeout_seconds=max(0.1, float(timeout_seconds) - (time.monotonic() - started))
-        )
+        cleanup_errors: list[Exception] = []
+        cleanup = [
+            ("config executor", lambda: self._config_executor.shutdown(wait=True, cancel_futures=True)),
+            ("AC executor", lambda: self._ac_basic_executor.shutdown(wait=True, cancel_futures=True)),
+            ("ARP executor", lambda: self._arp_executor.shutdown(wait=True, cancel_futures=True)),
+        ]
         if self.deep_scheduler is not None:
-            self.deep_scheduler.close()
-        self._config_executor.shutdown(wait=True, cancel_futures=True)
-        self._ac_basic_executor.shutdown(wait=True, cancel_futures=True)
-        self._arp_executor.shutdown(wait=True, cancel_futures=True)
+            cleanup.insert(0, ("deep scheduler", self.deep_scheduler.close))
+        try:
+            drain = self.syslog_receiver.stop(
+                timeout_seconds=max(0.1, float(timeout_seconds) - (time.monotonic() - started))
+            )
+        finally:
+            # A failing Syslog owner must not strand the independent scheduler
+            # and executor resources after the supervisor thread has stopped.
+            for resource_name, close_resource in cleanup:
+                try:
+                    close_resource()
+                except Exception as exc:
+                    cleanup_errors.append(exc)
+                    LOGGER.exception(
+                        "关闭 Ground %s 时出错：site=%s", resource_name, self.site_id
+                    )
+        if cleanup_errors:
+            raise RuntimeError("Ground scheduler resources did not close cleanly") from cleanup_errors[0]
 
         dropped_before = int(before.get("dropped", 0))
         dropped_during_drain = max(0, int(drain.get("dropped_count", 0)) - dropped_before)
         success = bool(drain["success"]) and dropped_during_drain == 0
-        self._shutdown_active_run(
-            shutdown_reason=shutdown_reason,
-            success=success,
-            started_at=started_at,
-            raw_drain={**drain, "dropped_during_drain": dropped_during_drain},
-            raw_queue_before=int(before.get("raw_writer_queue_length", 0)),
-            parser_queue_before=int(before.get("parser_queue_size", 0)),
-            elapsed_ms=round((time.monotonic() - started) * 1000, 3),
-        )
+        # An assembled but unstarted owner has no process checkpoint to claim.
+        if record_run_checkpoint:
+            self._shutdown_active_run(
+                shutdown_reason=shutdown_reason,
+                success=success,
+                started_at=started_at,
+                raw_drain={**drain, "dropped_during_drain": dropped_during_drain},
+                raw_queue_before=int(before.get("raw_writer_queue_length", 0)),
+                parser_queue_before=int(before.get("parser_queue_size", 0)),
+                elapsed_ms=round((time.monotonic() - started) * 1000, 3),
+            )
         if not success:
             raise RuntimeError("Ground Syslog did not finish draining")
 
@@ -316,10 +349,18 @@ class GroundUnattendedSupervisor:
     ) -> None:
         if action not in {"start", "pause", "resume", "stop"}:
             raise ValueError("unsupported ground unattended action")
-        with self._lock:
-            self._commands.append(
-                SupervisorCommand(action, archive, operation_id)
-            )
+        command = SupervisorCommand(action, archive, operation_id)
+
+        def enqueue() -> None:
+            with self._lock:
+                self._commands.append(command)
+
+        self.task_scheduler.submit(
+            "GROUND_ORCHESTRATION",
+            enqueue,
+            dedupe_key=(f"{action}:{operation_id}" if operation_id else ""),
+            owner=f"ground:{self.site_id}",
+        )
         self._wake_event.set()
 
     def profile_updated(self) -> None:
@@ -335,9 +376,26 @@ class GroundUnattendedSupervisor:
         with self._lock:
             if self._arp_future is not None and not self._arp_future.done():
                 return False
-            self._arp_future = self._arp_executor.submit(
-                self._refresh_arp, source_uuid, list(profile.arp_management_vlans), reason
-            )
+
+            def dispatch() -> None:
+                self._arp_future = self._arp_executor.submit(
+                    self._refresh_arp, source_uuid, list(profile.arp_management_vlans), reason
+                )
+
+            try:
+                self.task_scheduler.submit(
+                    "ARP_REFRESH",
+                    dispatch,
+                    dedupe_key=f"{self.site_id}:{source_uuid}",
+                    owner=f"ground:{self.site_id}",
+                )
+                self.task_scheduler.run_once("ARP_REFRESH")
+            except RuntimeError as exc:
+                if str(exc) == "ARP_REFRESH_QUEUE_FULL":
+                    return False
+                raise
+            if self._arp_future is None:
+                return False
         self._wake_event.set()
         return True
 
@@ -611,54 +669,82 @@ class GroundUnattendedSupervisor:
         return bool(self._thread and self._thread.is_alive())
 
     def _run(self) -> None:
-        self._recover_on_start()
+        try:
+            self._recover_on_start()
+        except Exception as exc:
+            self._startup_recovery_pending = True
+            run = self.repository.get_active_run()
+            try:
+                self.repository.add_event(
+                    run_id=str((run or {}).get("run_id") or ""),
+                    event_type="supervisor_recovery_failed",
+                    severity="error",
+                    title="无人值守启动恢复失败",
+                    message=f"{exc.__class__.__name__}: {exc}",
+                )
+            except Exception:
+                LOGGER.exception("记录地面无人值守启动恢复失败事件时出错：site=%s", self.site_id)
+            LOGGER.exception("地面无人值守启动恢复失败：site=%s", self.site_id)
+        fatal_tick_error: Exception | None = None
         while not self._stop_event.is_set():
+            if fatal_tick_error is not None:
+                try:
+                    self._persist_fatal_tick_failure(fatal_tick_error)
+                except Exception:
+                    LOGGER.exception(
+                        "持久化无人值守调度失败收口状态时出错：site=%s",
+                        self.site_id,
+                    )
+                    self._wake_event.wait(self.tick_seconds)
+                    self._wake_event.clear()
+                    continue
+                fatal_tick_error = None
             try:
                 self._tick()
                 self._record_tick_recovery()
             except Exception as exc:
-                if not self._record_tick_failure(exc):
-                    self._wake_event.wait(self.tick_seconds)
-                    self._wake_event.clear()
-                    continue
-                run = self.repository.get_active_run()
-                self.repository.add_event(
-                    run_id=str((run or {}).get("run_id") or ""),
-                    event_type="supervisor_error",
-                    severity="error",
-                    title="无人值守调度周期失败",
-                    message=f"{exc.__class__.__name__}: {exc}",
-                )
-                if run:
-                    operation = self._ensure_stop_operation(
-                        run,
-                        archive=False,
-                        stop_trigger="FATAL_ERROR",
-                        stop_reason=(
-                            "Supervisor 调度周期失败："
-                            f"{exc.__class__.__name__}"
-                        ),
-                        requested_by="supervisor",
-                        previous_state=str(run.get("state") or ""),
-                        next_state="ERROR",
-                        run_state="ERROR",
-                        requested_action="fatal_error",
-                    )
-                    if self._operation_is_user_stop(operation):
-                        self.repository.update_run(
-                            str(run["run_id"]),
-                            state="STOPPING",
-                            error_code="GROUND_UNATTENDED_TICK_FAILED",
-                            error_message=str(exc),
-                        )
-                    else:
-                        self.repository.update_run(
-                            str(run["run_id"]),
-                            error_code="GROUND_UNATTENDED_TICK_FAILED",
-                            error_message=str(exc),
-                        )
+                if self._record_tick_failure(exc):
+                    fatal_tick_error = exc
             self._wake_event.wait(self.tick_seconds)
             self._wake_event.clear()
+
+    def _persist_fatal_tick_failure(self, exc: Exception) -> None:
+        run = self.repository.get_active_run()
+        if run:
+            operation = self._ensure_stop_operation(
+                run,
+                archive=False,
+                stop_trigger="FATAL_ERROR",
+                stop_reason=(
+                    "Supervisor 调度周期失败："
+                    f"{exc.__class__.__name__}"
+                ),
+                requested_by="supervisor",
+                previous_state=str(run.get("state") or ""),
+                next_state="ERROR",
+                run_state="ERROR",
+                requested_action="fatal_error",
+            )
+            if self._operation_is_user_stop(operation):
+                self.repository.update_run(
+                    str(run["run_id"]),
+                    state="STOPPING",
+                    error_code="GROUND_UNATTENDED_TICK_FAILED",
+                    error_message=str(exc),
+                )
+            else:
+                self.repository.update_run(
+                    str(run["run_id"]),
+                    error_code="GROUND_UNATTENDED_TICK_FAILED",
+                    error_message=str(exc),
+                )
+        self.repository.add_event(
+            run_id=str((run or {}).get("run_id") or ""),
+            event_type="supervisor_error",
+            severity="error",
+            title="无人值守调度周期失败",
+            message=f"{exc.__class__.__name__}: {exc}",
+        )
 
     def _record_tick_failure(self, exc: Exception) -> bool:
         now = time.monotonic()
@@ -718,23 +804,119 @@ class GroundUnattendedSupervisor:
         self._tick_error_count = 0
         self._tick_consecutive_failure_count = 0
 
+    def _retry_pending_archives(self, *, exclude_run_id: str = "") -> None:
+        for archive in self.repository.list_archives():
+            if archive.get("archive_status") not in {"BUILDING", "FAILED"}:
+                continue
+            run_id = str(archive.get("run_id") or "")
+            if run_id == exclude_run_id:
+                continue
+            candidate = self.repository.get_run(run_id)
+            if not candidate:
+                continue
+            # A daily active directory can contain more than one stopped run
+            # after a same-day restart.  Retrying an older failed catalog while
+            # a newer run exists can publish a partial archive or reassign raw
+            # ownership across the day's runs.  Wait until the newer run has
+            # reached its own terminal boundary.
+            list_runs = getattr(self.repository, "list_runs", None)
+            if callable(list_runs):
+                newer_same_day = any(
+                    str(row.get("run_id") or "") != run_id
+                    and str(row.get("run_date") or "")
+                    == str(candidate.get("run_date") or "")
+                    and str(row.get("updated_at") or "")
+                    > str(candidate.get("updated_at") or "")
+                    and str(row.get("state") or "").upper()
+                    not in {"COMPLETED", "PARTIAL", "FAILED"}
+                    for row in list_runs(limit=500)
+                )
+                if newer_same_day:
+                    continue
+            active_dir = self.paths.ground_unattended_active_dir(
+                self.site_id, str(candidate["run_date"])
+            )
+            if not active_dir.is_dir():
+                continue
+            try:
+                result = self.archive_service.archive_run(
+                    run_id, self.repository.get_profile()
+                )
+            except Exception:
+                LOGGER.exception(
+                    "地面无人值守归档重试失败：site=%s run=%s", self.site_id, run_id
+                )
+                continue
+            if result.success:
+                operation = self.repository.latest_operation(run_id=run_id)
+                archive_row = self.repository.get_archive(result.archive_id) or {}
+                result_summary = dict(
+                    (operation or {}).get("result_summary") or {}
+                )
+                result_summary.update(
+                    {
+                        "archive_id": result.archive_id,
+                        "archive_status": str(
+                            archive_row.get("archive_status") or "READY"
+                        ),
+                        "archive_relative_path": str(
+                            archive_row.get("relative_path") or ""
+                        ),
+                        "archive_size_bytes": int(
+                            archive_row.get("archive_size_bytes") or 0
+                        ),
+                        "archive_sha256": str(archive_row.get("sha256") or ""),
+                        "active_cleanup_pending": bool(
+                            result.active_cleanup_pending
+                        ),
+                    }
+                )
+                now = self._now().isoformat(timespec="milliseconds")
+                self.repository.update_run(
+                    run_id,
+                    state="COMPLETED",
+                    error_code="",
+                    error_message="",
+                    summary_json=result_summary,
+                )
+                if (
+                    operation
+                    and str(operation.get("operation_type") or "").upper()
+                    == "STOP_AND_ARCHIVE"
+                    and str(operation.get("operation_state") or "").upper()
+                    == "FAILED"
+                ):
+                    self.repository.update_operation(
+                        str(operation["operation_id"]),
+                        operation_state="COMPLETED",
+                        operation_stage="COMPLETED",
+                        progress_percent=100,
+                        message="归档重试完成",
+                        completed_at=now,
+                        failure_code="",
+                        failure_reason="",
+                        result_summary=result_summary,
+                    )
+                self.repository.add_event(
+                    run_id=run_id,
+                    event_type="archive_retry_succeeded",
+                    severity="info",
+                    title="无人值守归档重试成功",
+                    message=result.message,
+                )
+
+    def _retry_pending_archives_if_due(self) -> None:
+        now = time.monotonic()
+        if now < self._next_archive_retry_monotonic:
+            return
+        self._next_archive_retry_monotonic = now + max(30.0, self.tick_seconds)
+        self._retry_pending_archives()
+
     def _recover_on_start(self) -> None:
         self._recover_syslog_batch_tasks()
         run = self.repository.get_active_run()
         if run is None:
-            for archive in self.repository.list_archives():
-                if archive.get("archive_status") not in {"BUILDING", "FAILED"}:
-                    continue
-                candidate = self.repository.get_run(str(archive["run_id"]))
-                if (
-                    candidate
-                    and self.paths.ground_unattended_active_dir(
-                        self.site_id, str(candidate["run_date"])
-                    ).is_dir()
-                ):
-                    self.archive_service.archive_run(
-                        str(candidate["run_id"]), self.repository.get_profile()
-                    )
+            self._retry_pending_archives()
             self._reconcile_incomplete_operations_without_active_run()
             return
         profile = self.repository.get_profile()
@@ -1001,9 +1183,14 @@ class GroundUnattendedSupervisor:
                     "ap_identity_revision": ap_identity_revision,
                 }
             )
+            scheduling_paused = (
+                str(run.get("state") or "").upper() == "PAUSED"
+                or bool(run.get("paused"))
+            )
             self.repository.update_run(
                 str(run["run_id"]),
-                state="RUNNING",
+                state="PAUSED" if scheduling_paused else "RUNNING",
+                paused=scheduling_paused,
                 error_code="",
                 error_message="",
                 summary_json=run_summary,
@@ -1064,7 +1251,9 @@ class GroundUnattendedSupervisor:
 
     def _recover_syslog_batch_tasks(self) -> None:
         if self.task_service is None:
+            self._syslog_batch_recovery_pending = False
             return
+        recovery_pending = False
         try:
             tasks = self.task_service.list_tasks(
                 statuses={
@@ -1075,8 +1264,9 @@ class GroundUnattendedSupervisor:
                 limit=1000,
                 site_name=self.site_id,
             )
-        except (AttributeError, TypeError, RuntimeError):
+        except Exception:
             LOGGER.warning("无法读取 Syslog 批次任务以恢复待处理设备", exc_info=True)
+            self._syslog_batch_recovery_pending = True
             return
         active_run = self.repository.get_active_run()
         run_schedulable = str((active_run or {}).get("state") or "").upper() in {
@@ -1088,12 +1278,15 @@ class GroundUnattendedSupervisor:
             task_id = str(getattr(task, "task_id", "") or "")
             if not task_id:
                 continue
+            if task_id in self._syslog_task_progress:
+                continue
             try:
                 events = self.task_service.list_events(
                     task_id, limit=2000, site_name=self.site_id
                 )
-            except (AttributeError, TypeError, RuntimeError, KeyError):
+            except Exception:
                 LOGGER.warning("无法读取 Syslog 批次事件 task_id=%s", task_id, exc_info=True)
+                recovery_pending = True
                 continue
             queued: dict[str, dict[str, str]] = {}
             completed: dict[str, dict[str, str]] = {}
@@ -1169,6 +1362,18 @@ class GroundUnattendedSupervisor:
                 self._finish_syslog_task(task_id)
                 self._syslog_task_progress.pop(task_id, None)
                 self._syslog_task_devices.pop(task_id, None)
+        self._syslog_batch_recovery_pending = recovery_pending
+
+    def _retry_syslog_batch_recovery_if_due(self) -> None:
+        if not self._syslog_batch_recovery_pending:
+            return
+        now = time.monotonic()
+        if now < self._next_syslog_batch_recovery_monotonic:
+            return
+        self._next_syslog_batch_recovery_monotonic = now + max(
+            30.0, self.tick_seconds
+        )
+        self._recover_syslog_batch_tasks()
 
     @staticmethod
     def _main_link_recovery_state(event: dict[str, Any]) -> str:
@@ -1186,6 +1391,25 @@ class GroundUnattendedSupervisor:
         return f"{event_type}:{endpoint}" if endpoint else event_type
 
     def _reconcile_incomplete_operations_without_active_run(self) -> None:
+        self._operation_recovery_pending = False
+        try:
+            self._reconcile_incomplete_operations_without_active_run_once()
+        except Exception:
+            self._operation_recovery_pending = True
+            raise
+
+    def _retry_incomplete_operation_recovery_if_due(self) -> None:
+        if not getattr(self, "_operation_recovery_pending", False):
+            return
+        now = time.monotonic()
+        if now < getattr(self, "_next_operation_recovery_monotonic", 0.0):
+            return
+        self._next_operation_recovery_monotonic = now + max(
+            30.0, self.tick_seconds
+        )
+        self._reconcile_incomplete_operations_without_active_run()
+
+    def _reconcile_incomplete_operations_without_active_run_once(self) -> None:
         completed_at = self._now().isoformat(timespec="milliseconds")
         for operation in self.repository.list_operations(active_only=True):
             operation_id = str(operation["operation_id"])
@@ -1207,19 +1431,62 @@ class GroundUnattendedSupervisor:
             archive_status = str((archive or {}).get("archive_status") or "").upper()
             run_state = str((run or {}).get("state") or "").upper()
 
-            completed = bool(
-                run
-                and run_state == "COMPLETED"
-                and (
-                    operation_type == "STOP"
-                    or (
-                        operation_type == "STOP_AND_ARCHIVE"
-                        and archive_status == "READY"
-                    )
+            result_summary = dict(operation.get("result_summary") or {})
+            stop_failures = result_summary.get("stop_failures")
+            recorded_stop_failure = next(
+                (item for item in stop_failures if isinstance(item, dict)), {}
+            ) if isinstance(stop_failures, list) else {}
+            stop_failure_code = ""
+            stop_failure_reason = ""
+            stop_proven = False
+            if operation_type == "STOP" and run and run_state == "COMPLETED":
+                # Run COMPLETED closes its lifecycle, including degraded
+                # drains. Only the persisted finalization receipt can prove
+                # a successful stop after the operation's last write is lost.
+                stop_failure_code = str(
+                    run.get("error_code") or operation.get("failure_code")
+                    or recorded_stop_failure.get("code") or ""
                 )
+                stop_failure_reason = str(
+                    run.get("error_message") or operation.get("failure_reason")
+                    or recorded_stop_failure.get("message") or ""
+                )
+                stop_proven = (
+                    bool(run.get("actual_ended_at"))
+                    and isinstance(stop_failures, list) and not stop_failures
+                    and not stop_failure_code and not stop_failure_reason
+                )
+            if (
+                operation_type == "STOP_AND_ARCHIVE" and run and run_state == "COMPLETED"
+                and archive_status != "READY" and operation.get("operation_stage") == "FINALIZING"
+                and result_summary.get("run_id") == run_id and bool(run.get("actual_ended_at"))
+                and isinstance(stop_failures, list)
+            ):
+                # An interrupted terminal operation update must not erase an
+                # exact, already recorded Syslog failure. Require agreement
+                # between the same run's end record and finalization receipt.
+                code, reason = run.get("error_code"), run.get("error_message")
+                if (
+                    type(code) is str and code in {
+                        "SYSLOG_RAW_INCOMPLETE",
+                        "SYSLOG_PROJECTION_DEFERRED",
+                        "SYSLOG_INGRESS_RECOVERY_REQUIRED",
+                        "SYSLOG_STOP_TIMEOUT",
+                    }
+                    and type(reason) is str and bool(reason.strip())
+                    and any(
+                        isinstance(item, dict) and item.get("component") == "syslog"
+                        and item.get("state") in {"FAILED", "TIMED_OUT"}
+                        and item.get("code") == code and item.get("message") == reason
+                        for item in stop_failures
+                    )
+                ):
+                    stop_failure_code, stop_failure_reason = code, reason
+            completed = bool(
+                run and run_state == "COMPLETED"
+                and (stop_proven or (operation_type == "STOP_AND_ARCHIVE" and archive_status == "READY"))
             )
             if completed:
-                result_summary = dict(operation.get("result_summary") or {})
                 if archive:
                     result_summary.update(
                         {
@@ -1234,6 +1501,10 @@ class GroundUnattendedSupervisor:
                             "archive_sha256": str(archive.get("sha256") or ""),
                         }
                     )
+                    if operation_type == "STOP_AND_ARCHIVE" and archive_status == "READY":
+                        # Recover the recorded cleanup outcome; do not retry
+                        # deletion or infer it from the archive's READY status.
+                        result_summary["active_cleanup_pending"] = bool(archive.get("active_cleanup_pending"))
                 self.repository.update_operation(
                     operation_id,
                     operation_state="COMPLETED",
@@ -1247,11 +1518,12 @@ class GroundUnattendedSupervisor:
                 )
                 continue
 
-            reason = (
-                "Backend 重启时未找到可恢复的活动运行"
-                if run is None or run_state != "COMPLETED"
-                else "运行已结束，但停止并归档未形成 READY 归档"
-            )
+            if run is None or run_state != "COMPLETED":
+                reason = "Backend 重启时未找到可恢复的活动运行"
+            elif operation_type == "STOP":
+                reason = stop_failure_reason or "运行已结束，但没有可核验的正常停止回执"
+            else:
+                reason = stop_failure_reason or "运行已结束，但停止并归档未形成 READY 归档"
             self.repository.update_operation(
                 operation_id,
                 operation_state="FAILED",
@@ -1259,7 +1531,7 @@ class GroundUnattendedSupervisor:
                 progress_percent=100,
                 message=reason,
                 completed_at=completed_at,
-                failure_code="GROUND_OPERATION_RECOVERY_INCOMPLETE",
+                failure_code=stop_failure_code or "GROUND_OPERATION_RECOVERY_INCOMPLETE",
                 failure_reason=reason,
             )
             if run_id:
@@ -1273,13 +1545,25 @@ class GroundUnattendedSupervisor:
                 )
 
     def _tick(self) -> None:
+        if getattr(self, "_startup_recovery_pending", False):
+            self._recover_on_start()
+            self._startup_recovery_pending = False
         self._collect_config_checks()
         self._handle_archive_deletes()
+        while self.task_scheduler.run_once("GROUND_ORCHESTRATION") is not None:
+            pass
         self._handle_commands()
         profile = self.repository.get_profile()
         now = self._now()
         run = self.repository.get_active_run()
         self._schedule_arp_poll(profile, run)
+        self._retry_syslog_batch_recovery_if_due()
+        if str((run or {}).get("state") or "").upper() == "STARTING":
+            self._recover_on_start()
+            return
+        if run is None:
+            self._retry_pending_archives_if_due()
+            self._retry_incomplete_operation_recovery_if_due()
 
         # An explicit per-AC start is allowed to run without a ground run;
         # ordinary default AC collectors are materialized only when a run is
@@ -1458,27 +1742,16 @@ class GroundUnattendedSupervisor:
                 and run is not None
                 and str(run.get("state") or "").upper() == "RUNNING"
             ):
-                self.repository.update_run(
-                    str(run["run_id"]), state="PAUSED", paused=True
-                )
-                self.repository.add_event(
-                    run_id=str(run["run_id"]),
-                    event_type="scheduling_paused",
-                    title="深度采集调度已暂停",
-                    message="全车心跳检测与 AC 轮询继续运行。",
+                self.repository.set_run_scheduling_paused(
+                    str(run["run_id"]), expected_state="RUNNING", paused=True
                 )
             elif (
                 command.action == "resume"
                 and run is not None
                 and str(run.get("state") or "").upper() == "PAUSED"
             ):
-                self.repository.update_run(
-                    str(run["run_id"]), state="RUNNING", paused=False
-                )
-                self.repository.add_event(
-                    run_id=str(run["run_id"]),
-                    event_type="scheduling_resumed",
-                    title="深度采集调度已继续",
+                self.repository.set_run_scheduling_paused(
+                    str(run["run_id"]), expected_state="PAUSED", paused=False
                 )
             elif command.action == "stop" and run is not None:
                 self._manual_start = False
@@ -2933,21 +3206,33 @@ class GroundUnattendedSupervisor:
             timeout_seconds=_SYSLOG_STOP_TIMEOUT_SECONDS
         )
         if not bool(syslog_result.get("success")):
+            deferred = bool(syslog_result.get("projection_deferred_count") and syslog_result.get("data_complete")
+                            and not syslog_result.get("alive_thread_names"))
+            ingress_pending = bool(
+                not syslog_result.get("alive_thread_names")
+                and (syslog_result.get("ingress_spool_bytes")
+                     or syslog_result.get("ingress_spool_state") == "RECOVERY_REQUIRED")
+            )
+            if ingress_pending:
+                code = "SYSLOG_INGRESS_RECOVERY_REQUIRED"
+                message = "Syslog 入口暂存尚未确认，已保留供恢复，未完成归档"
+            elif deferred:
+                code = "SYSLOG_PROJECTION_DEFERRED"
+                message = "Syslog 原始记录已保存，部分结构化解析待恢复，未完成归档"
+            else:
+                code = "SYSLOG_STOP_TIMEOUT"
+                message = "Syslog 接收线程或队列未能安全停止"
+            stop_state = "FAILED" if deferred or ingress_pending else "TIMED_OUT"
             component_failures.append(
-                {
-                    "component": "syslog",
-                    "code": "SYSLOG_STOP_TIMEOUT",
-                    "message": "Syslog 接收线程或队列未能安全停止",
-                    "state": "TIMED_OUT",
-                }
+                {"component": "syslog", "code": code, "message": message, "state": stop_state}
             )
             self._operation_progress(
                 operation_id,
                 stage="STOPPING_SYSLOG",
                 percent=45,
-                message="Syslog 停止超时，继续核对原始文件",
+                message=message,
                 result={
-                    "syslog_stop_state": "TIMED_OUT",
+                    "syslog_stop_state": "INGRESS_RECOVERY_REQUIRED" if ingress_pending else "PROJECTION_DEFERRED" if deferred else stop_state,
                     "ping": ping_result,
                     "syslog": syslog_result,
                 },
@@ -2964,6 +3249,14 @@ class GroundUnattendedSupervisor:
                     "syslog": syslog_result,
                 },
             )
+        active_dir = self.paths.ground_unattended_active_dir(self.site_id, str(run["run_date"]))
+        if syslog_result.get("data_complete") is False or pending_ingress_evidence(active_dir, run_id):
+            component_failures.append({
+                "component": "syslog",
+                "code": "SYSLOG_RAW_INCOMPLETE",
+                "message": "Syslog 原始接收记录存在缺口，不能报告完整归档",
+                "state": "FAILED",
+            })
         self._operation_progress(
             operation_id,
             stage="CLOSING_FILES",
@@ -3131,6 +3424,11 @@ class GroundUnattendedSupervisor:
                     ),
                 }
             )
+            if archive_result.ownership_conflict:
+                result_summary["archive_ownership_conflict"] = {
+                    "run_ids": list(archive_result.conflicting_run_ids),
+                    "more_runs": archive_result.more_conflicting_runs,
+                }
             operation_completed_at = self._now().isoformat(
                 timespec="milliseconds"
             )
@@ -3216,6 +3514,7 @@ class GroundUnattendedSupervisor:
         self._last_valid_ping_targets = {}
         self._last_processed_snapshot_id_by_controller = {}
         self._syslog_recovery_pending = False
+        self._retry_pending_archives(exclude_run_id=run_id)
 
 
     def _operation_progress(
@@ -3344,6 +3643,8 @@ class GroundUnattendedSupervisor:
                     or os.environ.get("NETCONSOLE_GROUND_SYSLOG_TCP") == "1"
                 ),
                 queue_capacity=profile.udp_queue_capacity,
+                ingress_spool_budget_kib=os.environ.get(INGRESS_SPOOL_ENV),
+                ingress_spool_reserve_bytes=int(profile.storage_critical_free_gb * 1024**3),
                 flush_records=profile.raw_flush_record_count,
                 flush_interval_seconds=profile.raw_flush_interval_seconds,
                 event_batch_size=profile.event_batch_size,

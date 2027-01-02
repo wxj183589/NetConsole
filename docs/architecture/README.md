@@ -1,5 +1,7 @@
 # 架构专题
 
+[V2 正式架构与证据](netconsole-v2/README.md) · [产品构建](../release/BUILD_AND_RELEASE.md)
+
 ## 用途与边界
 
 本目录维护当前 Electron Desktop + Vue Renderer + FastAPI/Python Core 架构的专题规则。总体分层以 [当前架构](../ARCHITECTURE.md) 为入口；历史迁移映射只在 [归档](../archive/README.md) 中保存。
@@ -14,6 +16,7 @@
 - [Refactor Map](./REFACTOR_MAP.md)：当前技术债务、永久入口与集成门。
 - [External Tools](./EXTERNAL_TOOL_COLLECTION.md)：第三方工具注册与受控启动。
 - [Storage Authority And Lifecycle ADR](./ADR-storage-authority-and-lifecycle.md)：全局存储分类、authority、owner、No-Reinflation 与生产边界。
+- [V2 原生 Product 运行规范](./NETCONSOLE_V2_NATIVE_PRODUCT.md)：正式入口、四库、整数身份、FIT-AP 和采集边界。
 
 ## 依赖关系
 

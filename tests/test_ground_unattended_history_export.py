@@ -95,3 +95,24 @@ def test_history_export_api_process_artifact_and_filter_validation(tmp_path: Pat
             assert all(row["mr_id"] == "mr-ct" and row["ts"] for row in payload["items"])
         else:
             assert len(list(csv.reader(download.content.decode("utf-8-sig").splitlines()))) >= 4
+
+
+def test_history_api_exposes_dual_time_and_raw_reference(tmp_path: Path) -> None:
+    paths = PathResolver(tmp_path / "app", tmp_path / "data")
+    app = create_app(paths=paths)
+    repo = _seed(paths.ground_unattended_db_path("demo"), 1)
+    repo.add_event(
+        run_id="history-run", train_id="train-1", mr_id="mr-ct", event_type="mr_offline",
+        title="offline", message="evidence",
+        ts="2026-11-07T08:00:00+08:00",
+        details={"mr_role": "CT", "device_time": "2026-11-07T07:59:59+08:00", "received_at": "2026-11-07T08:00:01+08:00", "raw_file_id": "raw-1", "raw_line_number": 3},
+    )
+    with TestClient(app) as client:
+        response = client.get("/api/rail-transit/ground-unattended/history", params={"data_type": "timeline", "sort_order": "asc"})
+    assert response.status_code == 200
+    item = next(row for row in response.json()["items"] if row["event_type"] == "mr_offline" and row["summary"] == "offline evidence")
+    assert item["event_at"] == "2026-11-07T08:00:00+08:00"
+    assert item["time_semantic"] == "receive_time"
+    assert item["device_time"] == "2026-11-07T07:59:59+08:00"
+    assert item["received_at"] == "2026-11-07T08:00:01+08:00"
+    assert item["raw_ref"] == "raw-1#line=3"

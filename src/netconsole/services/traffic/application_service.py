@@ -541,17 +541,6 @@ def _tcp_port_config_from_dict(value: dict[str, Any]) -> TcpPortTestConfig:
     )
 
 
-def _controller_task_type(run: TrafficRun) -> str:
-    prefix = "traffic_local"
-    suffix = {
-        TrafficTestType.IPERF_SERVER: "iperf_server",
-        TrafficTestType.IPERF_CLIENT: "iperf_client",
-        TrafficTestType.HIGH_FREQUENCY_PING: "fping",
-        TrafficTestType.TCP_PORT_TEST: "tcp_port_test",
-    }[run.test_type]
-    return f"{prefix}_{suffix}"
-
-
 def _task_name(run: TrafficRun) -> str:
     return {
         TrafficTestType.IPERF_SERVER: "iPerf 服务端",

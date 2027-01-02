@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 
 import { flushPromises, mount } from '@vue/test-utils'
+import ElementPlus from 'element-plus'
 import { createPinia } from 'pinia'
 import { defineComponent, h, KeepAlive, nextTick, ref, useAttrs, type Component } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -70,6 +71,7 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: mocks.routerPush, replace: mocks.routerReplace }),
 }))
 
+import type { NcTableColumn } from '../../components/table/NcTableColumn'
 import OnlineMrAnalysisView from './OnlineMrAnalysisView.vue'
 import source from './OnlineMrAnalysisView.vue?raw'
 
@@ -826,6 +828,63 @@ describe('Online MR analysis view behavior', () => {
     expect(mocks.queryOnlineMrBusinessTable).toHaveBeenCalledWith('session-1', 'link_detail', expect.objectContaining({ limit: 500, offset: 0 }))
     expect(wrapper.text()).toContain('暂无链路明细')
     wrapper.unmount()
+  })
+
+  it('renders raw device reports, collector-only fallback and unknown old DTOs in the real main-link table', async () => {
+    const observed = '2026-11-01 10:00:04.000'
+    const shared = { radio: 1, link_state: 'ACTIVE' }
+    const rows = [
+      { ...shared, peer_mac: '0200-0000-0101', device_time: '2026-11-01 09:59:59', time_evidence: {
+        basis: 'device_report', reported_device_clock: '09:59:59 UTC Sun 11/01/2026', collector_time: observed,
+      } },
+      { ...shared, peer_mac: '0200-0000-0102', device_time: '2026-11-01 09:59:58', time_evidence: {
+        basis: 'device_report', reported_device_clock: '09:59:58 CST Sun 11/01/2026', collector_time: observed,
+      } },
+      { ...shared, peer_mac: '0200-0000-0103', device_time: '2026-11-01 10:00:05.000', time_evidence: {
+        basis: 'collector_prefix', reported_device_clock: null, collector_time: '2026-11-01 10:00:05.000',
+      } },
+      { ...shared, peer_mac: '0200-0000-0104', device_time: '2026-11-01 10:00:06.000', time_evidence: {
+        basis: 'unconfirmed', reported_device_clock: null, collector_time: '2026-11-01 10:00:06.000',
+      } },
+      { ...shared, peer_mac: '0200-0000-0105', device_time: '2026-11-01 10:00:07.000' },
+      { ...shared, peer_mac: '0200-0000-0106', device_time: null },
+    ]
+    mocks.queryOnlineMrBusinessTable.mockResolvedValueOnce({
+      table: 'main_link', rows, limit: 500, offset: 0, returned_count: 6, next_offset: 6, has_more: false,
+    })
+    vi.stubGlobal('ResizeObserver', class { observe() {}; disconnect() {} })
+    const wrapper = mount(OnlineMrAnalysisView, {
+      attachTo: document.body,
+      global: {
+        plugins: [createPinia(), ElementPlus],
+        stubs: { ...stubs, NcDataTable: false },
+        directives: { loading: () => undefined },
+      },
+    })
+    try {
+      await flushPromises()
+      expect(mocks.queryOnlineMrBusinessTable).not.toHaveBeenCalled()
+      await wrapper.get('[data-testid="main-link-tab"]').trigger('click')
+      await flushPromises()
+      expect(mocks.queryOnlineMrBusinessTable).toHaveBeenCalledTimes(1)
+      const table = wrapper.findAllComponents({ name: 'NcDataTable' }).find((node) => node.props('tableId') === 'online-mr-analysis-mesh-link')
+      if (!table) throw new Error('main-link table did not mount')
+      expect(table.findAll('th .cell').map((node) => node.text())).toContain('时间及来源')
+      expect(table.findAll('.el-table__body-wrapper tbody tr').map((row) => row.findAll('td .cell')[1]?.text())).toEqual([
+        `设备报告 09:59:59 UTC Sun 11/01/2026；采集前缀 ${observed}`,
+        `设备报告 09:59:58 CST Sun 11/01/2026；采集前缀 ${observed}`,
+        '采集前缀 2026-11-01 10:00:05.000（设备时间未知）',
+        '兼容时间 2026-11-01 10:00:06.000（来源未确认）',
+        '兼容时间 2026-11-01 10:00:07.000（来源未确认）',
+        '时间未确认',
+      ])
+      const timeColumn = (table.props('columns') as NcTableColumn[])[1]
+      expect(timeColumn).toMatchObject({ key: 'device_time', valueType: 'datetime' })
+      expect(timeColumn.sortable).toBeUndefined()
+    } finally {
+      wrapper.unmount()
+      vi.unstubAllGlobals()
+    }
   })
 
   it('keeps the selected session, active tab, and loaded tables across KeepAlive navigation', async () => {

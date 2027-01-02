@@ -1,0 +1,133 @@
+{
+  "builds": {
+    "legacy": 8,
+    "narrow": 8,
+    "none": 16
+  },
+  "live_snapshots": {
+    "legacy": 8,
+    "narrow": 1,
+    "none": 0
+  },
+  "queries": 48,
+  "read_metrics": {
+    "legacy": {
+      "first": {
+        "process_cpu_ms": 683.661,
+        "selects": 600,
+        "median_ms": 85.57
+      },
+      "repeat": {
+        "process_cpu_ms": 131.247,
+        "selects": 72,
+        "median_ms": 15.936
+      }
+    },
+    "narrow": {
+      "first": {
+        "process_cpu_ms": 671.88,
+        "selects": 600,
+        "median_ms": 83.03
+      },
+      "repeat": {
+        "process_cpu_ms": 164.677,
+        "selects": 72,
+        "median_ms": 21.943
+      }
+    },
+    "none": {
+      "first": {
+        "process_cpu_ms": 760.798,
+        "selects": 600,
+        "median_ms": 89.889
+      },
+      "repeat": {
+        "process_cpu_ms": 837.264,
+        "selects": 600,
+        "median_ms": 102.09
+      }
+    }
+  },
+  "row_graph_lower_bound_bytes": {
+    "legacy": 441190,
+    "narrow": 63852,
+    "none": 0
+  },
+  "wall_ms": {
+    "legacy": {
+      "first": [
+        92.56,
+        78.011,
+        84.276,
+        70.902,
+        86.865,
+        78.32,
+        105.488,
+        87.321
+      ],
+      "repeat": [
+        6.749,
+        30.419,
+        6.889,
+        21.776,
+        7.781,
+        22.149,
+        10.095,
+        25.435
+      ]
+    },
+    "narrow": {
+      "first": [
+        96.081,
+        79.246,
+        71.433,
+        75.647,
+        98.468,
+        77.859,
+        86.815,
+        89.181
+      ],
+      "repeat": [
+        7.12,
+        20.648,
+        20.465,
+        19.61,
+        23.717,
+        23.238,
+        26.248,
+        23.791
+      ]
+    },
+    "none": {
+      "first": [
+        142.691,
+        101.223,
+        70.733,
+        83.253,
+        73.253,
+        119.158,
+        75.942,
+        96.525
+      ],
+      "repeat": [
+        94.698,
+        95.413,
+        135.667,
+        89.255,
+        113.38,
+        114.29,
+        98.758,
+        105.422
+      ]
+    }
+  },
+  "fixture": {
+    "sites": 2,
+    "switches_per_site": 1,
+    "interfaces_per_switch": 16,
+    "optical_revisions_in_primary_run": 8,
+    "requests_per_revision_per_arm": 2,
+    "time_scope": "single shared Linux process; service DTO, not HTTP timing",
+    "selects": "SQL statements starting with SELECT traced through Database.connect/connect_readonly during timed requests"
+  }
+}

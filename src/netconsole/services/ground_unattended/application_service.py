@@ -9,9 +9,10 @@ import re
 import shutil
 import sqlite3
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Lock
 from time import monotonic
 from typing import Any, Protocol
 
@@ -19,13 +20,26 @@ from netconsole.core import app_logger
 from netconsole.core.database import Database
 from netconsole.core.model_projection import project_row_for_model
 from netconsole.core.paths import PathResolver
+from netconsole.core.runtime_environment import production_write_allowed, runtime_mode
+from netconsole.core.runtime_mode import DataEnvironmentMode, RuntimeMode
+from netconsole.core.v2_collection_engine import CollectionMode
 from netconsole.models.task_state import TaskState
 from netconsole.services.site_manager import SiteManager
+from netconsole.services.ground_unattended.archive_service import FOREIGN_RAW_BLOCKED_MESSAGE
 from netconsole.services.ground_unattended.heartbeat_supervisor import HEARTBEAT_STREAM_ID
 from netconsole.models.api.ground_unattended import (
     GroundApIdentityDiagnosticsDTO,
     GroundActionResponseDTO,
+    GroundStopActionResponseDTO,
+    GroundExecutionModesDTO,
+    GroundReplaySource,
+    GroundReplayPreflightDTO,
+    GroundModeAvailabilityDTO,
+    GroundModeRunStatusDTO,
+    GroundModeResourceDTO,
+    GROUND_V2_RUN_ID_PATTERN,
     GroundArchiveDTO,
+    GroundArchiveOutcomeDTO,
     GroundArchiveDetailDTO,
     GroundArchiveFileDTO,
     GroundArchivePageDTO,
@@ -101,6 +115,7 @@ from netconsole.models.api.ground_unattended import (
 )
 from netconsole.repositories.ground_probe_facts import GroundProbeFactsRepository
 from netconsole.repositories.ground_unattended_repository import (
+    GroundRunNoLongerActiveError,
     GroundUnattendedRepository,
 )
 from netconsole.services.ground_unattended.deep_scheduler import (
@@ -110,6 +125,7 @@ from netconsole.services.ground_unattended.ap_resolver import (
     GroundApDisplayResolver,
 )
 from netconsole.services.ap_identity import ApIdentityMapService
+from netconsole.services.ground_unattended.errors import GroundUnattendedError
 from netconsole.services.ground_unattended.inventory import TrainInventorySyncService
 from netconsole.services.ground_unattended.identity import (
     GroundIdentityResolutionError,
@@ -140,6 +156,16 @@ from netconsole.services.ground_unattended.quick_ping import (
     QuickPingTarget,
 )
 from netconsole.services.ground_unattended.history_query import GroundHistoryQueryError, GroundHistoryQueryService
+from netconsole.services.ground_unattended.history_v2_heartbeat import query_pinned_heartbeat
+from netconsole.services.ground_unattended.history_v2_quick_ping import QuickPingBatchReader, query_pinned_quick_ping
+from netconsole.services.ground_unattended.history_v2_syslog import query_pinned_syslog
+from netconsole.services.ground_unattended.timeline_projection import (
+    merge_timeline_rows,
+    project_event_times,
+    quick_ping_timeline_rows,
+    source_for_event,
+)
+from netconsole.services.ground_unattended.v2_mode_ports import GroundV2ModePorts
 from netconsole.services.ground_unattended.syslog_runtime import (
     WmeshRealtimeParser,
 )
@@ -171,14 +197,6 @@ class DesktopActionPort(Protocol):
         *,
         expect_directory: bool,
     ) -> DesktopActionResultPort: ...
-
-
-class GroundUnattendedError(ValueError):
-    def __init__(self, code: str, message: str, *, status_code: int = 422) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.status_code = status_code
 
 
 def _syslog_position_projection(
@@ -243,12 +261,18 @@ class GroundUnattendedApplicationService:
         ap_identity_query_service: ApIdentityMapService | None = None,
         quick_ping_service: QuickPingService | None = None,
         task_service: TaskApplicationService | None = None,
+        v2_mode_ports: GroundV2ModePorts | None = None,
+        legacy_collection_blocked: bool = False,
     ) -> None:
         self.paths = paths
         self.site_id = site_id
         self.repository = repository
         self.supervisor = supervisor
         self.task_service = task_service
+        self.v2_mode_ports = v2_mode_ports or GroundV2ModePorts()
+        self._legacy_collection_disabled_at_init = self._legacy_collection_disabled()
+        self._legacy_collection_blocked = legacy_collection_blocked
+        self._resource_sample_lock = Lock()
         self.quick_ping = quick_ping_service or QuickPingService(
             site_id=site_id,
             output_root=paths.ground_unattended_root(site_id),
@@ -445,6 +469,17 @@ class GroundUnattendedApplicationService:
         except ValueError as exc:
             raise GroundUnattendedError("GROUND_PROBE_REPORT_INVALID", str(exc), status_code=422) from exc
 
+    def vehicle_quality_report(
+        self, site_id: str, *, page: int = 1, page_size: int = 100, **query,
+    ) -> dict:
+        self._require_site(site_id)
+        try:
+            return GroundProbeFactsRepository.alongside(
+                self.repository.db_path, site_id,
+            ).vehicle_quality_report(page=page, page_size=page_size, **query)
+        except ValueError as exc:
+            raise GroundUnattendedError("GROUND_VEHICLE_QUALITY_INVALID", str(exc), status_code=422) from exc
+
     def history(
         self, site_id: str, *, data_type: str = "", run_id: str = "", train_id: str = "",
         mr_id: str = "", mr_role: str = "", event_type: str = "", start_at: str = "", end_at: str = "",
@@ -462,6 +497,43 @@ class GroundUnattendedApplicationService:
         except GroundHistoryQueryError as exc:
             raise GroundUnattendedError(exc.code, exc.message, status_code=exc.status_code) from exc
         return GroundHistoryPageDTO.model_validate(result)
+
+    def _v2_history_available(self, read) -> bool:
+        return (
+            self._isolated_modes_enabled()
+            and os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") == "0"
+            and callable(read)
+            and self._replay_scope_valid()
+        )
+
+    def history_v2_syslog(self, site_id: str, *, expected_site_id: str, **query) -> GroundHistoryPageDTO:
+        return self.history_v2_pinned(site_id, projection="v2_syslog", expected_site_id=expected_site_id, **query)
+
+    def history_v2_pinned(self, site_id: str, *, projection: str, expected_site_id: str, **query) -> GroundHistoryPageDTO:
+        self._require_site(site_id)
+        if not expected_site_id:
+            raise GroundUnattendedError(
+                "GROUND_EXPECTED_SITE_REQUIRED", "V2 历史预览必须明确目标局点", status_code=422,
+            )
+        if expected_site_id != site_id:
+            raise GroundUnattendedError("GROUND_SITE_CHANGED", "当前局点已切换，请重新加载", status_code=409)
+        if projection == "v2_quick_ping":
+            read, query_history = self.v2_mode_ports.quick_ping_history, query_pinned_quick_ping
+        elif projection == "v2_syslog":
+            read, query_history = self.v2_mode_ports.syslog_history, query_pinned_syslog
+        elif projection == "v2_heartbeat":
+            read, query_history = self.v2_mode_ports.heartbeat_history, query_pinned_heartbeat
+        else:
+            raise GroundUnattendedError("GROUND_V2_HISTORY_UNAVAILABLE", "未登记的历史来源", status_code=422)
+        if not self._v2_history_available(read):
+            kind = {"v2_syslog": "Syslog", "v2_quick_ping": "快 Ping", "v2_heartbeat": "Heartbeat"}[projection]
+            raise GroundUnattendedError(
+                "GROUND_V2_HISTORY_UNAVAILABLE", f"当前局点未登记 V2 {kind} 历史，不会退回旧索引", status_code=409,
+            )
+        try:
+            return query_history(read, site_id, **query)
+        except GroundHistoryQueryError as exc:
+            raise GroundUnattendedError(exc.code, exc.message, status_code=exc.status_code) from exc
 
     def close(self) -> None:
         """Stop site-scoped diagnostic workers owned by this application service."""
@@ -1056,17 +1128,7 @@ class GroundUnattendedApplicationService:
         sent_count = success_count = lost_count = 0
         weighted_rtt = 0.0
         latest_sample_at = ""
-        loss_events_by_mr = (
-            self.repository.list_ping_loss_intervals_by_mr(
-                resolved_id, (mr.mr_uuid for mr in mrs), limit_per_mr=200,
-                started_after=str(state["data_cleared_at"]),
-            )
-            if resolved_id
-            else {}
-        )
         for mr in mrs:
-            if resolved_id:
-                mr.loss_events = loss_events_by_mr.get(mr.mr_uuid, [])
             for ip in mr.ip_states:
                 sent_count += int(ip.sent_count or 0)
                 success_count += int(ip.received_count or 0)
@@ -1077,7 +1139,7 @@ class GroundUnattendedApplicationService:
                     candidate = ip.last_probe_at or ip.last_success_at
                     if candidate > latest_sample_at:
                         latest_sample_at = candidate
-        profile_stage("statistics_and_loss_events")
+        profile_stage("statistics")
         has_samples = sent_count > 0 or success_count > 0 or lost_count > 0
         run_state = runtime.state if is_current else str((run or {}).get("state") or "").upper()
         if not inventory:
@@ -1143,6 +1205,17 @@ class GroundUnattendedApplicationService:
         trains = trains[(page - 1) * page_size:page * page_size]
         selected_ids = {row.train_id for row in trains}
         mrs = [row for row in mrs if row.train_id in selected_ids]
+        # Loss intervals are detail payloads, not input to the global
+        # statistics, search or ordering. Enrich only the MRs returned on
+        # this page, including both roles of a selected train.
+        if resolved_id and mrs:
+            loss_events_by_mr = self.repository.list_ping_loss_intervals_by_mr(
+                resolved_id, (mr.mr_uuid for mr in mrs), limit_per_mr=200,
+                started_after=str(state["data_cleared_at"]),
+            )
+            for mr in mrs:
+                mr.loss_events = loss_events_by_mr.get(mr.mr_uuid, [])
+        profile_stage("page_loss_events")
         from netconsole.services.rail_transit.engineering_context_query_service import EngineeringContextQueryService
         from netconsole.models.api.device_detail import DeviceEngineeringContextDTO
         engineering = EngineeringContextQueryService(self.paths)
@@ -1258,11 +1331,16 @@ class GroundUnattendedApplicationService:
             start=series_start,
             end=end,
         )
-        # Heartbeat playback must retain every real sample in the bounded
-        # 24-hour window. The generic Ping query prioritizes loss points when
-        # downsampling, which can make a mixed-success window look falsely red.
-        series = self.ping_series(site_id, run_id=source_run_id, mr_id=mr_uuid,
-                                  start_time=series_start.isoformat(), end_time=end.isoformat(), max_points=10000)
+        # Use the largest bounded display budget. For historical playback a
+        # full primary loss bucket must not erase all proven backup failures.
+        playback_targets = tuple(
+            address for address in (mr.management_ip, mr.backup_management_ip) if address
+        ) if data_mode == "HISTORICAL_PLAYBACK" else ()
+        series = self.ping_series(
+            site_id, run_id=source_run_id, mr_id=mr_uuid,
+            start_time=series_start.isoformat(), end_time=end.isoformat(), max_points=10000,
+            heartbeat_loss_targets=playback_targets,
+        )
         if source_run_id != heartbeat.run_id:
             series = series.model_copy(update={
                 "active": False,
@@ -1582,8 +1660,185 @@ class GroundUnattendedApplicationService:
             updated_at=datetime.now().astimezone().isoformat(timespec="milliseconds"),
         )
 
-    def start_now(self, site_id: str) -> GroundActionResponseDTO:
+    @staticmethod
+    def _legacy_collection_disabled() -> bool:
+        return os.environ.get("NETCONSOLE_COLLECTION_MODE", "").strip().casefold() == "disabled"
+
+    def _legacy_collection_is_blocked(self) -> bool:
+        return (self._legacy_collection_blocked or self._legacy_collection_disabled_at_init
+                or self._legacy_collection_disabled())
+
+    def _isolated_modes_enabled(self) -> bool:
+        return (self._legacy_collection_disabled_at_init and self._legacy_collection_disabled()
+                and runtime_mode() is RuntimeMode.TEST and not production_write_allowed()
+                and self.paths.data_environment.mode is DataEnvironmentMode.TEST)
+
+    def _replay_scope_valid(self) -> bool:
+        guard = self.v2_mode_ports.replay_scope_valid
+        return guard is None or guard()
+
+    def _mode_reason(self, mode: CollectionMode) -> str:
+        if mode is CollectionMode.STANDARD:
+            return "本进程已禁用传统现场采集" if self._legacy_collection_is_blocked() else ""
+        if not self._isolated_modes_enabled():
+            return "仅允许在已禁用传统采集的隔离测试进程中执行"
+        if mode is CollectionMode.OFFLINE_REPLAY and not self._replay_scope_valid():
+            return "离线来源不属于当前隔离运行"
+        port = (self.v2_mode_ports.collect_only if mode is CollectionMode.COLLECT_ONLY
+                else (self.v2_mode_ports.offline_replay_source or self.v2_mode_ports.offline_replay))
+        return "" if callable(port) else "当前局点未接入此模式，不会改用传统采集"
+
+    def execution_modes(self, site_id: str) -> GroundExecutionModesDTO:
         self._require_site(site_id)
+        rows = []
+        for mode in CollectionMode:
+            reason = self._mode_reason(mode)
+            managed = mode is not CollectionMode.STANDARD and not reason
+            live_status = managed and callable(self.v2_mode_ports.status)
+            readback = (
+                mode is self.v2_mode_ports.terminal_status_mode
+                and callable(self.v2_mode_ports.terminal_status) and self._isolated_modes_enabled()
+                and os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") == "0"
+            )
+            rows.append(GroundModeAvailabilityDTO(
+                mode=mode, available=not reason, reason=reason, can_status=live_status or readback,
+                can_stop=live_status and callable(self.v2_mode_ports.stop),
+                can_read_terminal=True if readback else None,
+            ))
+        return GroundExecutionModesDTO(
+            site_id=site_id, modes=rows,
+            can_resources=callable(self.v2_mode_ports.resources) and self._isolated_modes_enabled(),
+            isolated_standard_available=(
+                True if self._isolated_modes_enabled() and callable(self.v2_mode_ports.isolated_standard) else None
+            ),
+            v2_replay_preflight_available=True if (
+                callable(self.v2_mode_ports.replay_preflight) and not self._mode_reason(CollectionMode.OFFLINE_REPLAY)
+            ) else None,
+            v2_replay_sources=self.v2_mode_ports.replay_sources if (
+                self.v2_mode_ports.replay_sources and not self._mode_reason(CollectionMode.OFFLINE_REPLAY)
+            ) else None,
+            v2_syslog_history_available=True if self._v2_history_available(self.v2_mode_ports.syslog_history) else None,
+            v2_quick_ping_history_available=True if self._v2_history_available(self.v2_mode_ports.quick_ping_history) else None,
+            v2_heartbeat_history_available=True if self._v2_history_available(self.v2_mode_ports.heartbeat_history) else None,
+            v2_quick_ping_history_batch=True if (
+                type(self.v2_mode_ports.quick_ping_history) is QuickPingBatchReader
+                and self._v2_history_available(self.v2_mode_ports.quick_ping_history)
+            ) else None,
+        )
+
+    def replay_preflight(self, site_id: str, source: GroundReplaySource) -> GroundReplayPreflightDTO:
+        self._require_site(site_id)
+        inspect = self.v2_mode_ports.replay_preflight
+        if (not callable(inspect) or source not in self.v2_mode_ports.replay_sources
+                or self._mode_reason(CollectionMode.OFFLINE_REPLAY)):
+            raise GroundUnattendedError("GROUND_REPLAY_PREFLIGHT_UNAVAILABLE", "当前运行未登记此来源预检", status_code=409)
+        result = inspect(site_id, source)
+        if (type(result) is not GroundReplayPreflightDTO or result.site_id != site_id
+                or result.source != source or self._mode_reason(CollectionMode.OFFLINE_REPLAY)):
+            raise GroundUnattendedError("GROUND_REPLAY_PREFLIGHT_SCOPE", "预检结果不属于当前来源或运行", status_code=409)
+        return result
+
+    def execution_resources(self, site_id: str) -> GroundModeResourceDTO:
+        self._require_site(site_id)
+        sample = self.v2_mode_ports.resources
+        if not callable(sample) or not self._isolated_modes_enabled():
+            raise GroundUnattendedError("GROUND_V2_RESOURCES_UNAVAILABLE", "当前局点未启用隔离资源观测", status_code=409)
+        if not self._resource_sample_lock.acquire(blocking=False):
+            raise GroundUnattendedError("GROUND_V2_RESOURCES_BUSY", "正在读取资源快照，请稍后再试", status_code=429)
+        try:
+            result = sample(site_id)
+            if type(result) is not GroundModeResourceDTO or result.site_id != site_id:
+                raise ValueError("sample did not match its bound site")
+            return result
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise GroundUnattendedError(
+                "GROUND_V2_RESOURCES_SAMPLE_UNAVAILABLE", "无法确认当前局点的资源快照", status_code=503
+            ) from exc
+        finally:
+            self._resource_sample_lock.release()
+
+    def managed_run_status(self, site_id: str, mode: CollectionMode, run_id: str) -> GroundModeRunStatusDTO:
+        return self._managed_run("status", site_id, mode, run_id)
+
+    def stop_managed_run(self, site_id: str, mode: CollectionMode, run_id: str) -> GroundModeRunStatusDTO:
+        return self._managed_run("stop", site_id, mode, run_id)
+
+    def _managed_run(
+        self, operation: str, site_id: str, mode: CollectionMode, run_id: str
+    ) -> GroundModeRunStatusDTO:
+        self._require_site(site_id)
+        if not isinstance(mode, CollectionMode) or mode is CollectionMode.STANDARD:
+            raise GroundUnattendedError("GROUND_UNKNOWN_MODE", "此入口仅用于 V2 非标准模式", status_code=422)
+        if not isinstance(run_id, str) or not re.fullmatch(GROUND_V2_RUN_ID_PATTERN, run_id):
+            raise GroundUnattendedError("GROUND_V2_RUN_INVALID", "无效的 V2 任务编号", status_code=422)
+        def checked(result: GroundModeRunStatusDTO) -> GroundModeRunStatusDTO:
+            if (not isinstance(result, GroundModeRunStatusDTO) or result.site_id != site_id
+                    or result.mode is not mode or result.run_id != run_id):
+                raise GroundUnattendedError("GROUND_V2_RUN_NOT_FOUND", "当前局点未找到此任务", status_code=404)
+            return result
+
+        terminal = self.v2_mode_ports.terminal_status
+        if operation == "status" and callable(terminal):
+            if not self._isolated_modes_enabled():
+                raise GroundUnattendedError(
+                    "GROUND_V2_TERMINAL_RECEIPT_UNAVAILABLE", "已登记的终态回执无法核验", status_code=503,
+                )
+            return checked(terminal(site_id, mode, run_id))
+
+        reason = self._mode_reason(mode)
+        port = self.v2_mode_ports.status if operation == "status" else self.v2_mode_ports.stop
+        if reason or not callable(self.v2_mode_ports.status) or not callable(port):
+            raise GroundUnattendedError(
+                "GROUND_V2_RUN_CONTROL_UNAVAILABLE", reason or "当前模式未接入此任务操作", status_code=409
+            )
+        if operation == "stop":
+            # Scope validation precedes the side effect even for an injected runner;
+            # its own registry must still revalidate under its mutation lock.
+            current = checked(self.v2_mode_ports.status(site_id, mode, run_id))
+            if current.state in {"COMPLETED", "FAILED", "CANCELLED"}:
+                return current
+        return checked(port(site_id, mode, run_id))
+
+    def start_isolated_standard(self, site_id: str) -> GroundActionResponseDTO:
+        self._require_site(site_id)
+        run = self.v2_mode_ports.isolated_standard
+        if not self._isolated_modes_enabled() or not callable(run):
+            raise GroundUnattendedError(
+                "GROUND_V2_STANDARD_UNAVAILABLE", "当前局点未登记隔离 STANDARD 样本，不会改用现场采集", status_code=409
+            )
+        return run(site_id)
+
+    def start_now(
+        self, site_id: str, *, mode: CollectionMode = CollectionMode.STANDARD,
+        replay_source: GroundReplaySource | None = None,
+    ) -> GroundActionResponseDTO:
+        self._require_site(site_id)
+        if not isinstance(mode, CollectionMode):
+            raise GroundUnattendedError("GROUND_UNKNOWN_MODE", "未知无人值守执行模式", status_code=422)
+        if replay_source is not None and mode is not CollectionMode.OFFLINE_REPLAY:
+            raise GroundUnattendedError("GROUND_REPLAY_SOURCE_NOT_ALLOWED", "来源仅用于隔离离线重放", status_code=422)
+        if mode is not CollectionMode.STANDARD:
+            reason = self._mode_reason(mode)
+            if reason:
+                raise GroundUnattendedError("GROUND_MODE_UNAVAILABLE", reason, status_code=409)
+            if mode is CollectionMode.COLLECT_ONLY:
+                return self.v2_mode_ports.collect_only(site_id)
+            selected = self.v2_mode_ports.offline_replay_source
+            if callable(selected):
+                if replay_source is None:
+                    raise GroundUnattendedError(
+                        "GROUND_REPLAY_SOURCE_REQUIRED", "请选择已登记的单个离线来源", status_code=422,
+                    )
+                if replay_source not in self.v2_mode_ports.replay_sources:
+                    raise GroundUnattendedError(
+                        "GROUND_REPLAY_SOURCE_UNAVAILABLE", "此来源未登记，不会回退", status_code=409,
+                    )
+                return selected(site_id, replay_source)
+            if replay_source is not None:
+                raise GroundUnattendedError(
+                    "GROUND_REPLAY_SOURCE_UNAVAILABLE", "当前局点未登记离线来源选择", status_code=409,
+                )
+            return self.v2_mode_ports.offline_replay(site_id)
         self._require_collection_enabled()
         profile = self.repository.get_profile()
         if not profile.enabled:
@@ -1600,8 +1855,29 @@ class GroundUnattendedApplicationService:
                 run_id=str(active["run_id"]),
                 message="当前无人值守运行已存在，无需重复启动",
             )
-        self.supervisor.request("start")
-        return GroundActionResponseDTO(state="STARTING", message="立即开始请求已提交")
+        now = datetime.now().astimezone()
+        window = schedule_window(
+            now, profile.schedule_start_time, profile.schedule_end_time, profile.timezone
+        )
+        run_id = f"ground_{window.run_date.replace('-', '')}_{uuid.uuid4().hex[:12]}"
+        run, created = self.repository.create_manual_start_intent(
+            run_id=run_id,
+            run_date=window.run_date,
+            scheduled_start_at=now.isoformat(timespec="seconds"),
+            scheduled_end_at=(window.current_end or window.next_end).isoformat(
+                timespec="seconds"
+            ),
+        )
+        if not created:
+            return GroundActionResponseDTO(
+                state=str(run["state"]),
+                run_id=str(run["run_id"]),
+                message="当前无人值守运行已存在，无需重复启动",
+            )
+        self.supervisor.profile_updated()
+        return GroundActionResponseDTO(
+            state="STARTING", run_id=str(run["run_id"]), message="立即开始请求已提交"
+        )
 
     def pause(self, site_id: str) -> GroundActionResponseDTO:
         run = self._active(site_id)
@@ -1611,7 +1887,15 @@ class GroundUnattendedApplicationService:
                 "仅运行中的无人值守任务可以暂停",
                 status_code=409,
             )
-        self.supervisor.request("pause")
+        if not self.repository.set_run_scheduling_paused(
+            str(run["run_id"]), expected_state="RUNNING", paused=True
+        ):
+            raise GroundUnattendedError(
+                "RUN_NOT_PAUSABLE",
+                "当前运行状态已变化，未暂停调度",
+                status_code=409,
+            )
+        self.supervisor.profile_updated()
         return GroundActionResponseDTO(
             state="PAUSED",
             run_id=str(run["run_id"]),
@@ -1627,14 +1911,36 @@ class GroundUnattendedApplicationService:
                 "仅已暂停的无人值守任务可以继续",
                 status_code=409,
             )
-        self.supervisor.request("resume")
+        if not self.repository.set_run_scheduling_paused(
+            str(run["run_id"]), expected_state="PAUSED", paused=False
+        ):
+            raise GroundUnattendedError(
+                "RUN_NOT_RESUMABLE",
+                "当前运行状态已变化，未继续调度",
+                status_code=409,
+            )
+        self.supervisor.profile_updated()
         return GroundActionResponseDTO(
             state="RUNNING", run_id=str(run["run_id"]), message="深度采集调度将继续"
         )
 
-    def stop(self, site_id: str, *, archive: bool) -> GroundActionResponseDTO:
+    def _request_control_action(self, action: str) -> None:
+        try:
+            self.supervisor.request(action)
+        except RuntimeError as exc:
+            if str(exc) != "GROUND_ORCHESTRATION_QUEUE_FULL":
+                raise
+            raise GroundUnattendedError(
+                "GROUND_ORCHESTRATION_QUEUE_FULL",
+                "调度队列已满，操作未受理，请稍后重试。",
+                status_code=503,
+            ) from exc
+
+    def stop(self, site_id: str, *, archive: bool, expected_run_id: str = "") -> GroundStopActionResponseDTO:
         run = self._active(site_id)
         run_id = str(run["run_id"])
+        if expected_run_id and expected_run_id != run_id:
+            raise GroundUnattendedError("GROUND_RUN_CHANGED", "当前运行已切换，未提交停止请求", status_code=409)
         now = datetime.now().astimezone().isoformat(timespec="milliseconds")
         operation_id = f"groundop_{uuid.uuid4().hex}"
         request_id = f"groundreq_{uuid.uuid4().hex}"
@@ -1670,7 +1976,12 @@ class GroundUnattendedApplicationService:
                 values,
                 run_state="STOPPING",
                 requested_action="stop_and_archive" if archive else "stop",
+                require_active_run=True,
             )
+        except GroundRunNoLongerActiveError as exc:
+            raise GroundUnattendedError(
+                "RUN_NOT_ACTIVE", "原运行已不再活动，停止请求未受理", status_code=409
+            ) from exc
         except sqlite3.OperationalError as exc:
             if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) not in (
                 sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
@@ -1682,16 +1993,41 @@ class GroundUnattendedApplicationService:
                 status_code=503,
             ) from exc
         if not created:
-            return GroundActionResponseDTO(
+            existing_mode = operation.get("operation_type")
+            mode_conflict = existing_mode in ("STOP", "STOP_AND_ARCHIVE") and existing_mode != values["operation_type"]
+            message = str(operation.get("message") or "停止请求正在处理")
+            if mode_conflict:
+                mode_text = "停止并归档" if existing_mode == "STOP_AND_ARCHIVE" else "正常停止（不创建归档）"
+                message = f"正在处理{mode_text}，未切换到本次请求的停止方式。"
+            return GroundStopActionResponseDTO(
                 state="STOPPING",
                 run_id=run_id,
                 operation_id=str(operation["operation_id"]),
-                message=str(operation.get("message") or "停止请求正在处理"),
+                existing_stop_mode=existing_mode if mode_conflict else None,
+                message=message,
             )
-        self.supervisor.request(
-            "stop", archive=archive, operation_id=operation_id
-        )
-        return GroundActionResponseDTO(
+        try:
+            self.supervisor.request(
+                "stop", archive=archive, operation_id=operation_id
+            )
+        except RuntimeError as exc:
+            if str(exc) != "GROUND_ORCHESTRATION_QUEUE_FULL":
+                raise
+            rejected = self.repository.reject_stop_operation(
+                operation_id, reason="调度队列已满，停止请求未受理，请稍后重试"
+            )
+            if rejected:
+                raise GroundUnattendedError(
+                    "GROUND_ORCHESTRATION_QUEUE_FULL",
+                    "调度队列已满，停止请求未受理，请稍后重试。",
+                    status_code=503,
+                ) from exc
+            raise GroundUnattendedError(
+                "GROUND_STOP_ADMISSION_CHANGED",
+                "停止请求状态已变化，请刷新后重试。",
+                status_code=409,
+            ) from exc
+        return GroundStopActionResponseDTO(
             state="STOPPING",
             run_id=run_id,
             operation_id=operation_id,
@@ -2262,6 +2598,8 @@ class GroundUnattendedApplicationService:
             or pipeline_stopped
             or run_state == "ERROR"
             or values.get("raw_write_failed_count")
+            or values.get("ingress_gap_recorded")
+            or values.get("ingress_spool_state") == "RECOVERY_REQUIRED"
             or values.get("udp_dropped_count")
             or values.get("dropped")
             or values.get("spool_guard_state") in {"CRITICAL", "EMERGENCY"}
@@ -2272,6 +2610,8 @@ class GroundUnattendedApplicationService:
             or archive_failed
             or values.get("compression_failed_count")
             or values.get("compression_skipped_count")
+            or values.get("projection_backpressured")
+            or values.get("projection_deferred_count")
             or values.get("spool_guard_state") == "WARNING"
             or float(values.get("udp_queue_pressure") or 0) >= 0.8
             or any(item.status in {"DEGRADED", "CRITICAL"} for item in ac_pollers)
@@ -2661,6 +3001,12 @@ class GroundUnattendedApplicationService:
             raise GroundUnattendedError(
                 "RUN_IN_USE", "不能删除正在使用的无人值守运行", status_code=409
             )
+        # This index-only deletion must not leave a file that another
+        # same-day run can subsequently claim or include as an orphan.
+        if self.supervisor.archive_service.has_owned_active_raw(run_id, str(run["run_date"])):
+            raise GroundUnattendedError(
+                "GROUND_RAW_OWNERSHIP_PROTECTED", "该运行仍有原始文件保留，不能删除其归属记录", status_code=409,
+            )
         deleted = self.repository.delete_run_history(run_id)
         self.repository.add_event(
             event_type="run_history_deleted",
@@ -2885,82 +3231,41 @@ class GroundUnattendedApplicationService:
         ]
         return GroundPingSummaryPageDTO(items=items, total=len(items))
 
-    def ping_series(
-        self,
-        site_id: str,
-        **filters: Any,
-    ) -> GroundPingSeriesDTO:
+    def ping_series(self, site_id: str, **filters: Any) -> GroundPingSeriesDTO:
         self._require_site(site_id)
+        return self._project_ping_series(self.raw_query.ping_series, filters)
+
+    def ping_series_incremental(self, site_id: str, **filters: Any) -> GroundPingSeriesDTO:
+        self._require_site(site_id)
+        return self._project_ping_series(self.raw_query.ping_series_incremental, filters)
+
+    def _project_ping_series(
+        self, read: Callable[..., dict[str, Any]], filters: dict[str, Any],
+    ) -> GroundPingSeriesDTO:
         try:
-            result = self.raw_query.ping_series(**filters)
-            result["points"] = self._project_ping_samples(
-                list(result.get("points") or [])
-            )
+            result = read(**filters)
+            result["points"] = self._project_ping_samples(list(result.get("points") or []))
             result["second_loss_buckets"] = natural_second_loss_buckets(result["points"])
-            result["ap_transitions"] = self._project_ping_transitions(
-                list(result.get("ap_transitions") or [])
-            )
+            result["ap_transitions"] = self._project_ping_transitions(list(result.get("ap_transitions") or []))
             return GroundPingSeriesDTO.model_validate(result)
         except GroundRawQueryError as exc:
-            raise GroundUnattendedError(
-                exc.code,
-                str(exc),
-                status_code=(
-                    409
-                    if exc.code == "PING_TARGET_IDENTITY_CONFLICT"
-                    else 422
-                ),
-            ) from exc
+            raise self._ping_query_failure(exc) from exc
 
-    def ping_series_incremental(
-        self,
-        site_id: str,
-        **filters: Any,
-    ) -> GroundPingSeriesDTO:
-        self._require_site(site_id)
-        try:
-            result = self.raw_query.ping_series_incremental(**filters)
-            result["points"] = self._project_ping_samples(
-                list(result.get("points") or [])
-            )
-            result["second_loss_buckets"] = natural_second_loss_buckets(result["points"])
-            result["ap_transitions"] = self._project_ping_transitions(
-                list(result.get("ap_transitions") or [])
-            )
-            return GroundPingSeriesDTO.model_validate(result)
-        except GroundRawQueryError as exc:
-            raise GroundUnattendedError(
-                exc.code,
-                str(exc),
-                status_code=(
-                    409
-                    if exc.code == "PING_TARGET_IDENTITY_CONFLICT"
-                    else 422
-                ),
-            ) from exc
-
-    def ping_samples(
-        self,
-        site_id: str,
-        **filters: Any,
-    ) -> GroundPingSamplePageDTO:
+    def ping_samples(self, site_id: str, **filters: Any) -> GroundPingSamplePageDTO:
         self._require_site(site_id)
         try:
             result = self.raw_query.ping_samples(**filters)
-            result["items"] = self._project_ping_samples(
-                list(result.get("items") or [])
-            )
+            result["items"] = self._project_ping_samples(list(result.get("items") or []))
             return GroundPingSamplePageDTO.model_validate(result)
         except GroundRawQueryError as exc:
-            raise GroundUnattendedError(
-                exc.code,
-                str(exc),
-                status_code=(
-                    409
-                    if exc.code == "PING_TARGET_IDENTITY_CONFLICT"
-                    else 422
-                ),
-            ) from exc
+            raise self._ping_query_failure(exc) from exc
+
+    @staticmethod
+    def _ping_query_failure(exc: GroundRawQueryError) -> GroundUnattendedError:
+        return GroundUnattendedError(
+            exc.code, str(exc),
+            status_code=409 if exc.code == "PING_TARGET_IDENTITY_CONFLICT" else 422,
+        )
 
     @staticmethod
     def _project_ping_samples(
@@ -3865,6 +4170,25 @@ class GroundUnattendedApplicationService:
         page_size = max(1, min(int(page_size), 500))
         offset = (page - 1) * page_size
         run = self._resolve_run(run_id)
+        quick_run = None
+        quick_rows: list[dict[str, Any]] = []
+        quick_run_reader = getattr(self.repository, "get_quick_ping_run", None)
+        quick_event_reader = getattr(self.repository, "list_quick_ping_events", None)
+        if run and callable(quick_run_reader):
+            quick_run = quick_run_reader(str(run["run_id"]))
+            if quick_run is not None and callable(quick_event_reader):
+                quick_rows = quick_ping_timeline_rows(
+                    quick_run,
+                    quick_event_reader(str(run["run_id"])),
+                    train_id=train_id,
+                    mr_id=filter_mr_id,
+                    mr_role=mr_role,
+                    event_type=event_type,
+                    query=query,
+                    start_at=start_at,
+                    end_at=end_at,
+                )
+        base_limit = min(500, offset + page_size) if quick_run is not None else page_size
         rows = (
             self.repository.list_events(
                 str(run["run_id"]),
@@ -3875,12 +4199,19 @@ class GroundUnattendedApplicationService:
                 mr_role=mr_role,
                 start_at=start_at,
                 end_at=end_at,
-                limit=page_size,
-                offset=offset,
+                limit=base_limit,
+                offset=0 if quick_run is not None else offset,
             )
             if run
             else []
         )
+        base_total = self.repository.count_events(
+            str(run["run_id"]), train_id=train_id, event_type=event_type, query=query,
+            mr_id=filter_mr_id, mr_role=mr_role, start_at=start_at, end_at=end_at,
+        ) if run else 0
+        total = base_total + len(quick_rows)
+        if quick_run is not None:
+            rows = merge_timeline_rows(rows, quick_rows, offset=offset, limit=page_size)
         inventory = self.repository.list_inventory(include_removed=True)
         train_by_id = {str(row.get("train_id") or ""): row for row in inventory}
         endpoint_by_id = {
@@ -3915,6 +4246,7 @@ class GroundUnattendedApplicationService:
         resolver.preload_parsed(parsed_rows)
         for row, parsed in zip(rows, parsed_rows, strict=True):
             details = dict(row.get("details") or {})
+            event_times = project_event_times(row, details)
             mr_id = str(row.get("mr_id") or "")
             train_id_value = str(row.get("train_id") or "")
             train = train_by_id.get(train_id_value) or {}
@@ -4001,11 +4333,13 @@ class GroundUnattendedApplicationService:
                 GroundTimelineEventDTO(
                     event_id=row["id"],
                     ts=row["ts"],
-                    event_at=row["ts"],
+                    event_at=event_times["event_at"],
+                    time_semantic=event_times["time_semantic"],
                     run_date=str(run.get("run_date") or ""),
-                    source=str(details.get("source") or details.get("event_source") or ""),
-                    device_time=str(details.get("device_time") or ""),
-                    received_at=str(details.get("received_at") or details.get("receive_time") or ""),
+                    source=source_for_event(row.get("event_type"), details),
+                    device_time=event_times["device_time"],
+                    received_at=event_times["received_at"],
+                    raw_ref=event_times["raw_ref"],
                     event_type=row["event_type"],
                     severity=row["severity"],
                     train_id=train_id_value,
@@ -4115,18 +4449,7 @@ class GroundUnattendedApplicationService:
             )
         return GroundTimelinePageDTO(
             items=items,
-            total=self.repository.count_events(
-                str(run["run_id"]),
-                train_id=train_id,
-                event_type=event_type,
-                query=query,
-                mr_id=filter_mr_id,
-                mr_role=mr_role,
-                start_at=start_at,
-                end_at=end_at,
-            )
-            if run
-            else 0,
+            total=total,
             page=page,
             page_size=page_size,
             total_exact=True,
@@ -4141,20 +4464,12 @@ class GroundUnattendedApplicationService:
             raise GroundUnattendedError(
                 "OPERATION_NOT_FOUND", "运行控制操作不存在", status_code=404
             )
-        return GroundOperationDTO.model_validate(
-            project_row_for_model(row, GroundOperationDTO)
-        )
+        return self._operation_dto(row)
 
     def latest_operation(self, site_id: str) -> GroundOperationDTO | None:
         self._require_site(site_id)
         row = self.repository.latest_terminal_operation()
-        return (
-            GroundOperationDTO.model_validate(
-                project_row_for_model(row, GroundOperationDTO)
-            )
-            if row
-            else None
-        )
+        return self._operation_dto(row) if row else None
 
     def active_operation(self, site_id: str) -> GroundOperationDTO | None:
         self._require_site(site_id)
@@ -4164,13 +4479,7 @@ class GroundUnattendedApplicationService:
         row = self.repository.latest_operation(
             run_id=str(active_run["run_id"]), active_only=True
         )
-        return (
-            GroundOperationDTO.model_validate(
-                project_row_for_model(row, GroundOperationDTO)
-            )
-            if row
-            else None
-        )
+        return self._operation_dto(row) if row else None
 
     def archives(self, site_id: str) -> GroundArchivePageDTO:
         self._require_site(site_id)
@@ -5039,6 +5348,53 @@ class GroundUnattendedApplicationService:
         return parsed if parsed.tzinfo else parsed.astimezone()
 
     @staticmethod
+    def _archive_outcome(
+        *, codes: set[str], failure_message: str = "", conflict: object = None, ready: bool = False,
+    ) -> GroundArchiveOutcomeDTO | None:
+        if ready:
+            return GroundArchiveOutcomeDTO(kind="READY")
+        if "GROUND_UNATTENDED_ARCHIVE_FAILED" in codes:
+            # Old F23 receipts have the exact guarded failure text but no IDs.
+            fields = conflict if isinstance(conflict, Mapping) else {}
+            has_conflict = isinstance(fields.get("run_ids"), list) and type(fields.get("more_runs")) is bool
+            if has_conflict or failure_message == FOREIGN_RAW_BLOCKED_MESSAGE:
+                refs = fields.get("run_ids")
+                valid = list(dict.fromkeys(
+                    ref for ref in refs[:8]
+                    if isinstance(ref, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", ref)
+                )) if isinstance(refs, list) else []
+                return GroundArchiveOutcomeDTO(
+                    kind="OWNERSHIP_CONFLICT", conflicting_run_ids=valid,
+                    more_conflicting_runs=fields.get("more_runs") is True,
+                )
+            return GroundArchiveOutcomeDTO(kind="ZIP_FAILED")
+        if codes.intersection({"SYSLOG_RAW_INCOMPLETE", "SYSLOG_INGRESS_RECOVERY_REQUIRED"}):
+            return GroundArchiveOutcomeDTO(kind="RAW_INCOMPLETE")
+        if "SYSLOG_PROJECTION_DEFERRED" in codes:
+            return GroundArchiveOutcomeDTO(kind="PROJECTION_DEFERRED")
+        return None
+
+    def _operation_dto(self, row: dict[str, Any]) -> GroundOperationDTO:
+        values = project_row_for_model(row, GroundOperationDTO)
+        if row.get("operation_type") == "STOP_AND_ARCHIVE":
+            summary = row.get("result_summary")
+            summary = summary if isinstance(summary, Mapping) else {}
+            if row.get("operation_state") == "COMPLETED":
+                values["archive_outcome"] = self._archive_outcome(
+                    codes=set(), ready=summary.get("archive_status") == "READY" and bool(summary.get("archive_id")),
+                )
+            elif row.get("operation_state") == "FAILED":
+                codes = {str(row.get("failure_code") or "")}
+                failures = summary.get("stop_failures")
+                if isinstance(failures, list):
+                    codes.update(str(part.get("code") or "") for part in failures if isinstance(part, Mapping))
+                values["archive_outcome"] = self._archive_outcome(
+                    codes=codes, failure_message=str(row.get("failure_reason") or ""),
+                    conflict=summary.get("archive_ownership_conflict"),
+                )
+        return GroundOperationDTO.model_validate(values)
+
+    @staticmethod
     def _archive_dto(row: dict[str, Any]) -> GroundArchiveDTO:
         raw_summary = row.get("summary")
         summary = dict(raw_summary) if isinstance(raw_summary, Mapping) else {}
@@ -5095,6 +5451,11 @@ class GroundUnattendedApplicationService:
             ping_sample_count=int(row.get("ping_sample_count") or 0),
             archive_id=str(row.get("archive_id") or ""),
             archive_status=str(row.get("archive_status") or ""),
+            archive_outcome=self._archive_outcome(
+                codes={str(row.get("error_code") or "")}, failure_message=str(row.get("error_message") or ""),
+                conflict=row.get("archive_ownership_conflict"),
+                ready=row.get("archive_status") == "READY" and bool(row.get("archive_id")),
+            ),
             data_availability=availability,  # type: ignore[arg-type]
             message=str(row.get("error_message") or ""),
             created_at=str(row.get("created_at") or ""),
@@ -5212,9 +5573,8 @@ class GroundUnattendedApplicationService:
                 "SITE_MISMATCH", "请求局点必须与当前局点一致", status_code=409
             )
 
-    @staticmethod
-    def _require_collection_enabled() -> None:
-        if os.environ.get("NETCONSOLE_COLLECTION_MODE", "").strip().casefold() == "disabled":
+    def _require_collection_enabled(self) -> None:
+        if self._legacy_collection_is_blocked():
             raise GroundUnattendedError(
                 "GROUND_COLLECTION_DISABLED",
                 "当前 DEV 回放运行时已禁用现场采集",

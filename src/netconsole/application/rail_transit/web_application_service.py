@@ -29,6 +29,7 @@ from netconsole.core.settings import (
     TRACKSIDE_AP_CONCURRENCY_OPTIONS,
     normalize_trackside_ap_concurrency,
 )
+from netconsole.services.rail_transit.trackside_ap_runtime_snapshot import fit_ap_snapshot_age_seconds
 from netconsole.services.site_manager import SiteManager
 from netconsole.models.api.online_mr import (
     OnlineMrDownsampleMode,
@@ -329,6 +330,8 @@ class RailTransitWebApplicationService:
         vehicle_mr_online_query_service: VehicleMrOnlineQueryService | None = None,
         artifact_store: WebArtifactStore | None = None,
         runtime_concurrency_limit: int | None = None,
+        trackside_online_age_clock: Callable[[], datetime] | None = None,
+        legacy_trackside_collection_blocked: bool = False,
     ) -> None:
         self.paths = paths
         self.task_service = task_service
@@ -349,6 +352,8 @@ class RailTransitWebApplicationService:
             tuple[str, TracksideApOnlineStatusDTO],
         ] = {}
         self._trackside_online_cache_lock = threading.RLock()
+        self._trackside_online_age_clock = trackside_online_age_clock
+        self._legacy_trackside_collection_blocked = legacy_trackside_collection_blocked
 
     def create_mesh_staging(self, site_id: str) -> Path:
         site_id = self._site(site_id)
@@ -1199,6 +1204,19 @@ class RailTransitWebApplicationService:
         )
         return result
 
+    def _trackside_response(
+        self, dto: TracksideApOnlineStatusDTO, *, cached: bool = False,
+    ) -> TracksideApOnlineStatusDTO:
+        updates: dict[str, object] = {"cache_hit": True} if cached else {}
+        if self._trackside_online_age_clock is not None:
+            now = self._trackside_online_age_clock()
+            if not isinstance(now, datetime) or now.utcoffset() is None:
+                raise ValueError("trackside request age requires a timezone-aware application clock")
+            # Keep the selected source, consistency categories and the
+            # snapshot generation time; only elapsed age belongs to the GET.
+            updates["snapshot_age_seconds"] = fit_ap_snapshot_age_seconds(now, dto.fit_ap_collected_at)
+        return dto.model_copy(update=updates) if updates else dto
+
     def get_trackside_ap_online_status(
         self,
         site_id: str,
@@ -1219,7 +1237,7 @@ class RailTransitWebApplicationService:
         with self._trackside_online_cache_lock:
             cached = self._trackside_online_cache.get(cache_key)
         if cached and cached[0] == revision:
-            result = cached[1].model_copy(update={"cache_hit": True})
+            result = self._trackside_response(cached[1], cached=True)
             total_ms = (time.perf_counter() - started) * 1000
             app_logger.log_info(
                 "trackside_ap_online_status.performance",
@@ -1252,7 +1270,7 @@ class RailTransitWebApplicationService:
             )
         business_rows = [dict(row) for row in snapshot.rows]
         optical_problem_counts = count_current_optical_abnormal_by_site(
-            business_rows
+            business_rows, station_names_by_id=scope.station_statistics_names_by_id,
         )
         aggregation_started = time.perf_counter()
         confirmed_revision, _confirmed_source_revision = (
@@ -1273,7 +1291,9 @@ class RailTransitWebApplicationService:
         serialization_started = time.perf_counter()
         result = [
             TracksideApOnlineStatusRowDTO.model_validate(row)
-            for row in scope.station_statistics(optical_problem_counts)
+            for row in scope.station_statistics(
+                optical_problem_counts, optical_counts_use_station_ids=True,
+            )
         ]
         planned_total = sum(row.planned_ap_count for row in result)
         # Keep runtime online and planning coverage as separate facts. Capping
@@ -1285,7 +1305,9 @@ class RailTransitWebApplicationService:
         planning_missing = bool(scope.station_names) and not scope.plans_by_station
         warning_parts = []
         if planning_missing:
-            warning_parts.append("正式 AP 规划缺失，规划/上线数量暂不可用，请先发布或导入正式规划。")
+            warning_parts.append(
+                "正式 AP 规划缺失，来源可用时仍显示实际在线数量；规划数量、计划离线及上线率待补充。"
+            )
         if unmatched_summary := scope.unmatched_online_summary():
             warning_parts.append(unmatched_summary)
         if scope.excluded_device_count:
@@ -1369,7 +1391,7 @@ class RailTransitWebApplicationService:
             app_logger.log_warning("trackside_ap_online_status.performance", detail)
         else:
             app_logger.log_info("trackside_ap_online_status.performance", detail)
-        return dto
+        return self._trackside_response(dto)
 
     def list_trackside_ap_online_excluded(
         self,
@@ -2547,6 +2569,11 @@ class RailTransitWebApplicationService:
         ap_name: str = "",
         concurrency: int | None = None,
     ) -> RailTransitTaskDTO:
+        if self._legacy_trackside_collection_blocked:
+            raise RailTransitWebError(
+                "TRACKSIDE_AP_COLLECTION_DISABLED",
+                "隔离 V2 运行模式未接入轨旁 AP 受信采集，已禁止旧版采集任务",
+            )
         site_id = self._site(site_id)
         params = self._trackside_ap_update_scope_params(
             site_id,
@@ -2580,8 +2607,6 @@ class RailTransitWebApplicationService:
             scope_key,
         ]
         params["reuse_equivalent_task"] = True
-        # Let admitted workers drain results and persist evidence before the force fallback.
-        params["_cancel_grace_ms"] = 3_000
         existing = self._active_equivalent_trackside_task(
             site_id,
             params["resource_keys"],
@@ -3061,6 +3086,35 @@ class RailTransitWebApplicationService:
             site_name=site_id, title="导出地面无人值守历史",
             payload={"db_path": str(db_path), "site_id": site_id, "filters": filters, "output_format": output_format,
                      **({"raw_records": True, "target_ip": target_ip} if raw_records else {})},
+        ).to_job(task_id)
+        return self._start_export(site_id, job, "ground_history_export", reservation)
+
+    def start_vehicle_quality_history_export(
+        self, site_id: str, *, query: dict[str, object],
+    ) -> RailTransitTaskDTO:
+        from netconsole.repositories.ground_probe_facts import GroundProbeFactsRepository
+
+        site_id = self._site(site_id)
+        db_path = self.paths.ground_unattended_db_path(site_id)
+        try:
+            GroundProbeFactsRepository.alongside(db_path, site_id).vehicle_quality_report(
+                **query, page=1, page_size=1,
+            )
+        except (ValueError, OSError) as exc:
+            raise RailTransitWebError("INVALID_VEHICLE_QUALITY_HISTORY", str(exc)) from exc
+        task_id = f"rail-export-{uuid4().hex}"
+        reservation = self.artifact_store.reserve(
+            site_id=site_id, owner=self._OWNER, source="ground_history",
+            artifact_type="csv", task_id=task_id,
+            task_type=self._ARTIFACT_TASK_TYPES["ground_history"],
+            output_root=self.paths.ground_unattended_root(site_id) / "exports",
+            preferred_name="车辆质量历史事实.csv",
+        )
+        job = ExportTaskSpec(
+            task_type="ground_history_csv", output_path=str(reservation.output_path),
+            site_name=site_id, title="导出车辆质量历史事实",
+            payload={"db_path": str(db_path), "site_id": site_id,
+                     "vehicle_quality_report": True, "query": query},
         ).to_job(task_id)
         return self._start_export(site_id, job, "ground_history_export", reservation)
 

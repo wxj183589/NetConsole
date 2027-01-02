@@ -68,8 +68,9 @@ STORAGE_SOURCE_DECLARATION_REQUIRED_FIELDS = {
     "database_name_patterns",
 }
 SQLITE_LITERAL_PATTERN = re.compile(r"(?:^|[/\\])[^/\\]*(?:\.db|\.sqlite|\.sqlite3)(?:$|[-.])", re.IGNORECASE)
+# A qualified SQL catalog name such as main.sqlite_schema is not a database filename.
 SQLITE_LITERAL_TOKEN_PATTERN = re.compile(
-    r"(?P<database>[A-Za-z0-9_{}.*-]+\.(?:db|sqlite|sqlite3)(?:-[A-Za-z0-9_{}.*-]+)?)",
+    r"(?P<database>[A-Za-z0-9_{}.*-]+\.(?:db|sqlite3?)(?:-[A-Za-z0-9_{}.*-]+)?)(?!\w)",
     re.IGNORECASE,
 )
 SQLITE_SUFFIX_LITERALS = frozenset({".db", ".sqlite", ".sqlite3"})
@@ -78,7 +79,7 @@ NON_PYTHON_STORAGE_MARKERS = re.compile(
     r"(?:"
     r"better-sqlite3|node:sqlite|modernc\.org/sqlite|github\.com/mattn/go-sqlite3|"
     r"database/sql|\bsqlite3\b|\bCREATE\s+(?:TABLE|INDEX|VIEW|TRIGGER)\b|"
-    r"[A-Za-z0-9_{}.*-]+\.(?:db|sqlite|sqlite3)(?:[-.][A-Za-z0-9_{}.*-]+)?"
+    rf"{SQLITE_LITERAL_TOKEN_PATTERN.pattern}"
     r")",
     re.IGNORECASE,
 )

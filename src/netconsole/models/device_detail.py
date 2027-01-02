@@ -2,7 +2,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, NotRequired, TypedDict
+
+
+class AttestedDisplayFields(TypedDict):
+    name: str
+    # Missing: this scope did not opt into location; None: authoritative absence.
+    location: NotRequired[str | None]
 
 
 DeviceRole = Literal[

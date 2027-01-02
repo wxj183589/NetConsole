@@ -11,6 +11,7 @@ from netconsole.services.ac.ac_models import (
     AcResourceRefreshRequest,
     AcResourceRefreshResult,
     AcResourceSnapshot,
+    fit_ap_persisted_components,
     is_ac_device_type,
 )
 from netconsole.services.h3c_ac_collect_service import (
@@ -205,6 +206,15 @@ class AcResourceService:
         )
         if self._cancelled(should_cancel) or result.error_message == "用户已取消更新":
             raise AcResourceRefreshCancelled("用户已取消更新")
+        partial = result.success and (result.detail_failed_count > 0 or bool(result.error_message))
+        failed_components = (
+            ["AP_DETAIL"]
+            if result.detail_failed_count > 0 or result.error_message or not result.success
+            else []
+        )
+        status = "PARTIAL" if partial else str(getattr(result, "status", "") or "")
+        if status not in {"SUCCESS", "PARTIAL", "FAILED"}:
+            status = "SUCCESS" if result.success else "FAILED"
         return AcResourceRefreshResult(
             success=result.success,
             source="cli",
@@ -216,11 +226,11 @@ class AcResourceService:
             detail_failed_count=result.detail_failed_count,
             detail_mode=result.detail_mode,
             error_message=str(result.error_message or ""),
-            persisted_components=["AP_DETAIL"] if result.success and result.detail_rows_updated > 0 else [],
-            failed_components=["AP_DETAIL"] if not result.success else [],
+            persisted_components=["AP_DETAIL"] if result.detail_rows_updated > 0 else [],
+            failed_components=failed_components,
             warnings=tuple(getattr(result, "warnings", ())),
             skipped_components=["WLAN_OPTIONAL"] if getattr(result, "warnings", ()) else [],
-            status=str(getattr(result, "status", "") or ""),
+            status=status,
         )
 
     def _refresh_cli(
@@ -245,16 +255,18 @@ class AcResourceService:
         fit_ap_snapshot_status = str(
             getattr(result, "fit_ap_snapshot_status", "NOT_COLLECTED")
         )
-        persisted_components = ["FIT_AP"] if (
-            result.fit_ap_resources_updated > 0
-            or fit_ap_snapshot_status != "NOT_COLLECTED"
-        ) else []
+        persisted_components = fit_ap_persisted_components(
+            fit_ap_snapshot_status, result.fit_ap_resources_updated,
+            str(getattr(result, "unauthenticated_status", "NOT_COLLECTED")),
+        )
+        if "FIT_AP" not in persisted_components and getattr(result, "connection_record_rows_updated", 0) > 0:
+            persisted_components.append("FIT_AP_CONNECTION_RECORDS")
         self._progress(
             progress_callback,
             "ac_fit_ap_collect",
             2,
             2,
-            "FIT-AP 资源已持久化" if persisted_components else "FIT-AP 资源未持久化",
+            "FIT-AP 资源已持久化" if "FIT_AP" in persisted_components else "FIT-AP 主资源未持久化",
         )
         return AcResourceRefreshResult(
             success=result.success,

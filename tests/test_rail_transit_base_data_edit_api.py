@@ -1481,6 +1481,52 @@ def test_repository_rolls_back_all_changes_when_later_entity_fails(tmp_path: Pat
         assert connection.execute("SELECT remark FROM ap_extension_points WHERE id = 1").fetchone()[0] == ""
 
 
+def test_replacing_device_station_bindings_clears_removed_current_site_bindings(
+    tmp_path: Path,
+) -> None:
+    paths, database = build_rail_transit_base_data_fixture(tmp_path)
+    repository = RailTransitBaseDataRepository(paths)
+    now = "2026-07-27T12:00:00+08:00"
+    with Database(database).connect() as connection:
+        connection.execute(
+            """
+            UPDATE ap_extension_points
+            SET belong_type = '__base_station__', station_id = 'station:a'
+            WHERE belong_type = 'station' AND station_name = '车站A'
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO rail_device_engineering(
+                device_uuid, station_id, station_name, project_phase, updated_at
+            ) VALUES ('mr-temp', 'station:a', '车站A', 'unspecified', ?)
+            ON CONFLICT(device_uuid) DO UPDATE SET
+                station_id=excluded.station_id,
+                station_name=excluded.station_name,
+                updated_at=excluded.updated_at
+            """,
+            (now,),
+        )
+        connection.commit()
+
+    repository.apply_base_data_changes(
+        "demo",
+        repository.base_data_revision("demo"),
+        [{
+            "entity_type": "device_station_binding",
+            "action": "replace",
+            "entity_id": "current",
+            "values": {"bindings": []},
+        }],
+    )
+
+    with Database(database).connect() as connection:
+        row = connection.execute(
+            "SELECT station_id, station_name FROM rail_device_engineering WHERE device_uuid='mr-temp'"
+        ).fetchone()
+    assert tuple(row) == ("", "")
+
+
 def test_repository_vehicle_mr_write_uses_normalized_unique_address(
     tmp_path: Path,
 ) -> None:

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from netconsole.models.api.device_detail import (
     DeviceBusinessAssociationPageDTO,
     DeviceConfigSnapshotPageDTO,
@@ -32,11 +34,15 @@ class DeviceDetailApplicationService:
         self,
         query_service: DeviceDetailQueryService,
         operation_service: DeviceOperationService,
+        *, overview_candidate: Callable[[str], DeviceOverviewDTO] | None = None,
     ) -> None:
         self.query_service = query_service
         self.operation_service = operation_service
+        self.overview_candidate = overview_candidate
 
     def overview(self, device_uuid: str) -> DeviceOverviewDTO:
+        if self.overview_candidate is not None:
+            return self.overview_candidate(device_uuid)
         return self.query_service.overview(device_uuid)
 
     def interfaces(self, device_uuid: str, **filters: object) -> DeviceInterfacePageDTO:

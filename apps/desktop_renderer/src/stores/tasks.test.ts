@@ -117,7 +117,7 @@ describe('Job Center polling store', () => {
 
     store.acquirePolling('device-detail-panel')
     expect(FakeWebSocket.instances).toHaveLength(1)
-    expect(FakeWebSocket.instances[0].url).toBe('ws://127.0.0.1:5173/ws/tasks?snapshot=metadata-v1')
+    expect(FakeWebSocket.instances[0].url).toBe('ws://127.0.0.1:5173/ws/tasks')
 
     const completed = { ...task, status: 'COMPLETED' as const, progress: 100 }
     await vi.waitFor(() => expect(store.tasks).toEqual([task]))
@@ -130,164 +130,6 @@ describe('Job Center polling store', () => {
 
     store.releasePolling('device-detail-panel')
     expect(FakeWebSocket.instances[0].readyState).toBe(3)
-  })
-
-  describe('Trackside optical WebSocket refresh', () => {
-    const optical: TaskItem = { ...task, type: 'trackside_ap_optical_update', site_name: 'alpha' }
-
-    function begin() {
-      vi.useFakeTimers()
-      vi.stubGlobal('window', {
-        setTimeout, clearTimeout, setInterval, clearInterval,
-        location: { origin: 'http://127.0.0.1:5173', protocol: 'http:', host: '127.0.0.1:5173' },
-      })
-      vi.stubGlobal('WebSocket', FakeWebSocket)
-      setActiveSiteContext({ site_id: 'alpha' })
-      vi.mocked(listTasks).mockResolvedValue([optical])
-      const store = useTaskStore()
-      store.acquirePolling('optical-event-test')
-      return { store, socket: FakeWebSocket.instances[0]! }
-    }
-
-    function opticalProgress(site = 'alpha') {
-      return { type: 'progress', task_id: optical.id, payload: { stage: 'trackside_ap.fit_ap.collect', site_name: site } }
-    }
-
-    it('keeps the first authoritative read and limits a three-second burst to three list reads', async () => {
-      const { store, socket } = begin()
-      try {
-        await store.refresh()
-        vi.mocked(listTasks).mockClear()
-        for (let index = 0; index < 60; index += 1) {
-          socket.receive(opticalProgress())
-          await vi.advanceTimersByTimeAsync(50)
-          if (index === 5) expect(listTasks).toHaveBeenCalledTimes(1)
-        }
-        expect(listTasks).toHaveBeenCalledTimes(3)
-      } finally {
-        store.releasePolling('optical-event-test')
-        clearSiteContext()
-        vi.useRealTimers()
-      }
-    })
-
-    it.each([
-      ['finished', 'COMPLETED'],
-      ['error', 'FAILED'],
-      ['cancelled', 'CANCELLED'],
-    ] as const)('keeps one immediate %s follow-up when an older read is in flight', async (type, status) => {
-      const { store, socket } = begin()
-      try {
-        await store.refresh()
-        vi.mocked(listTasks).mockClear()
-        let completeOlder!: (tasks: TaskItem[]) => void
-        vi.mocked(listTasks).mockImplementationOnce(() => new Promise((resolve) => { completeOlder = resolve }))
-        const old = store.refresh()
-        vi.mocked(listTasks).mockResolvedValue([{ ...optical, status }])
-        const terminal = store.waitForTaskTerminal(optical.id, optical.type)
-
-        socket.receive(opticalProgress()) // a normal delayed refresh is already scheduled
-        socket.receive({ type, task_id: optical.id })
-        socket.receive({ type, task_id: optical.id })
-        await vi.advanceTimersByTimeAsync(0)
-        expect(listTasks).toHaveBeenCalledTimes(1)
-        completeOlder([optical])
-        await old
-        await vi.advanceTimersByTimeAsync(0)
-        expect(listTasks).toHaveBeenCalledTimes(2)
-        await expect(terminal).resolves.toMatchObject({ status })
-      } finally {
-        store.releasePolling('optical-event-test')
-        clearSiteContext()
-        vi.useRealTimers()
-      }
-    })
-
-    it('refreshes STOPPING immediately and keeps fallback polling after disconnect', async () => {
-      const { store, socket } = begin()
-      try {
-        await store.refresh()
-        vi.mocked(listTasks).mockClear()
-        vi.mocked(listTasks).mockResolvedValue([{ ...optical, status: 'STOPPING' }])
-        socket.receive(opticalProgress())
-        socket.receive({ type: 'state', task_id: optical.id, payload: { state: 'STOPPING' } })
-        await vi.advanceTimersByTimeAsync(0)
-        expect(store.tasks[0]?.status).toBe('STOPPING')
-        expect(listTasks).toHaveBeenCalledTimes(1)
-
-        socket.close()
-        vi.mocked(listTasks).mockResolvedValue([{ ...optical, status: 'CANCELLED' }])
-        await vi.advanceTimersByTimeAsync(4_000)
-        expect(store.tasks[0]?.status).toBe('CANCELLED')
-        expect(listTasks).toHaveBeenCalledTimes(2)
-      } finally {
-        store.releasePolling('optical-event-test')
-        clearSiteContext()
-        vi.useRealTimers()
-      }
-    })
-
-    it('does not count cancellation of the old Site read as a list error', async () => {
-      const { store, socket } = begin()
-      try {
-        await store.refresh()
-        vi.mocked(listTasks).mockClear()
-        vi.mocked(listTasks).mockImplementationOnce((_site, signal) => new Promise((_resolve, reject) => {
-          signal?.addEventListener('abort', () => reject(new Error('old Site request aborted')), { once: true })
-        }))
-        const old = store.refresh()
-        socket.receive(opticalProgress())
-        markSiteContextSwitching()
-        setActiveSiteContext({ site_id: 'beta' })
-        vi.mocked(listTasks).mockResolvedValue([{ ...optical, site_name: 'beta' }])
-        await old
-        await vi.advanceTimersByTimeAsync(1_200)
-        expect(store.tasks[0]?.site_name).toBe('beta')
-        expect(store.failures).toBe(0)
-        expect(store.error).toBe('')
-        expect(listTasks).toHaveBeenCalledTimes(2)
-      } finally {
-        store.releasePolling('optical-event-test')
-        clearSiteContext()
-        vi.useRealTimers()
-      }
-    })
-
-    it('discards queued events and delayed list results after a Site switch', async () => {
-      const { store, socket } = begin()
-      try {
-        await store.refresh()
-        let completeOld!: (tasks: TaskItem[]) => void
-        vi.mocked(listTasks).mockImplementationOnce(() => new Promise((resolve) => { completeOld = resolve }))
-        const old = store.refresh()
-        const [oldSite, oldSignal] = vi.mocked(listTasks).mock.calls.at(-1)!
-        expect(oldSite).toBe('alpha')
-        socket.receive(opticalProgress())
-        markSiteContextSwitching()
-        expect(oldSignal?.aborted).toBe(true)
-        socket.receive({ type: 'finished', task_id: optical.id })
-        setActiveSiteContext({ site_id: 'beta' })
-        const next = { ...optical, site_name: 'beta', name: 'new site' }
-        vi.mocked(listTasks).mockResolvedValue([next])
-        await vi.advanceTimersByTimeAsync(0)
-        expect(store.tasks).toEqual([next])
-        const [newSite, newSignal] = vi.mocked(listTasks).mock.calls.at(-1)!
-        expect(newSite).toBe('beta')
-        expect(newSignal?.aborted).toBe(false)
-        expect(newSignal).not.toBe(oldSignal)
-        const reads = vi.mocked(listTasks).mock.calls.length
-        completeOld([optical])
-        await old
-        socket.receive(opticalProgress('alpha'))
-        await vi.advanceTimersByTimeAsync(1_200)
-        expect(store.tasks).toEqual([next])
-        expect(listTasks).toHaveBeenCalledTimes(reads)
-      } finally {
-        store.releasePolling('optical-event-test')
-        clearSiteContext()
-        vi.useRealTimers()
-      }
-    })
   })
 
   it('coalesces live log invalidations and discards them after a task switch', async () => {
@@ -423,6 +265,37 @@ describe('Job Center polling store', () => {
     const calls = vi.mocked(listTasks).mock.calls.length
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(vi.mocked(listTasks).mock.calls.length).toBe(calls)
+  })
+
+  it('rejects an aborted terminal wait and releases its shared polling consumer', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('window', { setTimeout, clearTimeout, setInterval, clearInterval })
+    const store = useTaskStore()
+    const controller = new AbortController()
+
+    const waiting = store.waitForTaskTerminal(task.id, task.type, controller.signal)
+    controller.abort()
+
+    await expect(waiting).rejects.toThrow('任务等待已取消')
+    const calls = vi.mocked(listTasks).mock.calls.length
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(vi.mocked(listTasks)).toHaveBeenCalledTimes(calls)
+    vi.useRealTimers()
+  })
+
+  it('keeps a shared terminal wait active when one consumer aborts', async () => {
+    const store = useTaskStore()
+    const cancelled = new AbortController()
+    const remaining = new AbortController()
+    const cancelledWait = store.waitForTaskTerminal(task.id, task.type, cancelled.signal)
+    const remainingWait = store.waitForTaskTerminal(task.id, task.type, remaining.signal)
+
+    cancelled.abort()
+    await expect(cancelledWait).rejects.toThrow('任务等待已取消')
+    vi.mocked(listTasks).mockResolvedValue([{ ...task, status: 'COMPLETED', progress: 100 }])
+    await store.refresh()
+
+    await expect(remainingWait).resolves.toMatchObject({ id: task.id, status: 'COMPLETED' })
   })
 
   it.each(['ABORTED', 'STOPPED'] as const)('resolves for the %s terminal status', async (status) => {

@@ -8,8 +8,8 @@ import type {
   TaskSummary,
 } from '../types/task'
 
-export function listTasks(site = '', signal?: AbortSignal): Promise<TaskItem[]> {
-  return apiRequest<TaskItem[]>(`/api/job-center/tasks${siteQuery(site)}`, signal ? { signal } : undefined)
+export function listTasks(): Promise<TaskItem[]> {
+  return apiRequest<TaskItem[]>('/api/job-center/tasks')
 }
 
 function siteQuery(site: string, separator = '?'): string {

@@ -1220,7 +1220,7 @@ class OnlineMrDiagnosisRepository:
 
         safe_limit = max(1, min(int(limit), 5000))
         uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
-        with sqlite3.connect(uri, uri=True) as conn:
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
             conn.row_factory = sqlite3.Row
             columns = {
                 str(row[1])

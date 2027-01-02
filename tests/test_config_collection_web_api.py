@@ -18,6 +18,7 @@ import pytest
 from netconsole.backend.api.config_collection_router import router
 from netconsole.backend.api.main import create_app
 from netconsole.core.database import Database
+from netconsole.core.feature_flags import FeatureGate
 from netconsole.core.paths import PathResolver
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.models.device import Device
@@ -541,6 +542,50 @@ def test_config_web_compare_adapter_reuses_lifecycle_service_and_hides_absolute_
     assert "vlan 10" in artifact.text
     assert "artifact_id" not in pending_status.json()["result"]
     assert pending_artifact.status_code == 404
+
+
+def test_config_snapshot_pair_ids_are_interpreted_in_the_current_site(tmp_path: Path) -> None:
+    paths = PathResolver(tmp_path)
+    sites = ("fixture-a", "fixture-b")
+    pairs = []
+    for site in sites:
+        db = Database(paths.site_db_path(site))
+        db.initialize()
+        device = DeviceRepository(db).create(Device(
+            name=f"Offline-{site}", device_uuid=Device.new_uuid(), device_vendor="H3C", device_type="SW",
+        ))
+        lifecycle = ConfigLifecycleService(site, db, paths)
+        pairs.append(tuple(
+            lifecycle._write_snapshot(device, mode, "20260715_101500", f"#\nsysname {site}-{mode}\nreturn").id
+            for mode in ("running", "saved")
+        ))
+    assert pairs[0] == pairs[1]  # Separate site databases can legitimately reuse both IDs.
+    task_service = TaskApplicationService(paths=paths, site_name=sites[0])
+    adapter = _ExecutingFakeProcessAdapter(task_service)
+    app = FastAPI()
+    app.state.feature_gate = FeatureGate(root=paths.app_root, packaged_runtime=False)
+    app.state.feature_gate.features["capability.config_collection.diff"].update(enabled=True)
+    app.state.config_collection_service = ConfigCollectionApplicationService(paths, task_service, adapter)
+    app.include_router(router, prefix="/api")
+    payload = dict(zip(("left_snapshot_id", "right_snapshot_id"), pairs[0], strict=True))
+    prefix = "/api/config-collection"
+    with TestClient(app) as client:
+        task_ids = []
+        for site in sites:
+            paths.app_config_path.parent.mkdir(parents=True, exist_ok=True)
+            paths.app_config_path.write_text(json.dumps({"current_site": site}), encoding="utf-8")
+            submitted = client.post(prefix + "/diff/snapshots", json=payload)
+            assert submitted.status_code == 202, submitted.text
+            task = submitted.json()["id"]
+            task_ids.append(task)
+            result = client.get(prefix + f"/tasks/{task}")
+            assert result.status_code == 200
+            assert result.json()["status"] == "COMPLETED"
+            assert site in result.json()["result"]["raw_diff"]
+            assert (sites[1] if site == sites[0] else sites[0]) not in result.json()["result"]["raw_diff"]
+        assert task_ids[0] != task_ids[1]
+        assert client.get(prefix + f"/tasks/{task_ids[0]}").status_code == 404
+    assert [job.params["site_name"] for job in adapter.jobs] == list(sites)
 
 
 def test_config_task_detail_expands_completed_diff_from_safe_snapshot_refs(tmp_path: Path) -> None:

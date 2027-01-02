@@ -1,0 +1,9 @@
+{
+  "source_commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+  "grade": "G1",
+  "limitations": ["Sanitized relationship metadata, not original packets", "No V1 database or Raw opened", "Synthetic V2 command fixture is separate from these source records", "No Product or event-time identity proof"],
+  "samples": [
+    {"path": "G1-D19-ONLINE-09-LOCAL1.json", "source_path": "dot/datasets/fifth-phase/d19/samples/G1-D19-ONLINE-09-LOCAL1.json", "sha256": "627da184cd155f9fb7768fbb3c01ae214e354e446888c34c6830a3ccd8a90cad"},
+    {"path": "G1-D19-OFFLINE-09-MATCHED-SWITCH-STATION-MISSING.json", "source_path": "dot/datasets/fifth-phase/d19/samples/G1-D19-OFFLINE-09-MATCHED-SWITCH-STATION-MISSING.json", "sha256": "9b7742e648b569e3f408e6dc219b9c87b690aa5ecfc7cea58bc2e8edc76eb524"}
+  ]
+}

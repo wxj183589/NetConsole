@@ -11,13 +11,10 @@ from pathlib import Path
 from typing import Any
 
 from netconsole.services.excel_autosize import apply_worksheet_column_widths
+from netconsole.services.export.export_job import CancelCallback as CancelCallback, ExportCancelled as ExportCancelled
+from netconsole.services.export.export_job import check_export_cancelled as _check_cancel
 
 ProgressCallback = Callable[[str, int, int, str], None]
-CancelCallback = Callable[[], bool]
-
-
-class ExportCancelled(RuntimeError):
-    pass
 
 
 def _path_resolver_from_payload(payload: Mapping[str, Any]):
@@ -391,16 +388,34 @@ def export_vehicle_mr_history_xlsx(
     store = VehicleMrOnlineStore(_path_resolver_from_payload(payload), str(payload.get("site_name") or ""))
     _emit(progress, "query_vehicle_mr_history", 0, 1, "正在查询车载 MR 历史")
     _check_cancel(should_cancel)
-    rows = store.query_events(
-        str(payload.get("train_id") or ""),
-        str(filters.get("start_time") or ""),
-        str(filters.get("end_time") or ""),
-        car_end_label=filters.get("car_end_label") or "",
-        status=filters.get("status") or "",
-        station=str(filters.get("station") or ""),
-        ap_name=str(filters.get("ap_name") or ""),
-        limit=1_000_000,
-    )
+    train_id = str(payload.get("train_id") or "")
+    query_filters = {
+        "start_time": str(filters.get("start_time") or ""),
+        "end_time": str(filters.get("end_time") or ""),
+        "car_end_label": filters.get("car_end_label") or "",
+        "status": filters.get("status") or "",
+        "station": str(filters.get("station") or ""),
+        "ap_name": str(filters.get("ap_name") or ""),
+    }
+    requested_limit = min(max(int(filters.get("limit") or 1000), 1), 2000)
+    if filters.get("all_matching"):
+        requested_limit = store.count_history_events(train_id, **query_filters)
+    rows: list[dict[str, object]] = []
+    offset = 0
+    while offset < requested_limit:
+        batch_limit = min(2000, requested_limit - offset)
+        batch = store.list_history_events(
+            train_id,
+            **query_filters,
+            limit=batch_limit,
+            offset=offset,
+        )
+        if not batch:
+            break
+        rows.extend(batch)
+        offset += len(batch)
+        if len(batch) < batch_limit:
+            break
     headers = ["时间", "端别", "状态", "车站", "轨旁AP", "RSSI", "事件类型", "判断说明"]
     workbook = Workbook()
     sheet = workbook.active
@@ -1015,7 +1030,11 @@ def export_online_mr_report_xlsx(path: Path, payload: Mapping[str, Any], progres
     session_dir = Path(str(payload.get("session_dir") or ""))
     _emit(progress, "online_mr_report_prepare", 1, 3, "正在读取 parsed 数据")
     _check_cancel(should_cancel)
-    output_path = VehicleMrOfflineExcelReportExporter().export(session_dir, path)
+    output_path = VehicleMrOfflineExcelReportExporter().export(
+        session_dir,
+        path,
+        check_cancelled=lambda: _check_cancel(should_cancel),
+    )
     _emit(progress, "online_mr_report_save", 2, 3, "正在保存 Excel 报告")
     _check_cancel(should_cancel)
     _emit(progress, "online_mr_report_done", 3, 3, "离线分析报告导出完成")
@@ -1317,11 +1336,6 @@ def _effective_suffix(path: Path) -> str:
 def _emit(progress: ProgressCallback | None, stage: str, current: int, total: int, message: str) -> None:
     if progress:
         progress(stage, current, total, message)
-
-
-def _check_cancel(should_cancel: CancelCallback | None) -> None:
-    if should_cancel and should_cancel():
-        raise ExportCancelled("导出已取消")
 
 
 def replace_output(tmp_path: Path, output_path: Path) -> None:

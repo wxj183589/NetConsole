@@ -1,5 +1,7 @@
 # 应用目录
 
+从仓库根目录使用 `pnpm --dir apps/desktop_electron run build:v2-product` 构建，`pnpm --dir apps/desktop_electron run dev:v2-product` 启动。V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。 其他构建模式只说明对应组件，不代表 V2 验收。
+
 本目录承载 NetConsole 的两个应用边界：Electron Desktop 外壳和 Vue Desktop Renderer。独立 Windows Go Agent 已从产品和构建体系退役；公共 fping、iPerf、SSH/Telnet、Netmiko 与设备采集能力仍由 Python Backend 及受控工具目录提供。这里不放 SQLite、日志、采集结果或正式报告。
 
 主要入口位于 `desktop_electron/` 和 `desktop_renderer/`。各应用使用自己的锁定依赖和测试命令，跨应用改动还要回看 `docs/ARCHITECTURE.md` 的边界。

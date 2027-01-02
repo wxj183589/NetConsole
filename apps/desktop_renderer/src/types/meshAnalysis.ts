@@ -201,6 +201,7 @@ export interface MeshSingleLink {
   source_line_number_start: number | null; source_line_number_end: number | null; active_peer_mac: string | null
 }
 export interface MeshBusinessSummary {
+  page_physical_ap_mac?: string
   ap_total: number; grades: Record<string, number>; single_link_count: number; single_link_seconds: number
   single_link_ap_count: number; single_link_radios: number[]
   good_threshold: number; warning_threshold: number; backup_available_threshold: number; minimum_samples: number

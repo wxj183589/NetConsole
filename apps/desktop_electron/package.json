@@ -1,7 +1,7 @@
 {
   "name": "netconsole-desktop-electron",
   "private": true,
-  "version": "1.5.30",
+  "version": "1.5.29",
   "description": "NetConsole Electron desktop host",
   "author": "WXJ",
   "type": "module",
@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "dev:codex": "node scripts/dev.mjs --codex",
+    "dev:v2-product": "pnpm run build:main && pnpm run build:renderer:v2-product && electron . --v2-product",
     "smoke:dev": "node scripts/dev.mjs --smoke",
     "smoke:task-center": "node scripts/dev.mjs --smoke --task-center",
     "smoke:task-window": "pnpm run smoke:task-center",
@@ -16,17 +17,26 @@
     "profile:mesh-chart": "electron scripts/profile-mesh-chart.cjs",
     "profile:mesh-tooltip-repaint": "electron scripts/profile-mesh-tooltip-repaint.cjs",
     "start": "pnpm run build:main && electron .",
-    "build": "pnpm run build:main && pnpm run build:renderer",
+    "build": "pnpm run build:main && pnpm run build:renderer:v2-product",
     "build:main": "pnpm run typecheck && node scripts/build.mjs",
+    "build:v2-static": "pnpm run typecheck && pnpm run build:renderer:v2-product && node scripts/build.mjs --v2-static",
+    "build:v2-product": "pnpm run typecheck && pnpm run build:renderer:v2-product && node scripts/build.mjs --v2-product",
+    "start:v2-static": "pnpm run build:v2-static && electron ../../dist/v2-static-app",
     "build:renderer": "pnpm --dir ../desktop_renderer build",
-    "package:prepare": "pnpm run build:main && node scripts/package.mjs",
-    "package:dir": "pnpm run package:prepare && electron-builder --dir --win --x64",
-    "package:portable": "node scripts/package-portable.mjs",
-    "package": "pnpm run package:full",
-    "package:full": "node scripts/build-edition-installer.mjs full",
-    "smoke:package": "pnpm run package:dir && node scripts/package-smoke.mjs",
+    "build:renderer:v2-product": "pnpm --dir ../desktop_renderer build --mode v2-product",
+    "package:prepare:v2-product": "pnpm run typecheck && node scripts/package.mjs --v2-product",
+    "package:prepare": "pnpm run build:main && node scripts/package.mjs --v2-product",
+    "package:dir": "pnpm run package:v2-product",
+    "package:v2-product": "pnpm run package:prepare:v2-product && node scripts/build.mjs --v2-product && electron-builder --projectDir ../../dist/v2-product-app --dir --win --x64",
+    "package:v2-product:dual": "node scripts/package-v2-product.mjs --target both",
+    "package:v2-product:portable": "node scripts/package-v2-product.mjs --target portable",
+    "package:v2-product:nsis": "node scripts/package-v2-product.mjs --target nsis",
+    "package:portable": "node scripts/package-v2-product.mjs --target portable",
+    "package": "pnpm run package:v2-product:dual",
+    "smoke:package": "pnpm run package:v2-product:dual && node scripts/package-smoke.mjs --v2-product",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:node-contracts": "node scripts/run-node-contracts.mjs"
   },
   "devDependencies": {
     "@types/node": "^24.10.0",
@@ -35,66 +45,5 @@
     "esbuild": "^0.25.12",
     "typescript": "^5.9.3",
     "vitest": "^4.1.0"
-  },
-  "build": {
-    "appId": "com.loveok.netconsole",
-    "productName": "NetConsole v1.5.30 by wxj",
-    "electronDist": "node_modules/electron/dist",
-    "asar": true,
-    "directories": {
-      "output": "../../dist/electron"
-    },
-    "files": [
-      "dist/main/**/*",
-      "dist/preload/**/*",
-      "package.json"
-    ],
-    "extraResources": [
-      {
-        "from": "dist/package-resources/backend",
-        "to": "backend"
-      },
-      {
-        "from": "../../resources/branding",
-        "to": "branding",
-        "filter": [
-          "netconsole.ico",
-          "netconsole.png"
-        ]
-      },
-      {
-        "from": "dist/native",
-        "to": "native",
-        "filter": [
-          "netconsole-elevated-launcher.exe"
-        ]
-      }
-    ],
-    "win": {
-      "executableName": "NetConsole",
-      "icon": "../../resources/branding/netconsole.ico",
-      "target": [
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        }
-      ],
-      "artifactName": "NetConsole-${version}-${arch}-setup.${ext}"
-    },
-    "nsis": {
-      "unicode": true,
-      "oneClick": false,
-      "perMachine": true,
-      "allowToChangeInstallationDirectory": true,
-      "deleteAppDataOnUninstall": false,
-      "include": "build/installer-data-root.nsh",
-      "installerIcon": "../../resources/branding/netconsole.ico",
-      "uninstallerIcon": "../../resources/branding/netconsole.ico",
-      "installerHeaderIcon": "../../resources/branding/netconsole.ico",
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true
-    }
   }
 }

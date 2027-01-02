@@ -5,6 +5,7 @@ import threading
 from concurrent.futures import Future
 from datetime import datetime
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -809,6 +810,96 @@ def test_supervisor_auto_starts_and_finishes_at_window_boundary(tmp_path) -> Non
     assert operation["next_state"] == "STOPPING"
 
 
+def test_supervisor_keeps_spring_forward_run_active_after_start(tmp_path) -> None:
+    paths = PathResolver(tmp_path / "app", tmp_path / "data")
+    paths.site_dir("site-a").mkdir(parents=True)
+    repo = GroundUnattendedRepository(
+        paths.ground_unattended_db_path("site-a"), site_id="site-a"
+    )
+    repo.save_profile(
+        repo.get_profile().model_copy(
+            update={
+                "enabled": True,
+                "schedule_start_time": "02:30",
+                "schedule_end_time": "03:30",
+                "timezone": "America/New_York",
+                "udp_listen_port": _available_udp_port(),
+                "syslog_server_ip": "192.0.2.100",
+                "allow_external_syslog_address": True,
+            }
+        )
+    )
+    clock = [datetime(2026, 3, 8, 3, 15, tzinfo=ZoneInfo("America/New_York"))]
+    supervisor = GroundUnattendedSupervisor(
+        paths,
+        site_id="site-a",
+        repository=repo,
+        base_query=_BaseQuery(),  # type: ignore[arg-type]
+        mesh_query=_MeshQuery(),  # type: ignore[arg-type]
+        vehicle_query=_VehicleQuery(),  # type: ignore[arg-type]
+        network_service=_network_service(),  # type: ignore[arg-type]
+        now_provider=lambda: clock[0],
+    )
+    supervisor._start_syslog = lambda *_args: None  # type: ignore[method-assign]
+
+    supervisor._tick()
+    run = repo.get_active_run()
+    assert run is not None
+    assert run["state"] == "RUNNING"
+
+
+def test_supervisor_keeps_fall_back_run_active_through_repeated_hour(tmp_path) -> None:
+    paths = PathResolver(tmp_path / "app", tmp_path / "data")
+    paths.site_dir("site-a").mkdir(parents=True)
+    repo = GroundUnattendedRepository(
+        paths.ground_unattended_db_path("site-a"), site_id="site-a"
+    )
+    repo.save_profile(
+        repo.get_profile().model_copy(
+            update={
+                "enabled": True,
+                "schedule_start_time": "01:30",
+                "schedule_end_time": "01:45",
+                "timezone": "America/New_York",
+                "udp_listen_port": _available_udp_port(),
+                "syslog_server_ip": "192.0.2.100",
+                "allow_external_syslog_address": True,
+            }
+        )
+    )
+    zone = ZoneInfo("America/New_York")
+    clock = [datetime(2026, 11, 1, 1, 35, tzinfo=zone, fold=0)]
+    supervisor = GroundUnattendedSupervisor(
+        paths,
+        site_id="site-a",
+        repository=repo,
+        base_query=_BaseQuery(),  # type: ignore[arg-type]
+        mesh_query=_MeshQuery(),  # type: ignore[arg-type]
+        vehicle_query=_VehicleQuery(),  # type: ignore[arg-type]
+        network_service=_network_service(),  # type: ignore[arg-type]
+        now_provider=lambda: clock[0],
+    )
+    supervisor._start_syslog = lambda *_args: None  # type: ignore[method-assign]
+
+    supervisor._tick()
+    run = repo.get_active_run()
+    assert run is not None
+    assert run["state"] == "RUNNING"
+
+    clock[0] = datetime(2026, 11, 1, 1, 35, tzinfo=zone, fold=1)
+    supervisor._tick()
+
+    run = repo.get_active_run()
+    assert run is not None
+    assert run["state"] == "RUNNING"
+
+    supervisor._tick()
+
+    run = repo.get_active_run()
+    assert run is not None
+    assert run["state"] == "RUNNING"
+
+
 def test_running_run_uses_frozen_end_when_profile_changes_at_midday(tmp_path) -> None:
     paths = PathResolver(tmp_path / "app", tmp_path / "data")
     paths.site_dir("site-a").mkdir(parents=True)
@@ -985,8 +1076,9 @@ def test_supervisor_allows_explicit_same_day_restart_after_ready_archive(tmp_pat
     assert len(repo.list_run_sessions(restarted["run_id"])) == 1
 
 
+@pytest.mark.parametrize("verified_stop", [False, True])
 def test_supervisor_reconciles_incomplete_operations_without_active_run(
-    tmp_path,
+    tmp_path, verified_stop,
 ) -> None:
     paths = PathResolver(tmp_path / "app", tmp_path / "data")
     paths.site_dir("site-a").mkdir(parents=True)
@@ -1013,6 +1105,7 @@ def test_supervisor_reconciles_incomplete_operations_without_active_run(
             "operation_stage": "FINALIZING",
             "progress_percent": 60,
             "message": "正在保存运行汇总",
+            "result_summary": {"stop_failures": []} if verified_stop else {},
         }
     )
     repo.save_operation(
@@ -1041,7 +1134,9 @@ def test_supervisor_reconciles_incomplete_operations_without_active_run(
     completed = repo.get_operation("operation-completed")
     orphaned = repo.get_operation("operation-orphaned")
     assert completed is not None
-    assert completed["operation_state"] == "COMPLETED"
+    assert completed["operation_state"] == ("COMPLETED" if verified_stop else "FAILED")
+    if not verified_stop:
+        assert completed["failure_code"] == "GROUND_OPERATION_RECOVERY_INCOMPLETE"
     assert orphaned is not None
     assert orphaned["operation_state"] == "FAILED"
     assert orphaned["failure_code"] == "GROUND_OPERATION_RECOVERY_INCOMPLETE"

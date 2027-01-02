@@ -13,13 +13,20 @@ from netconsole.core.paths import PathResolver
 from netconsole.models.ap_identity_index import ApIdentityBatchResult, ApIdentityMatch
 from netconsole.models.device import Device
 from netconsole.models.online_mr_models import OnlineMrConnectionConfig
+from netconsole.parsers.h3c.ac.mesh_link_parser import (
+    H3CComwareV9VehicleMrMeshLinkParser,
+    VehicleMrMeshLink,
+    VehicleMrMeshLinkParser,
+    VehicleMrMeshParseResult,
+    canonical_peer_name,
+    parse_ac_clock_line,
+)
 from netconsole.repositories.device_group_repository import (
     DeviceGroupRepository,
     canonical_device_group_name,
 )
 from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.services.ap_identity import ApIdentityMapService
-from netconsole.services.online_mr_collector import NetmikoShellConnection
 from netconsole.services.ap_identity.normalizers import normalize_mac, normalize_mac_key
 from netconsole.utils.natural_sort import train_natural_sort_key
 
@@ -59,26 +66,19 @@ ONLINE_POLICY_LABELS = {
 }
 ONLINE_POLICY_VALUES_BY_LABEL = {label: value for value, label in ONLINE_POLICY_LABELS.items()}
 
-
-@dataclass(frozen=True)
-class VehicleMrMeshLink:
-    local_ap_name: str
-    peer_name: str
-    peer_name_canonical: str = ""
-    peer_mac: str = ""
-    local_mac: str = ""
-    status: str = ""
-    rssi: int | None = None
-    rx_packets: int | None = None
-    tx_packets: int | None = None
-
-
-@dataclass(frozen=True)
-class VehicleMrMeshParseResult:
-    ac_time: str = ""
-    links: list[VehicleMrMeshLink] = field(default_factory=list)
-    parse_status: str = "OK"
-    error_message: str = ""
+# History filters expose the business labels used by the UI. A single "在线"
+# choice includes every persisted online-state variant, while unknown labels
+# continue to use exact matching for forward compatibility.
+HISTORY_STATUS_GROUPS: Mapping[str, frozenset[str]] = MappingProxyType({
+    "在线": frozenset({
+        TRAIN_STATUS_ONLINE,
+        TRAIN_STATUS_DUAL_ONLINE,
+        TRAIN_STATUS_PARTIAL,
+        TRAIN_STATUS_ABNORMAL_SINGLE,
+        TRAIN_STATUS_UNEXPECTED_END,
+    }),
+    "离线": frozenset({TRAIN_STATUS_OFFLINE}),
+})
 
 
 @dataclass(frozen=True)
@@ -236,78 +236,6 @@ class VehicleMrTrainMapping:
         return self.train_display_name or (f"{self.train_no}车" if self.train_no else self.train_id)
 
 
-class VehicleMrMeshLinkParser:
-    def parse(self, raw_text: str) -> VehicleMrMeshParseResult:
-        raise NotImplementedError
-
-
-class H3CComwareV9VehicleMrMeshLinkParser(VehicleMrMeshLinkParser):
-    _clock_re = re.compile(r"^\s*(?P<time>\d{1,2}:\d{2}:\d{2})\b")
-    _clock_date_re = re.compile(r"^\s*(?P<time>\d{1,2}:\d{2}:\d{2})\b.*?\b(?P<date>\d{1,2}/\d{1,2}/\d{4})\b")
-    _ap_re = re.compile(r"^\s*AP\s+name\s*:\s*(?P<name>.+?)\s*$", re.IGNORECASE)
-    _peer_re = re.compile(
-        r"^\s*(?P<peer>.+?)\s+"
-        r"(?P<peer_mac>[0-9a-fA-F]{4}[-:.]?[0-9a-fA-F]{4}[-:.]?[0-9a-fA-F]{4})\s+"
-        r"(?P<local_mac>[0-9a-fA-F]{4}[-:.]?[0-9a-fA-F]{4}[-:.]?[0-9a-fA-F]{4})\s+"
-        r"(?P<status>\S+)\s+"
-        r"(?P<rssi>-?\d+|-)\s+"
-        r"(?P<rx>\d+)\s*/\s*(?P<tx>\d+)\s*$"
-    )
-    _peer_without_name_re = re.compile(
-        r"^\s*(?P<peer_mac>[0-9a-fA-F]{4}[-:.]?[0-9a-fA-F]{4}[-:.]?[0-9a-fA-F]{4})\s+"
-        r"(?P<local_mac>[0-9a-fA-F]{4}[-:.]?[0-9a-fA-F]{4}[-:.]?[0-9a-fA-F]{4})\s+"
-        r"(?P<status>\S+)\s+"
-        r"(?P<rssi>-?\d+|-)\s+"
-        r"(?P<rx>\d+)\s*/\s*(?P<tx>\d+)\s*$"
-    )
-
-    def parse(self, raw_text: str) -> VehicleMrMeshParseResult:
-        ac_time = ""
-        links: list[VehicleMrMeshLink] = []
-        current_ap = ""
-        try:
-            for raw_line in raw_text.splitlines():
-                line = raw_line.strip()
-                if not line:
-                    continue
-                clock_match = self._clock_date_re.match(line) or self._clock_re.match(line)
-                if clock_match and not ac_time:
-                    ac_time = parse_ac_clock_line(line)
-                    continue
-                ap_match = self._ap_re.match(line)
-                if ap_match:
-                    current_ap = ap_match.group("name").strip()
-                    continue
-                if "Peer Name" in line and "Peer Mac" in line:
-                    continue
-                if line.startswith("<") or line.lower().startswith("display ") or line.lower().startswith("time zone"):
-                    continue
-                match = self._peer_re.match(line) or self._peer_without_name_re.match(line)
-                if not match or not current_ap:
-                    continue
-                rssi_text = match.group("rssi")
-                peer_name = match.groupdict().get("peer", "").strip()
-                links.append(
-                    VehicleMrMeshLink(
-                        local_ap_name=current_ap,
-                        peer_name=peer_name,
-                        peer_name_canonical=canonical_peer_name(peer_name),
-                        peer_mac=normalize_mac(match.group("peer_mac")),
-                        local_mac=normalize_mac(match.group("local_mac")),
-                        status=match.group("status").strip(),
-                        rssi=int(rssi_text) if rssi_text.lstrip("-").isdigit() else None,
-                        rx_packets=int(match.group("rx")),
-                        tx_packets=int(match.group("tx")),
-                    )
-                )
-        except Exception as exc:
-            return VehicleMrMeshParseResult(ac_time=ac_time, links=links, parse_status="FAILED", error_message=str(exc))
-        if not ac_time:
-            if not links:
-                return VehicleMrMeshParseResult(ac_time=ac_time, links=links, parse_status="FAILED", error_message="解析失败/格式未适配：未找到 AC 时间")
-        return VehicleMrMeshParseResult(ac_time=ac_time, links=links, parse_status="OK")
-
-
 class H3CComwareV5VehicleMrMeshLinkParser(H3CComwareV9VehicleMrMeshLinkParser):
     """兼容 Comware V5 的字段块式 Mesh-Link 回显。
 
@@ -411,19 +339,6 @@ class H3CComwareV5VehicleMrMeshLinkParser(H3CComwareV9VehicleMrMeshLinkParser):
         return bool(re.search(r"Peer\s+(?:Name|Mac).*Local\s+Mac", raw_text, re.IGNORECASE))
 
 
-def parse_ac_clock_line(line: str, fallback: datetime | None = None) -> str:
-    fallback = fallback or datetime.now()
-    date_match = re.search(r"(?P<date>\d{1,2}/\d{1,2}/\d{4})", str(line or ""))
-    time_match = re.search(r"(?P<time>\d{1,2}:\d{2}:\d{2})", str(line or ""))
-    if not time_match:
-        return fallback.strftime("%Y-%m-%d %H:%M:%S")
-    time_text = time_match.group("time")
-    if date_match:
-        parsed = datetime.strptime(f"{date_match.group('date')} {time_text}", "%m/%d/%Y %H:%M:%S")
-        return parsed.strftime("%Y-%m-%d %H:%M:%S")
-    return f"{fallback:%Y-%m-%d} {time_text}"
-
-
 _MR_NAME_RE = re.compile(
     r"^(?P<train_id>(?:(?P<prefix>.+-)?LC(?P<train_no>\d+)))-"
     r"(?:MR|AP)-(?P<end>CT|CW)(?:[-_ ].*)?$",
@@ -450,12 +365,6 @@ _CONFIRMED_NUMERIC_MR_IDENTITIES = {
     "3004": ("30", "CW"),
     "3006": ("30", "CW"),
 }
-
-
-def canonical_peer_name(value: object) -> str:
-    text = re.sub(r"\s+", " ", str(value or "").strip())
-    text = re.sub(r"(?i)\b(AP|MR)\s*-\s*(CT|CW)\b", lambda match: f"{match.group(1).upper()}-{match.group(2).upper()}", text)
-    return text
 
 
 def normalize_train_no(value: object) -> str:
@@ -1011,10 +920,14 @@ def match_ap(
 
 
 class VehicleMrOnlineStore:
+    @staticmethod
+    def database_path(paths: PathResolver, site_name: str) -> Path:
+        return paths.online_mr_root(site_name) / "parsed" / "vehicle_mr_online.sqlite"
+
     def __init__(self, paths: PathResolver, site_name: str) -> None:
         self.paths = paths
         self.site_name = site_name
-        self.db_path = paths.online_mr_root(site_name) / "parsed" / "vehicle_mr_online.sqlite"
+        self.db_path = self.database_path(paths, site_name)
         self.initialize()
 
     def initialize(self) -> None:
@@ -1423,18 +1336,136 @@ class VehicleMrOnlineStore:
                 conn.execute("DELETE FROM vehicle_mr_train_current_state WHERE train_id = ?", (duplicate_id,))
 
 
-    def list_events(self, train_id: str, limit: int = 200) -> list[dict[str, object]]:
+    def list_events(
+        self, train_id: str, limit: int = 200, offset: int = 0
+    ) -> list[dict[str, object]]:
+        size = min(max(int(limit), 1), 2000)
+        start = max(int(offset), 0)
         with self.connect() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM vehicle_mr_train_pass_events
-                WHERE train_id = ? OR train_no = ?
+                WHERE train_id = ? OR (train_no != '' AND train_no = ?)
                 ORDER BY id DESC
-                LIMIT ?
+                LIMIT ? OFFSET ?
                 """,
-                (train_id, normalize_train_no(train_id), int(limit)),
+                (train_id, normalize_train_no(train_id), size, start),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def count_events(self, train_id: str) -> int:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS total FROM vehicle_mr_train_pass_events
+                WHERE train_id = ? OR (train_no != '' AND train_no = ?)
+                """,
+                (train_id, normalize_train_no(train_id)),
+            ).fetchone()
+        return int(row["total"] or 0)
+
+    def list_history_events(
+        self,
+        train_id: str,
+        *,
+        start_time: str = "",
+        end_time: str = "",
+        car_end_label: str | Sequence[str] = "",
+        status: str | Sequence[str] = "",
+        station: str = "",
+        ap_name: str = "",
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[dict[str, object]]:
+        size = min(max(int(limit), 1), 2000)
+        if not any((start_time, end_time, car_end_label, status, station, ap_name)):
+            return self.list_events(train_id, size, offset)
+        return self.query_events(
+            train_id,
+            start_time,
+            end_time,
+            car_end_label=car_end_label,
+            status=status,
+            station=station,
+            ap_name=ap_name,
+            limit=size,
+            offset=offset,
+        )
+
+    def count_history_events(
+        self,
+        train_id: str,
+        *,
+        start_time: str = "",
+        end_time: str = "",
+        car_end_label: str | Sequence[str] = "",
+        status: str | Sequence[str] = "",
+        station: str = "",
+        ap_name: str = "",
+    ) -> int:
+        if not any((start_time, end_time, car_end_label, status, station, ap_name)):
+            return self.count_events(train_id)
+        where, params = self._history_event_query_parts(
+            train_id,
+            start_time,
+            end_time,
+            car_end_label=car_end_label,
+            status=status,
+            station=station,
+            ap_name=ap_name,
+        )
+        with self.connect() as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*) AS total FROM vehicle_mr_train_pass_events WHERE {where}",
+                params,
+            ).fetchone()
+        return int(row["total"] or 0)
+
+    def _history_event_query_parts(
+        self,
+        train_identifier: str,
+        start_time: str,
+        end_time: str,
+        *,
+        car_end_label: str | Sequence[str] = "",
+        status: str | Sequence[str] = "",
+        station: str = "",
+        ap_name: str = "",
+    ) -> tuple[str, list[object]]:
+        train_no = normalize_train_no(train_identifier)
+        clauses = [
+            "(train_id = ? OR (train_no != '' AND train_no = ?) OR train_display_name = ?)"
+        ]
+        params: list[object] = [
+            train_identifier,
+            train_no,
+            f"{train_no}车" if train_no else train_identifier,
+        ]
+        if start_time:
+            clauses.append("event_time >= ?")
+            params.append(start_time)
+        if end_time:
+            clauses.append("event_time <= ?")
+            params.append(end_time)
+        car_end_values = _filter_values(car_end_label)
+        if car_end_values:
+            clauses.append(f"car_end_label IN ({','.join('?' for _ in car_end_values)})")
+            params.extend(sorted(car_end_values))
+        status_values = {
+            expanded
+            for value in _filter_values(status)
+            for expanded in HISTORY_STATUS_GROUPS.get(value, frozenset({value}))
+        }
+        if status_values:
+            clauses.append(f"status IN ({','.join('?' for _ in status_values)})")
+            params.extend(sorted(status_values))
+        if station:
+            clauses.append("station LIKE ?")
+            params.append(f"%{station}%")
+        if ap_name:
+            clauses.append("ap_name LIKE ?")
+            params.append(f"%{ap_name}%")
+        return " AND ".join(clauses), params
 
     def query_events(
         self,
@@ -1446,32 +1477,25 @@ class VehicleMrOnlineStore:
         station: str = "",
         ap_name: str = "",
         limit: int = 5000,
+        offset: int = 0,
     ) -> list[dict[str, object]]:
-        train_no = normalize_train_no(train_identifier)
-        clauses = ["(train_id = ? OR train_no = ? OR train_display_name = ?)", "event_time >= ?", "event_time <= ?"]
-        params: list[object] = [train_identifier, train_no, f"{train_no}车" if train_no else train_identifier, start_time, end_time]
-        car_end_values = _filter_values(car_end_label)
-        if car_end_values:
-            clauses.append(f"car_end_label IN ({','.join('?' for _ in car_end_values)})")
-            params.extend(sorted(car_end_values))
-        status_values = _filter_values(status)
-        if status_values:
-            clauses.append(f"status IN ({','.join('?' for _ in status_values)})")
-            params.extend(sorted(status_values))
-        if station:
-            clauses.append("station LIKE ?")
-            params.append(f"%{station}%")
-        if ap_name:
-            clauses.append("ap_name LIKE ?")
-            params.append(f"%{ap_name}%")
-        params.append(int(limit))
+        where, params = self._history_event_query_parts(
+            train_identifier,
+            start_time,
+            end_time,
+            car_end_label=car_end_label,
+            status=status,
+            station=station,
+            ap_name=ap_name,
+        )
+        params.extend((min(max(int(limit), 1), 2000), max(int(offset), 0)))
         with self.connect() as conn:
             rows = conn.execute(
                 f"""
                 SELECT * FROM vehicle_mr_train_pass_events
-                WHERE {' AND '.join(clauses)}
+                WHERE {where}
                 ORDER BY event_time ASC, id ASC
-                LIMIT ?
+                LIMIT ? OFFSET ?
                 """,
                 params,
             ).fetchall()
@@ -1908,7 +1932,13 @@ class VehicleMrOnlineCollector:
         self.identity_query_service = identity_query_service
         self.mapping_lookup = mapping_lookup or {}
         self.connection_config = connection_config
-        self.connection_factory = connection_factory or (lambda config: NetmikoShellConnection(config))
+        if connection_factory is None:
+            # An offline parser import must not initialize the live collector's
+            # logger, which resolves the configured runtime DataRoot.
+            from netconsole.services.online_mr_collector import NetmikoShellConnection
+
+            connection_factory = NetmikoShellConnection
+        self.connection_factory = connection_factory
         self.parser = parser or H3CComwareV9VehicleMrMeshLinkParser()
         self.sleeper = sleeper or time.sleep
         self.cancelled = False

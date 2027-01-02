@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Callable
 from uuid import uuid4
 
+from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
 from netconsole.core.ap_design_schema import AP_DESIGN_BASELINE_SCHEMA, AP_DESIGN_SCHEMA
 from netconsole.core.database import Database
 from netconsole.core.sqlite_utils import configure_sqlite_connection
@@ -178,6 +179,7 @@ def merge_engineering(
         planned = []
         updates = []
         conflicts = []
+        device_conflict_counts: dict[str, int] = {}
         pending = []
         publications = []
         review_points = set()
@@ -232,14 +234,47 @@ def merge_engineering(
                             review_points.update(affected)
                     elif table == "rail_ap_design_association" and changes <= {"review_required", "updated_at"}:
                         continue
+                    elif migration and table == "devices" and keys == ("id",) and local["device_uuid"] and row["device_uuid"]:
+                        # A no-op save only advances updated_at. Exact equality
+                        # of every other field (including UUID) needs no write.
+                        if changes == {"updated_at"}:
+                            continue
+                        # Device group/FK references and the integer key belong
+                        # to this database. A shared number is not a shared device.
+                        different = str(local["device_uuid"]).casefold() != str(row["device_uuid"]).casefold()
+                        if different:
+                            code = "DEVICE_LOCAL_ID_COLLISION"
+                            reason = f"设备本地编号 {key[0]} 对应不同设备 UUID，已阻止覆盖或自动换号"
+                            matches = conn.execute(
+                                "SELECT id FROM main.devices WHERE device_uuid=? COLLATE BINARY LIMIT 2",
+                                (row["device_uuid"],),
+                            ).fetchall()
+                            if len(matches) == 1 and matches[0]["id"] != key[0]:
+                                reason += f"；包内编号 {key[0]} 的稳定 UUID 在接收端已有编号 {matches[0]['id']}"
+                            conflicts.append(reason)
+                        else:
+                            code = "DEVICE_STABLE_UUID_CONTENT_CONFLICT"
+                            conflicts.append(f"设备本地编号 {key[0]} 的稳定 UUID 相同，但资料内容不同，已阻止覆盖")
+                        device_conflict_counts[code] = device_conflict_counts.get(code, 0) + 1
                     else:
                         conflicts.append(f"{table} {key}：相同 ID 内容不同")
                     continue
                 business_keys = _BUSINESS_KEYS.get(table, ())
                 if table in existing and business_keys and all(row[field] for field in business_keys):
                     where = " AND ".join(f'"{field}"=?' for field in business_keys)
-                    if conn.execute(f'SELECT 1 FROM main."{table}" WHERE {where}', tuple(row[field] for field in business_keys)).fetchone():
-                        conflicts.append(f"{table} {key}：业务身份已被其他 ID 使用")
+                    classify_device = migration and table == "devices" and keys == ("id",)
+                    projection = "id, device_uuid" if classify_device else "1"
+                    owner = conn.execute(
+                        f'SELECT {projection} FROM main."{table}" WHERE {where}',
+                        tuple(row[field] for field in business_keys),
+                    ).fetchone()
+                    if owner is not None:
+                        if classify_device and owner["device_uuid"] == row["device_uuid"] and owner["id"] != key[0]:
+                            code = "DEVICE_STABLE_UUID_DIFFERENT_LOCAL_ID"
+                            device_conflict_counts[code] = device_conflict_counts.get(code, 0) + 1
+                            conflicts.append("同一稳定设备 UUID 在两端的本地编号不同，已阻止覆盖或自动换号")
+                        else:
+                            conflicts.append(f"{table} {key}：业务身份已被其他 ID 使用")
                         continue
                 if table == "ap_extension_points" and row["belong_type"] == "__base_section__":
                     conflict = _interval_conflict(conn, row)
@@ -252,6 +287,19 @@ def merge_engineering(
                         (row["ap_uuid"], row["point_id"]),
                     ).fetchone():
                         conflicts.append(f"{table} {key}：设备或点位已有活动关联")
+                        continue
+                if (
+                    migration and table == "ac_fit_ap_resources" and table in existing
+                    and "serial_identity_key" in target_columns
+                    and row.get("ac_device_uuid") and row.get("ap_uuid")
+                ):
+                    serial_key = fit_ap_serial_identity_key(row.get("serial_number"))
+                    if serial_key and conn.execute(
+                        "SELECT 1 FROM main.ac_fit_ap_resources "
+                        "WHERE ac_device_uuid=? AND serial_identity_key=? AND ap_uuid<>? LIMIT 1",
+                        (row["ac_device_uuid"], serial_key, row["ap_uuid"]),
+                    ).fetchone():
+                        conflicts.append("同一 AC 的 FIT-AP 序列号已归属另一设备，未导入或覆盖。")
                         continue
                 insert_columns = columns
                 if migration and table == "devices":
@@ -278,6 +326,8 @@ def merge_engineering(
             conflicts.append("预览后的目标工程数据已变化，请重新检查")
         result = {"inserts": len(planned), "updates": len(updates), "conflicts": conflicts,
                   "unmatched_ap_refs": sorted(pending), "publications": publications, "preview_token": token}
+        if device_conflict_counts:
+            result["device_conflict_counts"] = device_conflict_counts
         if not apply or conflicts or not (planned or updates or before_commit):
             return result
         if baseline_upgrade:

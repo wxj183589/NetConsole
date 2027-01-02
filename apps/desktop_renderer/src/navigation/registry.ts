@@ -79,6 +79,7 @@ export const navigationRegistry: NavigationItem[] = [
       feature_id: 'module.devices', parent_id: 'device-tasks', order: index + 1, icon: 'tasks',
       parity_state: 'PARTIAL', desktop_only: false, internal_only: false, implemented: true,
     })),
+    item({ navigation_id: 'files.config-collection', title: '配置采集中心', route_name: 'config-collection', route_path: '/config-center', feature_id: 'module.config_collection', parent_id: 'device-tasks', order: 9, icon: 'tasks', parity_state: 'PARTIAL', desktop_only: false, internal_only: true, implemented: true }),
     item({ navigation_id: 'tasks', title: '其他网络设备任务', route_name: 'tasks', route_path: '/tasks', feature_id: 'module.task_center', parent_id: 'device-tasks', order: 10, icon: 'tasks', parity_state: 'PARTIAL', desktop_only: false, internal_only: false, implemented: true }),
   ] }),
   item({ navigation_id: 'tools', title: '工具集', order: 60, icon: 'tools', parity_state: 'IMPLEMENTED_UNVERIFIED', desktop_only: false, internal_only: false, implemented: true, children: [
@@ -113,9 +114,22 @@ export function findNavigation(navigationId: string): NavigationItem | undefined
 export function visibleNavigation(
   isVisible: (featureId: string) => boolean,
   items: NavigationItem[] = navigationRegistry,
+  nativeProduct = false,
 ): NavigationItem[] {
   return items
-    .map((entry) => ({ ...entry, children: visibleNavigation(isVisible, entry.children) }))
+    .map((entry) => ({
+      ...entry,
+      ...(nativeProduct && entry.navigation_id === 'rail.history-v2'
+        ? { title: '无线通信历史', internal_only: false, parity_state: 'READ_ONLY' as const }
+        : {}),
+      ...(nativeProduct && entry.navigation_id === 'rail.mesh-analysis'
+        ? { title: 'MR 原始 MESH 日志预览', route_name: 'v2-mr-log-preview', route_path: '/rail-transit/mr-log-preview',
+            parity_state: 'READ_ONLY' as const }
+        : {}),
+      ...(nativeProduct && entry.navigation_id === 'files.config-collection' ? { internal_only: false } : {}),
+      ...(nativeProduct && entry.navigation_id === 'logs' ? { title: '运行日志与关于' } : {}),
+      children: visibleNavigation(isVisible, entry.children, nativeProduct),
+    }))
     .filter((entry) => {
       if (!entry.implemented) return false
       if (entry.internal_only) return false
@@ -124,4 +138,23 @@ export function visibleNavigation(
       return entry.children.length > 0 || Boolean(entry.route_name && entry.route_path)
     })
     .sort((left, right) => left.order - right.order)
+}
+
+const V2_PRODUCT_NAVIGATION_IDS = new Set([
+  'device-records', 'devices', 'device-archives', 'device-console', 'ac', 'ac.controllers', 'rail', 'rail.infrastructure',
+  'rail.trackside-ap-business', 'rail.ap-design', 'rail.base-data', 'rail.ground-unattended', 'rail.ground-unattended-replay',
+  'rail.online-mr', 'rail.online-mr-analysis', 'rail.mesh-analysis', 'rail.history-v2', 'device-tasks', 'files.config-collection', 'tasks', 'files', 'files.manager', 'maintenance', 'logs', 'runtime-self-check', 'site-storage', 'settings', 'network-services', 'tools.connectivity', 'tools.traffic', 'tools.wireless-scan',
+])
+
+function keepV2ProductNavigation(item: NavigationItem): NavigationItem | undefined {
+  if (!V2_PRODUCT_NAVIGATION_IDS.has(item.navigation_id)) return undefined
+  const children = item.children.map(keepV2ProductNavigation).filter((entry): entry is NavigationItem => Boolean(entry))
+  if (!children.length && !item.route_name) return undefined
+  return { ...item, children }
+}
+
+export function visibleV2ProductNavigation(): NavigationItem[] {
+  return visibleNavigation(() => true, undefined, true)
+    .map(keepV2ProductNavigation)
+    .filter((entry): entry is NavigationItem => Boolean(entry))
 }

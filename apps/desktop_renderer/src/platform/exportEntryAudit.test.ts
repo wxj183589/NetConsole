@@ -24,6 +24,8 @@ const COORDINATED_EXPORTS: CoordinatedExportEntry[] = [
     ['startDeviceCsvExport', 'startDeviceTemplateExport', 'startSecureCrtExport', 'startSecureCrtExportWithTemplate', 'startDeviceDiagnosticDownload']),
   entry('views/devices/DeviceArchiveMaintenanceDialog.vue',
     ['devices.maintenance_results'], ['startDeviceMaintenanceResultExport']),
+  entry('views/devices/DeviceBatchImportDialog.vue',
+    ['devices.batch_import_receipt'], ['startDeviceBatchImportReceiptExport']),
   entry('views/ac-management/AcManagementView.vue', ['ac.fit_ap_resources'], ['startAcFitApResourceExport']),
   entry('views/ac-management/AcWebParityView.vue', ['ac.extensions'], ['exportAcExtensions']),
   entry('views/rail-transit/MeshAnalysisView.vue',
@@ -36,6 +38,9 @@ const COORDINATED_EXPORTS: CoordinatedExportEntry[] = [
   entry('views/rail-transit/RailApDesignView.vue', ['rail.ap_design_workbook'], ['startRailDesignExport']),
   entry('views/rail-transit/OnlineMrAnalysisView.vue', ['rail.online_mr_report'], ['exportOnlineMrReport']),
   entry('views/rail-transit/TimelinePage.vue', ['rail.ground_history'], ['startGroundHistoryExport']),
+  entry('views/rail-transit/RailHistoryV2View.vue', ['rail.history_v2_facts', 'rail.history_v2_facts_json'], ['startGroundHistoryExport']),
+  entry('views/rail-transit/VehicleQualityHistoryReport.vue', ['rail.vehicle_quality_history'], ['startVehicleQualityHistoryExport']),
+  entry('views/rail-transit/NativeVehicleQualityHistory.vue', ['rail.native_vehicle_quality_xlsx'], ['submitNativeVehicleQualityExport']),
   entry('components/ground-unattended/GroundHistoryPlayback.vue', ['rail.ground_history', 'rail.ground_history_json', 'rail.ground_archive_syslog'], ['startGroundHistoryExport']),
   entry('views/rail-transit/VehicleMrOnlineView.vue',
     ['rail.vehicle_history', 'rail.vehicle_mapping_template'],
@@ -71,6 +76,14 @@ const CUSTOM_PRESELECTED_EXPORTS = [
     apiCall: 'exportSite',
     selector: 'selectSiteExportDestination',
     reason: '局点包使用 Main 的专用受控目标选择和迁移包契约。',
+  },
+] as const
+
+const IMMEDIATE_EXISTING_FILE_DOWNLOADS = [
+  {
+    file: 'views/rail-transit/HeartbeatPage.vue',
+    action: 'rail.heartbeat_history_raw' as UserSelectedExportAction,
+    reason: '用户先显式查看已存在的 RAW_ONLY 证据，再通过 Main Save As 保存精确历史 Raw，不创建导出任务。',
   },
 ] as const
 
@@ -111,6 +124,45 @@ const LOCAL_PATH_SELECTION_ENTRIES = [
 ] as const
 
 describe('visible import/export entry audit', () => {
+  it('downloads the existing blank XLSX template only through an explicit native save',()=>{
+    const source=readSource('views/devices/DeviceBatchImportDialog.vue')
+    const body=functionBody(source,'downloadTemplate')
+    expect(body).toContain('downloadBackendResource({apiPath:')
+    expect(body).toContain('/api/v2/integer/catalog/devices/batch-create/template')
+    expect(body).toContain("exportDefinition('devices.template_xlsx').filters")
+    expect(body).not.toContain('destinationPath')
+    expect(source).toContain('@click="downloadTemplate"')
+    expect(source).not.toContain('anchor.download')
+  })
+  it('uses the existing bounded archive response for explicit device inventory CSV/XLSX saves', () => {
+    const source = readSource('views/devices/DeviceManagementInventory.vue')
+    const body = functionBody(source, 'exportInventory')
+    expect(body).toContain("downloadBackendResource({ apiPath: '/api/v2/integer/catalog/device-archive/export'")
+    expect(body).toContain("exportDefinition('devices.csv').filters")
+    expect(body).toContain("exportDefinition('devices.archive_xlsx').filters")
+    expect(source).toContain('@click="exportInventory(false, \'xlsx\')"')
+    expect(source).toContain('@click="exportInventory(true, \'xlsx\')"')
+    expect(body).not.toContain('destinationPath')
+    expect(source).toContain('@click="exportInventory()"')
+    expect(source).toContain('@click="exportInventory(true)"')
+    expect(body).toContain("query.mode = 'selected'; query.selected_ids = ids.join(',')")
+    expect(source).not.toContain('chooseSavePath(')
+    expect(source).not.toContain('anchor.download')
+  })
+  it('audits the standalone V2 archive page CSV/XLSX download contract', () => {
+    const source = readSource('views/devices/DeviceArchiveNativeWorkspace.vue')
+    const body = functionBody(source, 'exportArchive')
+    expect(source).toContain("exportDefinition(format === 'xlsx' ? 'devices.archive_xlsx' : 'devices.csv')")
+    expect(body).toContain("downloadBackendResource({ apiPath: '/api/v2/integer/catalog/device-archive/export'")
+    expect(body).toContain("if (format === 'xlsx') query.format = format")
+    expect(body).toContain('filters: definition.filters')
+    expect(body).not.toContain('destinationPath')
+    expect(body).not.toContain('submitExportAfterDestinationSelected')
+    expect(source).toContain('@click="exportArchive"')
+    expect(source).toContain("@click=\"exportArchive('xlsx')\"")
+    expect(source).not.toContain('chooseSavePath(')
+    expect(source).not.toContain('anchor.download')
+  })
   it('saves existing service-root files only on explicit user action through the fixed bridge request', () => {
     const source = readSource('views/file-management/FileWorkspacePanel.vue')
     const body = functionBody(source, 'download')
@@ -139,7 +191,17 @@ describe('visible import/export entry audit', () => {
     }
 
     // Retain the registered action for existing PDF tasks and artifacts.
+    auditedActions.add('devices.template_xlsx') // Existing in-memory template response, no export task.
+    auditedActions.add('devices.archive_xlsx') // Existing bounded archive response, no export task.
     expect(registeredActions.delete('rail.ap_design_pdf')).toBe(true)
+    for (const item of IMMEDIATE_EXISTING_FILE_DOWNLOADS) {
+      expect(item.reason.length).toBeGreaterThan(20)
+      expect(registeredActions.delete(item.action)).toBe(true)
+      const source = readSource(item.file)
+      expect(source).toContain(`exportDefinition('${item.action}')`)
+      expect(source).toContain('downloadBackendResource({')
+      expect(source).not.toContain('submitExportAfterDestinationSelected')
+    }
     expect(auditedActions).toEqual(registeredActions)
     expect(readSource('views/rail-transit/RailApDesignView.vue')).not.toContain('startRailDesignPdfExport')
     expect(auditedApiCalls.size).toBeGreaterThan(20)

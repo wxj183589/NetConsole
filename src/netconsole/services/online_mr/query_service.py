@@ -50,6 +50,7 @@ from netconsole.services.online_mr.errors import OnlineMrQueryError, OnlineMrQue
 from netconsole.services.online_mr.session_time_alignment import (
     SessionTimeAlignment,
     TimeAlignmentAnchor,
+    main_link_time_evidence,
 )
 from netconsole.services.online_mr_parser import parse_mesh_link_text
 from netconsole.services.online_mr_session_store import OnlineMrSessionStore
@@ -900,7 +901,11 @@ class OnlineMrQueryService:
             data = handle.read(size)
         if start:
             separator = data.find(b"\n")
-            data = data[separator + 1 :] if separator >= 0 else b""
+            # Keep the tail of an unbroken oversized record. Returning an
+            # empty payload hides real archived data when a single CLI/JSON
+            # line exceeds the bounded preview window.
+            if separator >= 0:
+                data = data[separator + 1 :]
         return data.decode("utf-8", errors="replace")
 
     def read_raw_tail(self, site_id: str, session_id: str, name: str, *, tail: int = 200) -> OnlineMrRawTailDTO:
@@ -1610,7 +1615,8 @@ class OnlineMrQueryService:
                 row_data.get("peer_name") if canonical_ap_mac else "",
             ) or ("未关联" if not canonical_ap_mac else None)
             return {
-                "device_time": device_time,
+                "device_time": device_time,  # Legacy field; consult time_evidence for its basis.
+                "time_evidence": main_link_time_evidence(row_data),
                 "radio": row_data.get("radio"),
                 "link_state": self._text_or_none(row_data.get("link_state")) or "ACTIVE",
                 "peer_name": peer_name,
@@ -2425,6 +2431,11 @@ class OnlineMrQueryService:
     def list_notes(self, site_id: str, session_id: str, *, limit: int = 200, offset: int = 0) -> list[OnlineMrManualNoteDTO]:
         limit, offset = self._pagination(limit, offset)
         session_dir = self._find_session(site_id, session_id)
+        return self._read_manual_notes(session_dir, session_id, limit=limit, offset=offset)
+
+    def _read_manual_notes(
+        self, session_dir: Path, session_id: str, *, limit: int, offset: int,
+    ) -> list[OnlineMrManualNoteDTO]:
         path = session_dir / "manual_notes.jsonl"
         if not path.is_file():
             return []
@@ -2457,9 +2468,11 @@ class OnlineMrQueryService:
     def query_timeline(self, site_id: str, session_id: str, *, limit: int = 500, offset: int = 0) -> list[OnlineMrTimelineEventDTO]:
         limit, offset = self._pagination(limit, offset)
         fetch_limit = min(MAX_QUERY_LIMIT, offset + limit)
-        notes = self.list_notes(site_id, session_id, limit=fetch_limit)
-        rows = [OnlineMrTimelineEventDTO(**note.model_dump()) for note in notes]
+        # Keep both sources on the same selected archive, even if that basename
+        # appears in multiple MR directories and the inventory changes mid-read.
         session_dir = self._find_session(site_id, session_id)
+        notes = self._read_manual_notes(session_dir, session_id, limit=fetch_limit, offset=0)
+        rows = [OnlineMrTimelineEventDTO(**note.model_dump()) for note in notes]
         path = session_dir / "parsed" / "online_diagnosis.sqlite"
         if path.is_file():
             try:
@@ -2469,7 +2482,13 @@ class OnlineMrQueryService:
                 raise
             except sqlite3.Error as exc:
                 raise self._database_error(exc) from exc
-        rows.sort(key=lambda item: (item.local_time or item.device_time or "", item.event_id))
+        def timeline_order(item: OnlineMrTimelineEventDTO) -> tuple[str, str, int]:
+            # Database prefixes are bounded before the merge. Numeric ties must
+            # have the same order here and in each SQL LIMIT.
+            kind, _, sequence = item.event_id.rpartition("-")
+            return item.local_time or item.device_time or "", kind, int(sequence)
+
+        rows.sort(key=timeline_order)
         return rows[offset : offset + limit]
 
     def _find_session(self, site_id: str, session_id: str) -> Path:
@@ -2585,7 +2604,8 @@ class OnlineMrQueryService:
             data = handle.read(max(1, int(maximum_bytes)))
             if size > len(data):
                 separator = data.find(b"\n")
-                data = data[separator + 1 :] if separator >= 0 else b""
+                if separator >= 0:
+                    data = data[separator + 1 :]
             return (
                 data.decode("utf-8", errors="replace"),
                 size,
@@ -2604,9 +2624,13 @@ class OnlineMrQueryService:
         handle.seek(start)
         data = handle.read(maximum)
         offsets = [index + 1 for index, value in enumerate(data) if value == 10]
-        if len(offsets) <= line_count:
+        lines_in_data = len(offsets)
+        if data and not data.endswith(b"\n"):
+            lines_in_data += 1
+        if lines_in_data <= line_count:
             return start
-        return start + offsets[-line_count - 1]
+        line_starts = [0, *offsets]
+        return start + line_starts[lines_in_data - line_count]
 
     @staticmethod
     def _zip_info_time(info: zipfile.ZipInfo) -> str:
@@ -3117,7 +3141,7 @@ class OnlineMrQueryService:
         if self._table_columns(conn, "analysis_events"):
             for row in conn.execute(
                 "SELECT id, collector_time, event_type, severity, summary_text, details_json "
-                "FROM analysis_events ORDER BY collector_time LIMIT ?",
+                "FROM analysis_events ORDER BY collector_time, id LIMIT ?",
                 (fetch_limit,),
             ):
                 rows.append(
@@ -3135,7 +3159,8 @@ class OnlineMrQueryService:
         if self._table_columns(conn, "switch_history_events"):
             for row in conn.execute(
                 "SELECT id, event_time_local, event_time_device, radio, old_peer_name, new_peer_name, switch_reason_text "
-                "FROM switch_history_events ORDER BY event_time_local, event_time_device LIMIT ?",
+                "FROM switch_history_events "
+                "ORDER BY COALESCE(NULLIF(TRIM(event_time_local), ''), NULLIF(TRIM(event_time_device), ''), ''), id LIMIT ?",
                 (fetch_limit,),
             ):
                 rows.append(
@@ -3157,7 +3182,7 @@ class OnlineMrQueryService:
                 f"SELECT id, device_time, {radio_expr}, old_peer_name, old_peer_mac, old_rssi, "
                 "new_peer_name, new_peer_mac, new_rssi, switch_reason_text "
                 "FROM switch_realtime_events "
-                "ORDER BY device_time LIMIT ?",
+                "ORDER BY device_time, id LIMIT ?",
                 (fetch_limit,),
             ):
                 rows.append(

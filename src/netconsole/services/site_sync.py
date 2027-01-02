@@ -3,14 +3,16 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 import uuid
 import zipfile
 from collections.abc import Collection
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable
@@ -20,10 +22,16 @@ from netconsole.core.device_credential_store import (
     sanitize_device_credentials_for_package,
 )
 from netconsole.repositories.rail_ap_engineering_repository import engineering_read_source
+from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
 from netconsole.core.paths import PathResolver
 from netconsole.core.sqlite_utils import connect_sqlite
 from netconsole.core.version import APP_VERSION
-from netconsole.services.site_package_staging import SitePackageStagingLifecycle
+from netconsole.services.site_package_staging import (
+    SitePackageStagingLifecycle,
+    is_site_database_relative_path,
+    strip_local_sync_receipts,
+    write_local_sync_receipt,
+)
 from netconsole.repositories.task_result_blob_repository import (
     TaskResultBlobError,
     verify_task_result_authority,
@@ -75,13 +83,14 @@ _MERGE_TABLES = {
     "rail_device_engineering": ("device_uuid",),
     "collect_runs": ("collect_run_uuid",),
     "device_facts": ("device_uuid",),
-    "ac_fit_ap_resources": ("ap_uuid",),
+    "ac_fit_ap_resources": ("ac_device_uuid", "ap_uuid"),
     "rail_ap_engineering": ("ap_uuid",),
     "ap_entities": ("ap_uuid",),
     "ap_resource_snapshots": ("snapshot_uuid",),
     "ap_lldp_history": ("history_uuid",),
     "ap_optical_history": ("history_uuid",),
 }
+_LLDP_RETURN_TABLE = "fit_ap_lldp_history"
 _TASK_STATUS_PRIORITY = {
     "COMPLETED": 50,
     "PARTIAL": 40,
@@ -104,6 +113,7 @@ class MergeConflict:
     base_value: object
     local_value: object
     returned_value: object
+    resolvable: bool = True
 
     def to_public(self) -> dict[str, object]:
         return {
@@ -114,6 +124,7 @@ class MergeConflict:
             "base_value": self.base_value,
             "local_value": self.local_value,
             "returned_value": self.returned_value,
+            **({} if self.resolvable else {"resolvable": False}),
         }
 
 
@@ -124,6 +135,25 @@ class MergeAction:
     key_values: tuple[object, ...]
     insert_values: dict[str, object] | None
     update_values: dict[str, object]
+    raw_sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class LldpReturnPlan:
+    actions: tuple[MergeAction, ...] = ()
+    already_present: int = 0
+    skipped: int = 0
+    reason: str | None = None
+    existing_raw_unverified: int = 0
+
+    def counts(self, admitted_key: str) -> dict[str, object]:
+        return {
+            admitted_key: len(self.actions),
+            "already_present": self.already_present,
+            "skipped": self.skipped,
+            **({"reason": self.reason} if self.reason else {}),
+            **({"existing_raw_unverified": self.existing_raw_unverified} if self.existing_raw_unverified else {}),
+        }
 
 
 @dataclass(frozen=True)
@@ -135,6 +165,7 @@ class DatabaseMergePlan:
     duplicate_records: int
     deletion_requests: int
     unsupported_records: int
+    lldp: LldpReturnPlan = LldpReturnPlan()
 
 
 class SiteSyncService:
@@ -208,6 +239,7 @@ class SiteSyncService:
         destination: Path,
         *,
         check_cancel: Callable[[], None] | None = None,
+        exporting_task_id: str = "",
     ) -> dict[str, object]:
         record = self.sites.registry.get(site_id)
         metadata = self._read_metadata(record.root_path)
@@ -297,9 +329,10 @@ class SiteSyncService:
             )
             tasks = record.root_path / "db" / "tasks.db"
             if tasks.is_file():
-                _copy_database(
-                    tasks, payload_root / "databases" / "current" / "tasks.db"
-                )
+                task_copy = payload_root / "databases" / "current" / "tasks.db"
+                _copy_sanitized_database(tasks, task_copy)
+                if exporting_task_id:
+                    _omit_active_export_envelope(task_copy, exporting_task_id)
 
             checksums = {
                 item.relative_to(temp_root).as_posix(): _sha256(item)
@@ -342,6 +375,7 @@ class SiteSyncService:
         manifest: dict[str, object],
         *,
         target_site_id: str | None = None,
+        pinned_return: bool = False,
     ) -> dict[str, object]:
         target = self._resolve_target(
             str(manifest.get("site_uuid") or ""), target_site_id
@@ -361,6 +395,7 @@ class SiteSyncService:
                 target.root_path / "db" / "devices.db",
                 extracted / "return" / "databases" / "base" / "devices.db",
                 extracted / "return" / "databases" / "current" / "devices.db",
+                lldp_manifest=manifest if pinned_return else None,
             )
             task_preview = _preview_task_merge(
                 target.root_path / "db" / "tasks.db",
@@ -377,10 +412,18 @@ class SiteSyncService:
         entries = [
             item for item in manifest.get("file_entries", []) if isinstance(item, dict)
         ]
-        duplicate_files = sum(
-            1 for item in entries if str(item.get("sha256") or "") in file_hashes
-        )
-        new_files = len(entries) - duplicate_files
+        required_lldp_raw = _required_return_lldp_raw(database_plan)
+        pending_files = [
+            item for item in entries
+            if not _return_file_is_duplicate(target.root_path, item, file_hashes, required_lldp_raw)
+        ]
+        duplicate_files = len(entries) - len(pending_files)
+        new_files = len(pending_files)
+        if any(map(_is_device_name_review, database_plan.conflicts)):
+            database_plan = _bind_device_name_reviews(
+                database_plan, package_sha256=_sha256(package), target_id=target.site_id,
+                site_uuid=str(manifest.get("site_uuid") or ""),
+            )
         conflicts = [item.to_public() for item in database_plan.conflicts]
         conflicts.extend(task_preview["conflicts"])
         local_metadata = self._read_metadata(target.root_path)
@@ -388,8 +431,7 @@ class SiteSyncService:
         local_revision = int(local_metadata.get("revision") or 1)
         estimated_bytes = sum(
             int(item.get("size_bytes") or 0)
-            for item in entries
-            if str(item.get("sha256") or "") not in file_hashes
+            for item in pending_files
         )
         return {
             "package_type": COLLECTION_RETURN,
@@ -408,6 +450,7 @@ class SiteSyncService:
             "updated_records": database_plan.updated_records,
             "duplicate_records": database_plan.duplicate_records,
             "unsupported_records": database_plan.unsupported_records,
+            "lldp_history": database_plan.lldp.counts("admitted"),
             "deletion_requests": database_plan.deletion_requests
             + int(task_preview["deletion_requests"])
             + len(
@@ -423,6 +466,9 @@ class SiteSyncService:
             "estimated_additional_bytes": estimated_bytes,
             "create_snapshot": True,
             "can_import": True,
+            **({"structured_recovery_pending": True}
+               if self.staging_lifecycle.has_pending_structured_sync_import(target.root_path)
+               else {}),
         }
 
     def import_return_package(
@@ -433,10 +479,19 @@ class SiteSyncService:
         target_site_id: str | None,
         raw_only: bool,
         conflict_resolutions: Iterable[dict[str, object]],
+        verify_scope: Callable[[], None] | None = None,
+        check_cancel: Callable[[], None] | None = None,
+        pinned_return: bool = False,
     ) -> dict[str, object]:
+        if verify_scope:
+            verify_scope()
         target = self._resolve_target(
             str(manifest.get("site_uuid") or ""), target_site_id
         )
+        if not raw_only:
+            pending_stage = self.staging_lifecycle.pending_structured_sync_stage(target.root_path)
+            if pending_stage is not None:
+                _pending_database_recovery(pending_stage)
         package_sha256 = _sha256(package)
         completed = self._completed_return_import(
             target.root_path,
@@ -476,20 +531,43 @@ class SiteSyncService:
             devices_local = target.root_path / "db" / "devices.db"
             tasks_local = target.root_path / "db" / "tasks.db"
             database_plan = _plan_database_merge(
-                devices_local, devices_base, devices_returned
+                devices_local, devices_base, devices_returned,
+                lldp_manifest=manifest if pinned_return and not raw_only else None,
+                raw_only=raw_only,
             )
+            if not raw_only:
+                _require_resolvable_database_plan(database_plan)
+                database_plan = _bind_device_name_reviews(
+                    database_plan, package_sha256=package_sha256, target_id=target.site_id,
+                    site_uuid=str(manifest.get("site_uuid") or ""),
+                )
             task_preview = _preview_task_merge(
                 tasks_local,
                 tasks_returned,
                 site_id=target.site_id,
                 site_aliases={target.display_name, target.root_path.name},
             )
+            available_conflicts = [*database_plan.conflicts, *_task_conflicts(task_preview)]
+            if not raw_only:
+                # Old previews can retain the local name, but never authorize replacing it.
+                for conflict in database_plan.conflicts:
+                    if not conflict.conflict_id.startswith(_DEVICE_NAME_REVIEW_PREFIX):
+                        continue
+                    legacy_id = _conflict(
+                        conflict.entity_type, conflict.entity_id, conflict.field,
+                        conflict.base_value, conflict.local_value, conflict.returned_value,
+                    ).conflict_id
+                    if resolution_map.get(legacy_id, {}).get("choice") == "local":
+                        resolution_map.setdefault(conflict.conflict_id, {"choice": "local"})
+                current_ids = {conflict.conflict_id for conflict in available_conflicts}
+                if any(
+                    key not in current_ids and resolution.get("choice") in ("returned", "manual")
+                    for key, resolution in resolution_map.items()
+                ):
+                    _stale_device_name_review()
             unresolved = [
                 conflict
-                for conflict in [
-                    *database_plan.conflicts,
-                    *_task_conflicts(task_preview),
-                ]
+                for conflict in available_conflicts
                 if str(resolution_map.get(conflict.conflict_id, {}).get("choice") or "")
                 not in {
                     "local",
@@ -503,6 +581,22 @@ class SiteSyncService:
                     "回传包仍有未处理冲突，请先在预检页面选择处理方式",
                 )
 
+            if not raw_only:
+                changes = _chosen_database_updates(database_plan, resolution_map)
+                with closing(connect_sqlite(devices_local)) as db:
+                    _require_ap_serial_resolutions(db, database_plan, changes)
+            if verify_scope:
+                verify_scope()
+            if check_cancel:
+                check_cancel()
+            local_commit_receipt = None
+            if (
+                not raw_only and pinned_return and manifest.get("file_entries") == []
+                and tasks_returned.is_file() and not database_plan.lldp.actions
+                and _eligible_for_asset_free_recovery(package, manifest)
+            ):
+                local_commit_receipt = (import_id.replace("-", ""), package_sha256, str(manifest["site_uuid"]))
+            staged_asset_phase = not raw_only and os.name == "posix" and hasattr(os, "O_DIRECTORY")
             recovery.mkdir(parents=True, exist_ok=False)
             journal = self.staging_lifecycle.begin_sync_import(
                 operation_id=import_id,
@@ -516,7 +610,11 @@ class SiteSyncService:
                 tasks_existed=tasks_local.is_file(),
                 metadata_existed=(target.root_path / "site_meta.json").is_file(),
                 audit_path=audit_path,
+                staged_asset_phase=staged_asset_phase,
+                receipt_site_uuid=local_commit_receipt[2] if local_commit_receipt else None,
             )
+            before_database = not raw_only
+            published_result = None
             try:
                 _copy_database(devices_local, recovery / "db" / "devices.db")
                 if tasks_local.is_file():
@@ -527,7 +625,13 @@ class SiteSyncService:
                         metadata_path.read_bytes()
                     )
                 self.staging_lifecycle.mark_sync_import(journal, "PREPARED")
-                self.staging_lifecycle.mark_sync_import(journal, "APPLYING")
+                if verify_scope:
+                    verify_scope()
+                if check_cancel:
+                    check_cancel()
+                self.staging_lifecycle.mark_sync_import(
+                    journal, "ASSETS_APPLYING" if staged_asset_phase else "APPLYING"
+                )
 
                 file_result = self._merge_return_files(
                     target.root_path,
@@ -537,6 +641,9 @@ class SiteSyncService:
                     created_files,
                     archived_files,
                     sync_journal=journal,
+                    raw_only=raw_only,
+                    required_lldp_raw=_required_return_lldp_raw(database_plan),
+                    staged_asset_phase=staged_asset_phase,
                 )
                 database_result = {
                     "new_records": 0,
@@ -545,10 +652,15 @@ class SiteSyncService:
                 }
                 task_result = {"new_tasks": 0, "updated_tasks": 0, "duplicate_tasks": 0}
                 if not raw_only:
+                    _require_returned_lldp_raw(target.root_path, database_plan)
+                    if staged_asset_phase:
+                        self.staging_lifecycle.mark_sync_import(journal, "APPLYING")
+                    before_database = False
                     database_result = _apply_database_plan(
                         devices_local,
                         database_plan,
                         resolution_map,
+                        **({"receipt": local_commit_receipt} if local_commit_receipt else {}),
                     )
                     task_result = _apply_task_merge(
                         tasks_local,
@@ -556,12 +668,14 @@ class SiteSyncService:
                         resolution_map,
                         site_id=target.site_id,
                         site_aliases={target.display_name, target.root_path.name},
+                        **({"receipt": local_commit_receipt} if local_commit_receipt else {}),
                     )
 
                 metadata = self._read_metadata(target.root_path)
                 metadata["revision"] = int(metadata.get("revision") or 1) + 1
                 metadata["updated_at"] = _now()
-                _atomic_json(metadata_path, metadata)
+                metadata_bytes = _json_bytes(metadata)
+                _atomic_bytes(metadata_path, metadata_bytes)
                 audit = {
                     "format": "netconsole-site-sync-import",
                     "version": 1,
@@ -600,10 +714,20 @@ class SiteSyncService:
                     **file_result,
                     **database_result,
                     **task_result,
+                    "lldp_history": database_plan.lldp.counts("imported"),
                     "deletion_requests_ignored": audit["deletion_requests_ignored"],
                 }
                 audit["result"] = result
-                _atomic_json(audit_path, audit)
+                if local_commit_receipt is None:
+                    _atomic_json(audit_path, audit)
+                else:
+                    audit_bytes = _json_bytes(audit)
+                    self.staging_lifecycle.record_sync_finalization_evidence(
+                        journal, local_commit_receipt[2],
+                        audit_bytes=audit_bytes, metadata_bytes=metadata_bytes,
+                    )
+                    _atomic_bytes(audit_path, audit_bytes)
+                published_result = result
                 self.staging_lifecycle.mark_sync_import(
                     journal,
                     "APPLIED",
@@ -611,8 +735,17 @@ class SiteSyncService:
                 )
                 self.staging_lifecycle.finish_sync_import(journal)
                 return result
+            except _DeviceNameReviewChanged:
+                # No writes to devices, tasks, or metadata have started. In particular,
+                # do not restore a database backup over a locally committed edit.
+                self.staging_lifecycle.reconcile_sync_import(journal, before_database=True)
+                _stale_device_name_review()
             except Exception:
-                self.staging_lifecycle.reconcile_sync_import(journal)
+                outcome = self.staging_lifecycle.reconcile_sync_import(journal, before_database=before_database)
+                if outcome == "PENDING_REVIEW":
+                    _pending_database_recovery(self.staging_lifecycle.pending_structured_sync_stage(target.root_path))
+                if outcome == "COMMITTED" and published_result is not None:
+                    return published_result
                 raise
 
     def record_field_baseline(
@@ -709,6 +842,9 @@ class SiteSyncService:
         archived_files: list[Path],
         *,
         sync_journal: Path,
+        raw_only: bool,
+        required_lldp_raw: dict[str, str],
+        staged_asset_phase: bool = False,
     ) -> dict[str, int]:
         existing_by_hash = {
             _sha256(item): item
@@ -725,7 +861,7 @@ class SiteSyncService:
             if not isinstance(entry, dict):
                 continue
             digest = str(entry.get("sha256") or "")
-            if digest in existing_by_hash:
+            if _return_file_is_duplicate(site_root, entry, existing_by_hash, required_lldp_raw):
                 duplicates += 1
                 continue
             relative = _safe_relative(str(entry.get("relative_path") or ""))
@@ -735,6 +871,13 @@ class SiteSyncService:
                 _raise("SITE_IMPORT_CHECKSUM_FAILED", "回传文件完整性校验失败")
             desired = (site_root / relative).resolve()
             _require_inside(site_root, desired)
+            if (raw_only or staged_asset_phase) and (
+                is_site_database_relative_path(relative)
+                or is_site_database_relative_path(desired.relative_to(site_root.resolve()))
+            ):
+                if raw_only:
+                    _raise("SITE_IMPORT_RAW_DATABASE_PATH", "仅原始数据导入不能写入局点数据库目录。")
+                _raise("SITE_IMPORT_RETURN_DATABASE_PATH", "回传包普通文件不能写入局点数据库目录。")
             target = desired
             if target.exists():
                 target = (
@@ -802,11 +945,22 @@ class SiteSyncService:
                     "SITE_IMPORT_AUDIT_INCOMPLETE",
                     "回传包已有导入审计但缺少可验证结果，拒绝重复执行",
                 )
+            lldp_history = result.get("lldp_history")
+            if isinstance(lldp_history, dict):
+                lldp_history = {**lldp_history, "imported": 0, "already_present": 0}
+                lldp_history.pop("existing_raw_unverified", None)  # No evidence comparison on audit replay.
             return {
                 **result,
+                **({"lldp_history": lldp_history} if isinstance(lldp_history, dict) else {}),
                 "import_id": str(audit.get("import_id") or result.get("import_id") or ""),
                 "backup_created": False,
                 "idempotent_replay": True,
+                "new_records": 0,
+                "updated_records": 0,
+                "new_files": 0,
+                "renamed_files": 0,
+                "new_tasks": 0,
+                "updated_tasks": 0,
             }
         return None
 
@@ -966,7 +1120,10 @@ class SiteSyncService:
             return installation_id
 
 
-def _plan_database_merge(local: Path, base: Path, returned: Path) -> DatabaseMergePlan:
+def _plan_database_merge(
+    local: Path, base: Path, returned: Path, *,
+    lldp_manifest: dict[str, object] | None = None, raw_only: bool = False,
+) -> DatabaseMergePlan:
     if not local.is_file() or not base.is_file() or not returned.is_file():
         _raise("SITE_SYNC_DATABASE_INVALID", "回传包主数据库副本不完整")
     actions: list[MergeAction] = []
@@ -989,6 +1146,17 @@ def _plan_database_merge(local: Path, base: Path, returned: Path) -> DatabaseMer
         if "ac_fit_ap_metadata" in tables and rail_table in _table_names(local_db):
             tables.discard("ac_fit_ap_metadata")
             tables.add(rail_table)
+        lldp = LldpReturnPlan()
+        if _LLDP_RETURN_TABLE in tables:
+            tables.remove(_LLDP_RETURN_TABLE)
+            if raw_only or lldp_manifest is None:
+                count = _table_count(returned_db, _LLDP_RETURN_TABLE)
+                lldp = LldpReturnPlan(skipped=count, reason=("raw_only" if raw_only else "unverified_return") if count else None)
+            else:
+                lldp = _plan_return_lldp(local_db, base_db, returned_db, lldp_manifest, local.parent.parent)
+            unsupported_records += lldp.skipped
+            duplicate_records += lldp.already_present
+            new_records += len(lldp.actions)
         for table in sorted(tables):
             key_columns = _MERGE_TABLES.get(table)
             if not key_columns:
@@ -1009,6 +1177,17 @@ def _plan_database_merge(local: Path, base: Path, returned: Path) -> DatabaseMer
             base_rows = _rows_by_key(base_db, base_source, key_columns)
             local_rows = _rows_by_key(local_db, local_source, key_columns)
             returned_rows = _rows_by_key(returned_db, return_source, key_columns)
+            local_ap_by_serial = {}
+            if table == "ap_entities":
+                # The SQLite trigger derives this column from serial_number. It
+                # is not an independent input or a conflict resolution choice.
+                for rows in (base_rows, local_rows, returned_rows):
+                    for row in rows.values():
+                        row.pop("serial_identity_key", None)
+                local_ap_by_serial = {
+                    serial: key for key, row in local_rows.items()
+                    if (serial := fit_ap_serial_identity_key(row.get("serial_number")))
+                }
             for key in sorted(
                 set(base_rows) | set(returned_rows), key=lambda value: repr(value)
             ):
@@ -1022,6 +1201,15 @@ def _plan_database_merge(local: Path, base: Path, returned: Path) -> DatabaseMer
                     continue
                 if base_row is None:
                     if local_row is None:
+                        if table == "ap_entities":
+                            serial = fit_ap_serial_identity_key(returned_row.get("serial_number"))
+                            owner = local_ap_by_serial.get(serial)
+                            if owner is not None:
+                                conflicts.append(_conflict(
+                                    table, entity_id, "__serial_identity__", None, owner[0], key[0],
+                                    resolvable=False,
+                                ))
+                                continue
                         insert_values = _writable_row(returned_row)
                         actions.append(
                             MergeAction(table, key_columns, key, insert_values, {})
@@ -1069,12 +1257,33 @@ def _plan_database_merge(local: Path, base: Path, returned: Path) -> DatabaseMer
                                 returned_value,
                             )
                         )
+                if table == "ap_entities" and "serial_number" in updates:
+                    wanted = fit_ap_serial_identity_key(updates["serial_number"])
+                    owner = local_ap_by_serial.get(wanted)
+                    if owner is not None and owner != key:
+                        owner_returned = returned_rows.get(owner)
+                        owner_base = base_rows.get(owner)
+                        # Omission is not a deletion here; an unchanged returned
+                        # serial also cannot free the owner's existing key. Leave
+                        # linked changes and manual resolution to a later slice.
+                        owner_can_change = owner_returned is not None and (
+                            owner_base is None
+                            or fit_ap_serial_identity_key(owner_returned.get("serial_number"))
+                            != fit_ap_serial_identity_key(owner_base.get("serial_number"))
+                        )
+                        if not owner_can_change:
+                            conflicts.append(_conflict(
+                                table, entity_id, "__serial_identity__", None, owner[0], key[0],
+                                resolvable=False,
+                            ))
+                            continue
                 if updates:
                     actions.append(MergeAction(table, key_columns, key, None, updates))
                     updated_records += 1
                 elif not row_conflicts:
                     duplicate_records += 1
                 conflicts.extend(row_conflicts)
+        actions.extend(lldp.actions)
     return DatabaseMergePlan(
         tuple(actions),
         tuple(conflicts),
@@ -1083,7 +1292,194 @@ def _plan_database_merge(local: Path, base: Path, returned: Path) -> DatabaseMer
         duplicate_records,
         deletion_requests,
         unsupported_records,
+        lldp,
     )
+
+
+
+def _plan_return_lldp(
+    local: sqlite3.Connection, base: sqlite3.Connection, returned: sqlite3.Connection,
+    manifest: dict[str, object], site_root: Path,
+) -> LldpReturnPlan:
+    """Admit one or two linked bulk-LLDP changes for a newly discovered AP."""
+    count = _table_count(returned, _LLDP_RETURN_TABLE)
+    if not count:
+        return LldpReturnPlan()
+    unsupported = LldpReturnPlan(skipped=count, reason="outside_supported_scope_or_evidence")
+    if count not in {1, 2} or _LLDP_RETURN_TABLE not in _table_names(local):
+        return unsupported
+    if not {"ap_entities", "ac_fit_ap_resources"} <= _table_names(base):
+        return unsupported
+    if not {"ap_entities", "ac_fit_ap_resources", "collect_runs", "devices"} <= _table_names(returned):
+        return unsupported
+    rows = [dict(row) for row in returned.execute(
+        f"SELECT * FROM {_LLDP_RETURN_TABLE} ORDER BY changed_at",
+    )]
+    plans = tuple(_returned_lldp_event(returned, manifest, row) for row in rows)
+    if any(item is None for item in plans):
+        return unsupported
+    actions = tuple(item for item in plans if item is not None)
+    latest = actions[-1]
+    ac, ap, run_id = latest.key_values
+    if len(actions) == 2 and not _consecutive_returned_lldp(actions):
+        return LldpReturnPlan(skipped=count, reason="ambiguous_batch")
+    if base.execute("SELECT 1 FROM ap_entities WHERE ap_uuid=?", (ap,)).fetchone():
+        return unsupported
+    resource = returned.execute(
+        "SELECT ac_device_uuid, collect_run_uuid, ap_mac FROM ac_fit_ap_resources WHERE ap_uuid=? LIMIT 2", (ap,),
+    ).fetchall()
+    entity = returned.execute("SELECT site_id FROM ap_entities WHERE ap_uuid=?", (ap,)).fetchone()
+    if (
+        len(resource) != 1
+        or tuple(resource[0]) != (ac, run_id, rows[-1]["ap_mac"])
+        or not entity or entity[0] != manifest.get("site_id")
+        or not returned.execute("SELECT 1 FROM devices WHERE device_uuid=?", (ac,)).fetchone()
+    ):
+        return unsupported
+    existing = _return_lldp_rows(local, ap)
+    if existing:
+        old_by_run = {row["collect_run_uuid"]: _comparable_row(row) for row in existing}
+        new_by_run = {row["collect_run_uuid"]: _comparable_row(row) for row in rows}
+        if len(existing) == count and old_by_run == new_by_run:
+            unverified = 0
+            for action in actions:
+                path = str((action.insert_values or {}).get("raw_log_path") or "")
+                try:
+                    verified = action.raw_sha256 is not None and _return_lldp_raw_matches(site_root, path, action.raw_sha256)
+                except OSError:  # An unreadable or offline original is not proof the event was lost.
+                    verified = False
+                unverified += not verified
+            return LldpReturnPlan(already_present=count, existing_raw_unverified=unverified)
+        return LldpReturnPlan(skipped=count, reason="existing_history")
+    if "ap_entities" not in _table_names(local):
+        return unsupported
+    if local.execute("SELECT 1 FROM ap_entities WHERE ap_uuid=?", (ap,)).fetchone():
+        return LldpReturnPlan(skipped=count, reason="existing_ap")
+    return LldpReturnPlan(actions=actions)
+
+
+def _returned_lldp_event(
+    returned: sqlite3.Connection, manifest: dict[str, object], row: dict[str, object],
+) -> MergeAction | None:
+    ac, ap, run_id = (row.get(key) for key in ("ac_device_uuid", "ap_uuid", "collect_run_uuid"))
+    if any(not isinstance(item, str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", item)
+           for item in (ac, ap, run_id)):
+        return None
+    digest_of_state = row.get("state_fingerprint")
+    state = row.get("state_json")
+    if (
+        row.get("resource_key") != ap or row.get("source") != "ac_bulk_lldp"
+        or row.get("change_kind") != "change" or not row.get("changed_at")
+        or row["changed_at"] != row.get("collected_at")
+        or not row.get("neighbor_mac_normalized") or not row.get("neighbor_interface_normalized")
+        or not isinstance(state, str) or hashlib.sha256(state.encode()).hexdigest() != digest_of_state
+    ):
+        return None
+    raw_dir = f"files/rail_transit/trackside_ap/raw/ac/{run_id}"
+    raw = f"{raw_dir}/{ac}.log"
+    if not _returned_lldp_run_matches(returned, run_id, raw_dir) or row.get("raw_log_path") != raw:
+        return None
+    file_entries = manifest.get("file_entries")
+    if not isinstance(file_entries, list):
+        return None
+    entries = [item for item in file_entries if isinstance(item, dict) and item.get("relative_path") == raw]
+    checksums = manifest.get("checksums")
+    digest = entries[0].get("sha256") if len(entries) == 1 else None
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return None
+    payload = f"return/files/{digest}"
+    if entries[0].get("payload") != payload or not isinstance(checksums, dict) or checksums.get(payload) != digest:
+        return None
+    keys = ("ac_device_uuid", "ap_uuid", "collect_run_uuid")
+    return MergeAction(_LLDP_RETURN_TABLE, keys, (ac, ap, run_id), _writable_row(row), {}, digest)
+
+
+def _returned_lldp_run_matches(connection: sqlite3.Connection, run_id: object, raw_dir: str) -> bool:
+    run = connection.execute(
+        "SELECT collect_type, status, raw_log_dir FROM collect_runs WHERE collect_run_uuid=?", (run_id,),
+    ).fetchone()
+    return run is not None and tuple(run) == ("fit_ap_resources", "success", raw_dir)
+
+
+def _consecutive_returned_lldp(actions: tuple[MergeAction, ...]) -> bool:
+    previous, latest = actions
+    if previous.key_values[:2] != latest.key_values[:2] or previous.key_values[2] == latest.key_values[2]:
+        return False
+    first = previous.insert_values or {}
+    second = latest.insert_values or {}
+    try:
+        start = datetime.fromisoformat(str(first.get("changed_at")))
+        end = datetime.fromisoformat(str(second.get("changed_at")))
+    except ValueError:
+        return False
+    return (
+        start.utcoffset() is not None and end.utcoffset() is not None and start < end
+        and first["ap_mac"] == second["ap_mac"]
+        and first["state_json"] == second["previous_state_json"]
+        and first["state_fingerprint"] != second["state_fingerprint"]
+    )
+
+
+def _return_lldp_rows(connection: sqlite3.Connection, ap: object) -> list[dict[str, object]]:
+    return [dict(row) for row in connection.execute(
+        "SELECT * FROM fit_ap_lldp_history WHERE ap_uuid=? LIMIT 3", (ap,),
+    )]
+
+
+def _apply_return_lldp_batch(connection: sqlite3.Connection, actions: tuple[MergeAction, ...]) -> int:
+    if not actions:
+        return 0
+    ac, ap, run = actions[-1].key_values
+    latest = actions[-1].insert_values or {}
+    linked = connection.execute(
+        "SELECT ac_device_uuid, collect_run_uuid, ap_mac FROM ac_fit_ap_resources WHERE ap_uuid=? LIMIT 2",
+        (ap,),
+    ).fetchall()
+    if len(linked) != 1 or tuple(linked[0]) != (ac, run, latest["ap_mac"]) or _return_lldp_rows(connection, ap):
+        _raise("SITE_IMPORT_LLDP_EVIDENCE_CONFLICT", "接收局点 AP 的身份或历史与回传证据不一致。")
+    if any(
+        not _returned_lldp_run_matches(connection, action.key_values[2], f"files/rail_transit/trackside_ap/raw/ac/{action.key_values[2]}")
+        for action in actions
+    ):
+        _raise("SITE_IMPORT_LLDP_EVIDENCE_CONFLICT", "接收局点缺少与回传 LLDP 对应的已成功采集轮次。")
+    # This check and the complete insert group share the devices transaction;
+    # no Current/projection helper is called, so no retention is triggered.
+    for action in actions:
+        _insert_row(connection, _LLDP_RETURN_TABLE, action.insert_values or {}, skip={"id"})
+    return len(actions)
+
+
+def _required_return_lldp_raw(plan: DatabaseMergePlan) -> dict[str, str]:
+    return {
+        str((action.insert_values or {}).get("raw_log_path") or ""): action.raw_sha256
+        for action in plan.lldp.actions if action.raw_sha256 is not None
+    }
+
+
+def _return_lldp_raw_matches(site_root: Path, relative_path: str, digest: str) -> bool:
+    relative = _safe_relative(relative_path)
+    raw = site_root / relative
+    return raw.resolve() == site_root.resolve() / relative and raw.is_file() and _sha256(raw) == digest
+
+
+def _return_file_is_duplicate(
+    site_root: Path, entry: dict, existing_hashes: set[str] | dict[str, Path],
+    required_lldp_raw: dict[str, str],
+) -> bool:
+    digest = str(entry.get("sha256") or "")
+    if digest not in existing_hashes:
+        return False
+    relative = str(entry.get("relative_path") or "")
+    if required_lldp_raw.get(relative) != digest:
+        return True
+    # An identical copy elsewhere cannot satisfy this history row's locator.
+    return _return_lldp_raw_matches(site_root, relative, digest)
+
+
+def _require_returned_lldp_raw(site_root: Path, plan: DatabaseMergePlan) -> None:
+    for relative, digest in _required_return_lldp_raw(plan).items():
+        if not _return_lldp_raw_matches(site_root, relative, digest):
+            _raise("SITE_IMPORT_LLDP_EVIDENCE_CONFLICT", "回传 LLDP 原文未按证据路径核验，未合并历史。")
 
 
 def _split_device_engineering(
@@ -1106,11 +1502,22 @@ def _rail_engineering_snapshot(connection: sqlite3.Connection, ap_uuid: str) -> 
     return {key: row[key] for key in row.keys() if key != "id"} if row else {}
 
 
-def _apply_database_plan(
-    local: Path,
-    plan: DatabaseMergePlan,
-    resolutions: dict[str, dict[str, object]],
-) -> dict[str, int]:
+def _raise_ap_serial_identity_conflict(*, chosen: bool = False) -> None:
+    _raise(
+        "SITE_IMPORT_AP_SERIAL_IDENTITY_CONFLICT",
+        "所选 FIT-AP 序列号已属于另一设备，请重新选择或仅导入原始采集数据。"
+        if chosen else "FIT-AP 序列号对应不同设备身份，不能自动合并；可仅导入原始采集数据。",
+    )
+
+
+def _require_resolvable_database_plan(plan: DatabaseMergePlan) -> None:
+    if any(not conflict.resolvable for conflict in plan.conflicts):
+        _raise_ap_serial_identity_conflict()
+
+
+def _chosen_database_updates(
+    plan: DatabaseMergePlan, resolutions: dict[str, dict[str, object]],
+) -> dict[tuple[str, str], dict[str, object]]:
     actions_by_entity: dict[tuple[str, str], dict[str, object]] = {}
     for conflict in plan.conflicts:
         resolution = resolutions.get(conflict.conflict_id, {})
@@ -1126,6 +1533,69 @@ def _apply_database_plan(
             conflict.field
         ] = value
 
+    return actions_by_entity
+
+
+def _require_ap_serial_resolutions(
+    connection: sqlite3.Connection,
+    plan: DatabaseMergePlan,
+    chosen: dict[tuple[str, str], dict[str, object]],
+) -> None:
+    serial_choices = [
+        (entity_id, values["serial_number"])
+        for (table, entity_id), values in chosen.items()
+        if table == "ap_entities" and "__entity__" not in values and "serial_number" in values
+    ]
+    if not serial_choices:
+        return
+    keys = {
+        owner: fit_ap_serial_identity_key(serial)
+        for owner, serial in connection.execute("SELECT ap_uuid, serial_number FROM ap_entities")
+    }
+    owners: dict[str, set[str]] = {}
+    for owner, key in keys.items():
+        if key:
+            owners.setdefault(key, set()).add(owner)
+
+    def assign(owner: str, serial: object, *, check: bool) -> None:
+        serial_key = fit_ap_serial_identity_key(serial)
+        if check and serial_key and owners.get(serial_key, set()) - {owner}:
+            _raise_ap_serial_identity_conflict(chosen=True)
+        previous = keys.get(owner)
+        if previous:
+            owners[previous].discard(owner)
+        keys[owner] = serial_key
+        if serial_key:
+            owners.setdefault(serial_key, set()).add(owner)
+
+    # The SQLite index checks each write immediately. Project ordinary plan
+    # actions first, then check chosen serials in their application order.
+    for action in plan.actions:
+        if action.table != "ap_entities":
+            continue
+        owner = str(action.key_values[0])
+        if action.insert_values is not None:
+            assign(owner, action.insert_values.get("serial_number"), check=False)
+        if "serial_number" in action.update_values and owner in keys:
+            assign(owner, action.update_values["serial_number"], check=False)
+    for owner, serial in serial_choices:
+        if owner not in keys:
+            continue
+        if serial is not None and not isinstance(serial, str):
+            _raise("SITE_IMPORT_AP_SERIAL_INVALID", "FIT-AP 序列号必须是文本或空值。")
+        assign(owner, serial, check=True)
+
+
+def _apply_database_plan(
+    local: Path,
+    plan: DatabaseMergePlan,
+    resolutions: dict[str, dict[str, object]],
+    *,
+    receipt: tuple[str, str, str] | None = None,
+) -> dict[str, int]:
+    _require_resolvable_database_plan(plan)
+    actions_by_entity = _chosen_database_updates(plan, resolutions)
+
     from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
 
     inserted = 0
@@ -1134,6 +1604,8 @@ def _apply_database_plan(
         connection.row_factory = sqlite3.Row
         connection.execute("BEGIN IMMEDIATE")
         try:
+            _require_reviewed_device_names(connection, plan, resolutions)
+            _require_ap_serial_resolutions(connection, plan, actions_by_entity)
             # Materialize legacy rows only when a merge needs to update their rail-owned projection.
             rail_keys = {action.key_values[0] for action in plan.actions if action.table == "rail_ap_engineering" and action.update_values}
             rail_keys.update(key for (table, key), values in actions_by_entity.items() if table == "rail_ap_engineering" and "__entity__" not in values)
@@ -1153,6 +1625,8 @@ def _apply_database_plan(
                 )
             rail_enabled = "rail_device_engineering" in _table_names(connection)
             for action in plan.actions:
+                if action.table == _LLDP_RETURN_TABLE:
+                    continue
                 engineering = {}
                 if action.insert_values is not None:
                     values, engineering = _split_device_engineering(action, action.insert_values, rail_enabled)
@@ -1228,6 +1702,9 @@ def _apply_database_plan(
                 if engineering and table != "rail_device_engineering":
                     save_device_engineering(connection, entity_id, local.parent.parent.name, **engineering)
                 updated += 1
+            inserted += _apply_return_lldp_batch(
+                connection, tuple(action for action in plan.actions if action.table == _LLDP_RETURN_TABLE),
+            )
             for ap_uuid, previous in before.items():
                 current = _rail_engineering_snapshot(connection, ap_uuid)
                 if previous != current:
@@ -1239,6 +1716,8 @@ def _apply_database_plan(
                          json.dumps(previous, ensure_ascii=False), json.dumps(current, ensure_ascii=False),
                          datetime.now(timezone.utc).isoformat()),
                     )
+            if receipt is not None:
+                write_local_sync_receipt(connection, receipt, "devices")
             connection.commit()
         except Exception:
             connection.rollback()
@@ -1327,6 +1806,7 @@ def _apply_task_merge(
     *,
     site_id: str = "",
     site_aliases: Collection[str] = (),
+    receipt: tuple[str, str, str] | None = None,
 ) -> dict[str, int]:
     if not returned.is_file():
         return {"new_tasks": 0, "updated_tasks": 0, "duplicate_tasks": 0}
@@ -1452,6 +1932,8 @@ def _apply_task_merge(
                     mapping,
                     skip=set(),
                 )
+            if receipt is not None:
+                write_local_sync_receipt(local_db, receipt, "tasks")
             local_db.commit()
         except Exception:
             local_db.rollback()
@@ -1940,6 +2422,67 @@ def _row_conflicts(
     ]
 
 
+_DEVICE_NAME_REVIEW_PREFIX = "device-name-review-v1-"
+
+
+class _DeviceNameReviewChanged(RuntimeError):
+    pass
+
+
+def _pending_database_recovery(stage: str | None) -> None:
+    evidence = {
+        "DEVICES_CONFIRMED_TASKS_UNCONFIRMED": "设备库提交已确认，任务库提交尚未确认。",
+        "TASKS_CONFIRMED_DEVICES_UNCONFIRMED": "任务库提交已确认，但缺少设备库提交证据，与正常提交顺序不符，需人工核对。",
+        "DATABASES_CONFIRMED_FINALIZATION_UNCONFIRMED": "设备库和任务库提交已确认，回传收尾尚未确认。",
+    }.get(stage, "尚未取得可核对的提交证据。")
+    _raise(
+        "SITE_IMPORT_RECOVERY_REQUIRED",
+        f"上一次结构化回传未确认完成，已保留局点数据及恢复记录。{evidence}",
+    )
+
+
+def _stale_device_name_review() -> None:
+    _raise("SITE_IMPORT_REVIEW_STALE", "回传冲突处置的预检已失效，请重新预检并确认。")
+
+
+def _is_device_name_review(conflict: MergeConflict) -> bool:
+    return conflict.resolvable and conflict.entity_type == "devices" and conflict.field == "name"
+
+
+def _bind_device_name_reviews(
+    plan: DatabaseMergePlan, *, package_sha256: str, target_id: str, site_uuid: str,
+) -> DatabaseMergePlan:
+    conflicts = []
+    for conflict in plan.conflicts:
+        if _is_device_name_review(conflict):
+            review = json.dumps(
+                [package_sha256, target_id, site_uuid, "structured", conflict.entity_id,
+                 conflict.field, conflict.base_value, conflict.local_value, conflict.returned_value],
+                ensure_ascii=True, separators=(",", ":"),
+            )
+            conflict = replace(
+                conflict, conflict_id=_DEVICE_NAME_REVIEW_PREFIX + hashlib.sha256(review.encode("ascii")).hexdigest(),
+            )
+        conflicts.append(conflict)
+    return replace(plan, conflicts=tuple(conflicts))
+
+
+def _require_reviewed_device_names(
+    connection: sqlite3.Connection, plan: DatabaseMergePlan, resolutions: dict[str, dict[str, object]],
+) -> None:
+    for conflict in plan.conflicts:
+        if (
+            not conflict.conflict_id.startswith(_DEVICE_NAME_REVIEW_PREFIX)
+            or resolutions.get(conflict.conflict_id, {}).get("choice") not in ("returned", "manual")
+        ):
+            continue
+        row = connection.execute(
+            "SELECT name FROM devices WHERE device_uuid=? COLLATE BINARY", (conflict.entity_id,),
+        ).fetchone()
+        if row is None or row[0] != conflict.local_value:
+            raise _DeviceNameReviewChanged()
+
+
 def _conflict(
     entity_type: str,
     entity_id: str,
@@ -1947,6 +2490,8 @@ def _conflict(
     base_value: object,
     local_value: object,
     returned_value: object,
+    *,
+    resolvable: bool = True,
 ) -> MergeConflict:
     digest = hashlib.sha256(
         f"{entity_type}\0{entity_id}\0{field}".encode("utf-8")
@@ -1959,6 +2504,7 @@ def _conflict(
         base_value=base_value,
         local_value=local_value,
         returned_value=returned_value,
+        resolvable=resolvable,
     )
 
 
@@ -2084,6 +2630,31 @@ def is_sqlite_database_path(path: str | Path) -> bool:
     return Path(path).suffix.casefold() in _DATABASE_SUFFIXES
 
 
+def _omit_active_export_envelope(task_copy: Path, exporting_task_id: str) -> None:
+    """The running transport is not work performed at the collector; mutate only its private copy."""
+    with closing(connect_sqlite(task_copy, foreign_keys=True)) as db, db:
+        if "task_snapshots" not in _table_names(db):
+            return
+        row = db.execute(
+            "SELECT task_type, status FROM task_snapshots WHERE task_id=?", (exporting_task_id,),
+        ).fetchone()
+        if row is None:
+            return
+        if row["task_type"] != "site_export":
+            _raise("SITE_SYNC_EXPORT_TASK_INVALID", "回传导出任务标识与实际编排任务不一致")
+        if str(row["status"]).upper() not in {"PENDING", "STARTING", "RUNNING", "STOPPING"}:
+            return
+        for table, key in (("task_results", "task_id"), ("online_mr_task_sessions", "controller_task_id")):
+            if table in _table_names(db) and db.execute(
+                f"SELECT 1 FROM {_quote(table)} WHERE {_quote(key)}=? LIMIT 1", (exporting_task_id,),
+            ).fetchone() is not None:
+                _raise("SITE_SYNC_EXPORT_TASK_INVALID", "运行中的回传导出关联业务结果，拒绝生成不完整包")
+        if "task_events" in _table_names(db):
+            # Some older task tables did not yet cascade their child events.
+            db.execute("DELETE FROM task_events WHERE task_id=?", (exporting_task_id,))
+        db.execute("DELETE FROM task_snapshots WHERE task_id=?", (exporting_task_id,))
+
+
 def _copy_database(source: Path, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     source_connection = connect_sqlite(source, row_factory=False)
@@ -2098,9 +2669,8 @@ def _copy_database(source: Path, target: Path) -> None:
 def _copy_sanitized_database(source: Path, target: Path) -> int:
     _copy_database(source, target)
     with closing(connect_sqlite(target)) as connection:
-        if "devices" not in _table_names(connection):
-            return 0
-        count = sanitize_device_credentials_for_package(connection)
+        strip_local_sync_receipts(connection)
+        count = sanitize_device_credentials_for_package(connection) if "devices" in _table_names(connection) else 0
         connection.commit()
         return count
 
@@ -2121,6 +2691,64 @@ def _restore_database(source: Path, target: Path) -> None:
         closing(connect_sqlite(target, row_factory=False)) as target_connection,
     ):
         source_connection.backup(target_connection)
+
+
+_AUTO_RECOVERY_PAYLOAD = frozenset({
+    "return/databases/base/devices.db", "return/databases/current/devices.db",
+    "return/databases/current/tasks.db",
+})
+_AUTO_RECOVERY_CONTROL = frozenset({"manifest.json", "checksums.json", "README.txt"})
+_AUTO_RECOVERY_COMPRESSED_LIMIT = 32 * 1024 * 1024
+_AUTO_RECOVERY_UNPACKED_LIMIT = 64 * 1024 * 1024
+
+
+def _strict_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError("duplicate return control key")
+        result[name] = value
+    return result
+
+
+def _eligible_for_asset_free_recovery(package: Path, manifest: dict[str, object]) -> bool:
+    """Narrow auto-recovery eligibility. Not a change to ordinary package admission."""
+    checksums = manifest.get("checksums")
+    if (
+        manifest.get("package_type") != COLLECTION_RETURN or manifest.get("file_entries") != []
+        or not isinstance(checksums, dict) or set(checksums) != _AUTO_RECOVERY_PAYLOAD
+    ):
+        return False
+    try:
+        if not 0 < package.stat().st_size <= _AUTO_RECOVERY_COMPRESSED_LIMIT:
+            return False
+        with zipfile.ZipFile(package) as archive:
+            entries = archive.infolist()
+            allowed = _AUTO_RECOVERY_PAYLOAD | _AUTO_RECOVERY_CONTROL
+            if len(entries) != len(allowed) or {info.orig_filename for info in entries} != allowed:
+                return False
+            if sum(info.file_size for info in entries) > _AUTO_RECOVERY_UNPACKED_LIMIT:
+                return False
+            for info in entries:
+                if (
+                    info.is_dir() or info.flag_bits & 1
+                    or stat.S_IFMT(info.external_attr >> 16) not in {0, stat.S_IFREG}
+                ):
+                    return False
+            # Control documents are much smaller than the payload budget.
+            if any(archive.getinfo(name).file_size > 512 * 1024 for name in _AUTO_RECOVERY_CONTROL):
+                return False
+            if json.loads(archive.read("manifest.json"), object_pairs_hook=_strict_json_pairs) != manifest:
+                return False
+            if json.loads(archive.read("checksums.json"), object_pairs_hook=_strict_json_pairs) != checksums:
+                return False
+            for name in _AUTO_RECOVERY_PAYLOAD:
+                with archive.open(name) as member:
+                    if hashlib.file_digest(member, "sha256").hexdigest() != checksums[name]:
+                        return False
+    except (OSError, KeyError, ValueError, NotImplementedError, RuntimeError, zipfile.BadZipFile):
+        return False
+    return True
 
 
 def _extract_selected(package: Path, target: Path, selected: set[str]) -> None:
@@ -2157,13 +2785,19 @@ def _read_json(path: Path) -> dict[str, object]:
 
 
 def _atomic_json(path: Path, value: object) -> None:
+    _atomic_bytes(path, _json_bytes(value))
+
+
+def _json_bytes(value: object) -> bytes:
+    # Match write_text's native newline translation, including Windows CRLF.
+    return json.dumps(value, ensure_ascii=False, indent=2).replace("\n", os.linesep).encode("utf-8")
+
+
+def _atomic_bytes(path: Path, content: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
-        temporary.write_text(
-            json.dumps(value, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        temporary.write_bytes(content)
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)

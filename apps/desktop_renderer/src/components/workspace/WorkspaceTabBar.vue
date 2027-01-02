@@ -4,7 +4,7 @@ import { Close, Link, Lock } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 
 import { isFeatureVisible } from '../../features'
-import { visibleNavigation } from '../../navigation/registry'
+import { visibleNavigation, visibleV2ProductNavigation } from '../../navigation/registry'
 import { useWorkspaceStore } from '../../stores/workspace'
 import type { WorkspaceTab } from '../../workspace/types'
 import WorkspaceNewPageMenu from './WorkspaceNewPageMenu.vue'
@@ -20,7 +20,8 @@ const contextX = ref(0)
 const contextY = ref(0)
 const contextTabId = ref('')
 const contextTab = computed(() => workspace.tabs.find((tab) => tab.id === contextTabId.value))
-const navigationItems = computed(() => visibleNavigation(isFeatureVisible))
+const props = defineProps<{ v2Product?: boolean }>()
+const navigationItems = computed(() => props.v2Product ? visibleV2ProductNavigation() : visibleNavigation(isFeatureVisible))
 
 function beginTabDrag(event: DragEvent, tab: WorkspaceTab): void {
   if (!event.dataTransfer) return

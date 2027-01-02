@@ -319,6 +319,21 @@ def test_task_executes_registered_worker_and_retries_failed_device(runtime, monk
     assert selected_retry.params["device_uuids"] == [sw_b.device_uuid]
 
 
+def test_cancelled_device_task_cannot_be_retried_as_failed(runtime):
+    client, adapter, sw_a, _ = runtime
+    response = client.post("/device-operations/tasks", json={
+        "kind": "version", "device_uuids": [sw_a.device_uuid],
+    })
+    assert response.status_code == 202
+    task_id = response.json()["task_id"]
+    assert adapter.cancel_job(task_id) is True
+
+    retry = client.post(f"/device-operations/tasks/{task_id}/retry")
+    assert retry.status_code == 422
+    assert "已取消任务不能重试" in retry.json()["detail"]
+    assert not adapter.jobs
+
+
 @pytest.mark.parametrize(("kind", "rejected", "expected"), [
     ("version", {"display version": "Permission denied"}, "failed"),
     ("lldp", {"display lldp neighbor-information list": "% Unrecognized command",
@@ -542,7 +557,14 @@ def test_persisted_one_time_schedule_recovers_and_dispatches_once(runtime):
     task_id = response.json()["task_id"]
     assert task_id not in adapter.jobs
     restarted = device_task_service.DeviceTaskApplicationService(tasks, adapter)
-    assert restarted.list_schedules("demo")[0].status == "WAITING"
+    pending = restarted.list_schedules("demo")[0]
+    assert pending.status == "WAITING"
+    assert pending.next_execution_at == scheduled_at
+    assert pending.execution_round == 0
+    assert pending.execution_task_id is None
+    pending_api = client.get("/device-operations/schedules").json()[0]
+    assert pending_api["next_execution_at"] == scheduled_at.isoformat().replace("+00:00", "Z")
+    assert pending_api["execution_round"] == 0
     assert response.json()["lifecycle"] == "CREATED"
     assert restarted.list_schedules("another") == []
     restarted.dispatch_schedules("demo", now=scheduled_at - timedelta(seconds=1))
@@ -553,12 +575,45 @@ def test_persisted_one_time_schedule_recovers_and_dispatches_once(runtime):
     assert restarted.list_schedules("demo")[0].status == "WAITING"
     adapter.complete(manual.json()["task_id"], {})
     restarted.dispatch_schedules("demo", now=scheduled_at)
-    assert restarted.list_schedules("demo")[0].status == "SUBMITTED"
+    submitted = restarted.list_schedules("demo")[0]
+    assert submitted.status == "SUBMITTED"
+    assert submitted.next_execution_at is None
+    assert submitted.execution_round == 1
+    assert submitted.execution_task_id == task_id
+    assert submitted.execution_run_id == task_id
+    assert submitted.execution_status == "RUNNING"
     assert adapter.jobs[task_id].trigger_source == "scheduler"
     assert adapter.jobs[task_id].params["device_uuids"] == [sw_a.device_uuid]
     started = adapter.jobs[task_id]
     restarted.dispatch_schedules("demo", now=scheduled_at)
     assert adapter.jobs[task_id] is started
+
+
+def test_running_submitted_schedule_cannot_be_deleted_until_task_is_terminal(runtime):
+    client, adapter, sw_a, _ = runtime
+    scheduled_at = datetime.now(UTC) + timedelta(minutes=1)
+    response = client.post("/device-operations/tasks", json={
+        "kind": "version", "device_uuids": [sw_a.device_uuid], "scheduled_at": scheduled_at.isoformat(),
+    })
+    task_id = response.json()["task_id"]
+    service = client.app.state.device_task_application_service
+    service.dispatch_schedules("demo", now=scheduled_at)
+
+    blocked = client.delete(f"/device-operations/schedules/{task_id}")
+    assert blocked.status_code == 409
+    assert "先停止并排空" in blocked.json()["detail"]
+    assert service.list_schedules("demo")[0].status == "SUBMITTED"
+
+    adapter.complete(task_id, {"kind": "version", "business_status": "SUCCESS", "items": []})
+    finished = service.list_schedules("demo")[0]
+    assert finished.execution_status == "COMPLETED"
+    assert finished.last_execution_at
+    assert finished.execution_result == "SUCCESS"
+
+    assert client.delete(f"/device-operations/schedules/{task_id}").status_code == 204
+    assert service.list_schedules("demo") == []
+    # Deleting the schedule only removes future admission; task evidence stays.
+    assert client.get(f"/device-operations/tasks/{task_id}/result").status_code == 200
 
 
 def test_cancel_pending_schedule_keeps_it_from_dispatch(runtime):

@@ -12,6 +12,7 @@ from netconsole.models.api.online_mr import (
     OnlineMrCollectorStatusDTO,
     OnlineMrArtifactDTO,
     OnlineMrBusinessSummaryDTO,
+    OnlineMrDatabaseSummaryDTO,
     OnlineMrBusinessTable,
     OnlineMrBusinessTablePageDTO,
     OnlineMrTrafficOverviewDTO,
@@ -316,9 +317,11 @@ def ensure_current(request: Request, session_id: str) -> OnlineMrParsedDatabaseE
         _raise_rail_error(exc)
 
 
-@router.get("/sessions/{session_id}/database-summary", response_model=ApiResponse[dict[str, object]])
-def database_summary(request: Request, session_id: str) -> ApiResponse[dict[str, object]]:
-    return ApiResponse(data=_rail_service(request).database_summary(_facade(request).current_site_id(), session_id))
+@router.get("/sessions/{session_id}/database-summary", response_model=ApiResponse[OnlineMrDatabaseSummaryDTO])
+def database_summary(request: Request, session_id: str) -> ApiResponse[OnlineMrDatabaseSummaryDTO]:
+    return ApiResponse(
+        data=_rail_service(request).database_summary(_facade(request).current_site_id(), session_id),
+    )
 
 
 @router.get("/sessions/{session_id}/artifacts", response_model=ApiResponse[list[OnlineMrArtifactDTO]])

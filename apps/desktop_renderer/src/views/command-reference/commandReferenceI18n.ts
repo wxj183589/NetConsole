@@ -17,6 +17,10 @@ const zh = {
   downloadSaved: 'Markdown 已保存', downloadFailed: 'Artifact 下载失败', taskSubmitted: 'Markdown 导出任务已提交',
   task: '任务', status: '状态', artifact: 'Artifact', openTaskWindow: '打开任务中心', cancel: '取消', download: '下载 Artifact',
   taskWindowFailed: '任务中心打开失败', zte: 'ZTE',
+  userTemplates: '我的模板', addTemplate: '新增模板', editTemplate: '编辑模板', deleteTemplate: '删除模板', templateId: '模板标识',
+  templateModule: '模块', templateDevice: '设备类型', templateVendor: '厂商', templateProtocol: '协议', templateCategory: '分类',
+  templateCommand: '命令模板', templatePurpose: '用途说明', templateNotes: '注意事项', templateSave: '保存模板', templateCancel: '取消',
+  templateSaved: '模板已保存', templateDeleted: '模板已删除', templateLoadFailed: '模板读取失败', templateSaveFailed: '模板保存失败', templateDeleteFailed: '模板删除失败',
   riskReadOnly: '只读', riskConfigWrite: '修改配置', riskInteractive: '交互操作', riskExternalTool: '外部工具', riskUnknown: '未知',
   zteNotApplicable: '不适用', ztePhase1: '第一阶段参考', ztePhase2: '第二阶段参考',
 } as const
@@ -40,6 +44,10 @@ const en: Record<CommandReferenceTextKey, string> = {
   downloadSaved: 'Markdown saved', downloadFailed: 'Artifact download failed', taskSubmitted: 'Markdown export task submitted',
   task: 'Task', status: 'Status', artifact: 'Artifact', openTaskWindow: 'Open task center', cancel: 'Cancel', download: 'Download Artifact',
   taskWindowFailed: 'Failed to open task center', zte: 'ZTE',
+  userTemplates: 'My templates', addTemplate: 'Add template', editTemplate: 'Edit template', deleteTemplate: 'Delete template', templateId: 'Template ID',
+  templateModule: 'Module', templateDevice: 'Device type', templateVendor: 'Vendor', templateProtocol: 'Protocol', templateCategory: 'Category',
+  templateCommand: 'Command template', templatePurpose: 'Purpose', templateNotes: 'Notes', templateSave: 'Save template', templateCancel: 'Cancel',
+  templateSaved: 'Template saved', templateDeleted: 'Template deleted', templateLoadFailed: 'Failed to load templates', templateSaveFailed: 'Failed to save template', templateDeleteFailed: 'Failed to delete template',
   riskReadOnly: 'Read only', riskConfigWrite: 'Configuration write', riskInteractive: 'Interactive', riskExternalTool: 'External tool', riskUnknown: 'Unknown',
   zteNotApplicable: 'Not applicable', ztePhase1: 'Phase 1 reference', ztePhase2: 'Phase 2 reference',
 }

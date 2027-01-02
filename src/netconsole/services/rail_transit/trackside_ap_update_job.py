@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
+from pathlib import Path
 from threading import Event
 
 from netconsole.core.database import Database
@@ -17,17 +18,19 @@ from netconsole.services.trackside_ap_export_service import (
 )
 
 
-class _TracksideJobCancelEvent(Event):
-    """Expose the worker's cancel signal at every collection cancellation point."""
+_PROGRESS_FIELDS = frozenset({
+    "phase", "event", "status", "switch_total", "switch_completed", "fit_ap_total", "fit_ap_completed",
+    "logical_total", "logical_current", "success_count", "failed_count", "skipped_count", "prevent_running_100",
+    "device_uuid", "target_name", "target_ip", "ac_device_uuid", "ac_name", "ac_index", "ac_total", "collect_run_uuid",
+    "ap_identity", "ap_uuid", "ap_name", "ap_mac", "ap_ip", "station", "round", "index", "total", "completed",
+    "requested_concurrency", "effective_concurrency", "platform_concurrency_limit", "elapsed_ms",
+    "reason", "reason_code", "error_type", "rx_power", "tx_power",
+})
 
-    def __init__(self, should_cancel: Callable[[], bool] | None) -> None:
-        super().__init__()
-        self._should_cancel = should_cancel
 
-    def is_set(self) -> bool:
-        if not super().is_set() and self._should_cancel is not None and self._should_cancel():
-            self.set()
-        return super().is_set()
+def _progress_fields(details: Mapping[str, object]) -> dict[str, object]:
+    return {key: value for key, value in details.items()
+            if key in _PROGRESS_FIELDS and type(value) in (str, int, float, bool)}
 
 
 def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
@@ -36,33 +39,39 @@ def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
     site_id = str(context.params.get("site_name") or "").strip()
     if not site_id:
         raise ValueError("轨旁 AP 更新缺少局点")
-    database = Database(context.params["db_path"])
+    db_path = Path(context.params["db_path"])
+    if context.paths.site_db_path(site_id).resolve() != db_path.resolve():
+        raise ValueError("轨旁 AP 更新数据库与任务局点不一致")
+    database = Database(db_path)
     repository = DeviceRepository(database)
     snapshot = load_trackside_ap_business_snapshot(repository, site_id, generation=0)
     require_complete_trackside_snapshot(snapshot, "轨旁 AP 光衰更新")
-    cancel_event = _TracksideJobCancelEvent(context.should_cancel)
+    cancel_event = Event()
 
-    def report_progress(current: int, total: int, details: Mapping[str, object] | None = None) -> None:
-        # The collector owns cancellation and drainage; raising from progress
-        # would interrupt publishing rows and the structured terminal outcome.
+    def cancelled_progress(current: int, total: int, details: Mapping[str, object] | None = None) -> None:
+        if context.should_cancel is not None and context.should_cancel():
+            cancel_event.set()
+            # Drain work already admitted, including its raw receipts and session metadata.
         if isinstance(details, Mapping):
-            payload = dict(details)
-            stage = str(payload.pop("stage", "") or "trackside_ap_optical_update")
-            message = str(payload.pop("message", "") or "正在更新轨旁 AP 光衰")
-            context.structured_progress(stage, current, total, message, **payload)
+            payload = _progress_fields(details)
+            stage = str(details.get("stage") or "trackside_ap_optical_update")
+            message = str(details.get("message") or "正在更新轨旁 AP 光衰")
+            if payload.get("status") == "failed":
+                # The existing terminal failure summary remains available.
+                # Live progress carries the typed reason, not raw CLI/errors.
+                message = "AP 侧光衰采集失败" if payload.get("phase") == "fit_ap_optical" else "交换机采集失败"
+            elif payload.get("event") == "ac_resource_refresh":
+                message = "正在刷新 AC FIT-AP 资源"
+            # AP events have their own `total` alongside parent work progress.
+            # Keep the nested total and target details without colliding with
+            # the progress method's outer numeric arguments.
+            context.progress(stage, current, total, {"message": message, **payload})
             return
         context.progress("trackside_ap_optical_update", current, total, "正在更新轨旁 AP 光衰")
 
     def stage_progress(stage: str, message: str | None = None, details: Mapping[str, object] | None = None) -> None:
-        payload = dict(details or {})
-        payload.pop("message", None)
-        context.structured_progress(
-            stage,
-            0,
-            0,
-            str(message or "正在更新轨旁 AP 光衰"),
-            **payload,
-        )
+        payload = _progress_fields(details or {})
+        context.progress(stage, 0, 0, {"message": str(message or "正在更新轨旁 AP 光衰"), **payload})
 
     result = collect_trackside_optical(
         repository,
@@ -70,7 +79,8 @@ def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
         context.paths,
         snapshot.rows,
         cancel_event=cancel_event,
-        progress_callback=report_progress,
+        should_cancel=context.should_cancel,
+        progress_callback=cancelled_progress,
         stage_callback=stage_progress,
         target_station=str(context.params.get("station") or "") or None,
         target_ap_uuid=str(context.params.get("ap_uuid") or "") or None,
@@ -169,6 +179,9 @@ def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
             else ""
         ),
         "persistence_errors": persistence_errors,
+        "switch_publications": list(getattr(result, "switch_publications", []) or []),
+        "fit_ap_publications": list(getattr(result, "fit_ap_publications", []) or []),
+        "ac_resource_publications": list(getattr(result, "ac_resource_publications", []) or []),
         "warnings": warnings,
         "port_errors": port_errors,
         "concurrency": result.concurrency,

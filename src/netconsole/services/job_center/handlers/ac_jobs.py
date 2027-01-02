@@ -3,9 +3,11 @@ from __future__ import annotations
 from pathlib import Path
 
 from netconsole.core.database import Database
+from netconsole.models.device import Device
 from netconsole.repositories.ac_repository import AcRepository
 from netconsole.repositories.device_fact_repository import DeviceFactRepository
 from netconsole.repositories.device_repository import DeviceRepository
+from netconsole.repositories.rail_ap_engineering_repository import RailApEngineeringRepository
 from netconsole.services.ac.ac_command_service import AcCommandCancelled, AcCommandService
 from netconsole.services.ac.ac_identity_adapter import AcApIdentityAdapter
 from netconsole.services.ac.ac_identity_models import AcApIdentityShadowReport
@@ -15,6 +17,7 @@ from netconsole.services.ac.ac_models import (
     AcOpticalRefreshRequest,
     AcResourceRefreshRequest,
 )
+from netconsole.services.ac.fit_ap_direct_handoff import TASK_TYPE as FIT_AP_NATIVE_TASK_TYPE, FitApNativeHandoff
 from netconsole.services.ac.fit_ap_optical_concurrency import DEFAULT_FIT_AP_OPTICAL_CONCURRENCY
 from netconsole.services.ac.ac_optical_identity_adapter import AcOpticalIdentityAdapter
 from netconsole.services.ac.ac_identity_models import AcOpticalIdentityShadowReport
@@ -22,10 +25,15 @@ from netconsole.services.ac.ac_optical_service import AcOpticalRefreshCancelled,
 from netconsole.services.ac.ac_resource_service import AcResourceRefreshCancelled
 from netconsole.services.ac.ac_resource_service import AcResourceService
 from netconsole.services.ac.ac_service import AcService
-from netconsole.services.job_center.handlers import legacy_tasks
-from netconsole.services.job_center.handlers.common import legacy_handler
+from netconsole.services.ac.ac_overview_service import (
+    build_ac_overview,
+    save_ac_overview_history_snapshot,
+)
+from netconsole.services.ac.ac_trackside_business_service import build_ac_trackside_business
+from netconsole.services.ac.ac_omnipeek_service import build_omnipeek_name_table_preview
 from netconsole.services.job_center.job_context import BackgroundTaskCancelled, JobContext
 from netconsole.services.fit_ap_import_export import FitApImportExportService
+from netconsole.services.h3c_ac_collect_service import collect_h3c_fit_ap_optical
 from netconsole.services.ac.mesh_link_refresh_service import run_ac_mesh_link_refresh
 from netconsole.services.ac.mesh_link_resident_polling_service import (
     run_ac_mesh_link_resident_poll,
@@ -43,15 +51,12 @@ def _string_list(value: object, fallback: object = None) -> list[str]:
     return [str(item) for item in value if str(item or "").strip()]
 
 
-fit_ap_metadata_import = legacy_handler(legacy_tasks._fit_ap_metadata_import)
-omnipeek_name_table_preview = legacy_handler(legacy_tasks._omnipeek_name_table_preview)
-ac_overview_history_snapshot = legacy_handler(legacy_tasks._ac_overview_history_snapshot)
-ac_station_online_history_page = legacy_handler(legacy_tasks._ac_station_online_history_page)
-ac_ap_history_page = legacy_handler(legacy_tasks._ac_ap_history_page)
-ac_devices_refresh = legacy_handler(legacy_tasks._ac_devices_refresh)
-ac_ap_extension_delete = legacy_handler(legacy_tasks._ac_ap_extension_delete)
-ac_ap_extension_clear = legacy_handler(legacy_tasks._ac_ap_extension_clear)
-ac_station_overview_value_save = legacy_handler(legacy_tasks._ac_station_overview_value_save)
+def omnipeek_name_table_preview(context: JobContext) -> dict[str, object]:
+    return build_omnipeek_name_table_preview(
+        context.params,
+        context.progress_callback,
+        context.should_cancel,
+    )
 
 
 def _bounded_identity_shadow_payload(payload: object) -> dict[str, object]:
@@ -61,6 +66,31 @@ def _bounded_identity_shadow_payload(payload: object) -> dict[str, object]:
         result["items"] = []
         result["items_omitted"] = len(items)
     return result
+
+
+def fit_ap_metadata_import(context: JobContext) -> dict[str, object]:
+    context.check_cancelled()
+    context.progress("fit_ap_metadata_import", 0, 1, "正在导入 FIT-AP 元数据")
+    service = FitApImportExportService(
+        AcRepository(Database(Path(str(context.params.get("db_path") or ""))))
+    )
+    result = service.import_metadata_file(Path(str(context.params.get("path") or "")))
+    context.check_cancelled()
+    context.progress("fit_ap_metadata_import", 1, 1, "FIT-AP 元数据导入完成")
+    return {"updated": result.updated, "skipped": result.skipped, "errors": list(result.errors)}
+
+
+def fit_ap_metadata_save(context: JobContext) -> dict[str, object]:
+    context.check_cancelled()
+    params = dict(context.params)
+    database = Database(Path(str(params.get("db_path") or "")))
+    metadata = RailApEngineeringRepository(database).save(
+        dict(params.get("metadata") or {}),
+        ac_uuid=str(params.get("ac_uuid") or params.get("device_uuid") or ""),
+    )
+    ApIdentityQueryService(database).rebuild_index("ac_metadata_saved")
+    context.check_cancelled()
+    return {"metadata": metadata}
 
 
 def _integer(value: object) -> int:
@@ -120,7 +150,7 @@ def _overview_terminal_payload(result: dict[str, object]) -> dict[str, object]:
 
 
 def ac_overview_refresh(context: JobContext) -> dict[str, object]:
-    result = legacy_tasks._ac_overview_refresh(
+    result = build_ac_overview(
         context.params,
         context.progress_callback,
         context.should_cancel,
@@ -128,8 +158,16 @@ def ac_overview_refresh(context: JobContext) -> dict[str, object]:
     return _overview_terminal_payload(result)
 
 
+def ac_overview_history_snapshot(context: JobContext) -> dict[str, object]:
+    return save_ac_overview_history_snapshot(
+        context.params,
+        context.progress_callback,
+        context.should_cancel,
+    )
+
+
 def ac_trackside_business_refresh(context: JobContext) -> dict[str, object]:
-    result = legacy_tasks._ac_trackside_business_refresh(
+    result = build_ac_trackside_business(
         context.params,
         context.progress_callback,
         context.should_cancel,
@@ -207,14 +245,20 @@ def fit_ap_extension_commit(context: JobContext) -> dict[str, object]:
 
 
 def ac_ap_extensions_refresh(context: JobContext) -> dict[str, object]:
-    result = legacy_tasks._ac_ap_extensions_refresh(context.params, context.progress_callback, context.should_cancel)
-    rows = [dict(row) for row in result.get("rows") or [] if isinstance(row, dict)]
+    context.check_cancelled()
+    params = dict(context.params)
     repository = AcRepository(Database(Path(str(context.params.get("db_path") or ""))))
+    context.progress("ac_ap_extensions_refresh", 0, 1, "正在读取 AP 扩展信息")
+    rows = [
+        dict(row)
+        for row in repository.list_ap_extension_points(search=str(params.get("search") or ""))
+        if isinstance(row, dict)
+    ]
+    context.check_cancelled()
+    context.progress("ac_ap_extensions_refresh", 1, 1, "AP 扩展信息刷新完成")
     return {
         "row_count": len(rows),
-        "identity_shadow": _bounded_identity_shadow_payload(
-            _identity_shadow_payload(repository, rows, context.params)
-        ),
+        "identity_shadow": _bounded_identity_shadow_payload(_identity_shadow_payload(repository, rows, params)),
         "loaded": True,
     }
 
@@ -224,8 +268,45 @@ def ac_ap_extension_save(context: JobContext) -> dict[str, object]:
     row = dict(context.params.get("row") or {})
     repository = AcRepository(Database(Path(str(context.params.get("db_path") or ""))))
     identity_shadow = _identity_shadow_payload(repository, [row], context.params)
-    result = legacy_tasks._ac_ap_extension_save(context.params, context.progress_callback, context.should_cancel)
-    return {**result, "identity_shadow": identity_shadow}
+    saved_row = repository.upsert_ap_extension_point(row)
+    ApIdentityQueryService(repository.database).rebuild_index("base_data_saved")
+    context.check_cancelled()
+    return {"row": saved_row, "identity_shadow": identity_shadow}
+
+
+def ac_ap_extension_delete(context: JobContext) -> dict[str, object]:
+    context.check_cancelled()
+    ids = [int(value) for value in context.params.get("ids") or []]
+    repository = AcRepository(Database(Path(str(context.params.get("db_path") or ""))))
+    count = repository.delete_ap_extension_points(ids)
+    ApIdentityQueryService(repository.database).rebuild_index("base_data_deleted")
+    context.check_cancelled()
+    return {"count": count}
+
+
+def ac_ap_extension_clear(context: JobContext) -> dict[str, object]:
+    context.check_cancelled()
+    repository = AcRepository(Database(Path(str(context.params.get("db_path") or ""))))
+    count = repository.clear_ap_extension_points()
+    ApIdentityQueryService(repository.database).rebuild_index("base_data_cleared")
+    context.check_cancelled()
+    return {"count": count}
+
+
+def ac_station_overview_value_save(context: JobContext) -> dict[str, object]:
+    context.check_cancelled()
+    params = dict(context.params)
+    repository = AcRepository(Database(Path(str(params.get("db_path") or ""))))
+    station = str(params.get("station") or "")
+    kind = str(params.get("kind") or "")
+    if kind == "remark":
+        repository.upsert_station_ap_remark(station, str(params.get("value") or ""))
+    elif kind == "capacity":
+        repository.upsert_station_ap_capacity(station, int(params.get("value") or 0))
+    else:
+        raise ValueError("不支持的在线概览保存类型")
+    context.check_cancelled()
+    return {"station": station, "kind": kind}
 
 
 def _identity_shadow_payload(
@@ -366,8 +447,12 @@ def ac_fit_ap_verbose_selected_refresh(context: JobContext) -> dict[str, object]
     return _ac_fit_ap_verbose_refresh(context, selected=True)
 
 
-def ac_fit_ap_optical_refresh(context: JobContext) -> dict[str, object]:
+def ac_fit_ap_optical_refresh(
+    context: JobContext, *, v2_handoff: FitApNativeHandoff | None = None,
+) -> dict[str, object]:
     context.check_cancelled()
+    if v2_handoff is not None:
+        return _run_fit_ap_direct_handoff(context, v2_handoff)
     params = dict(context.params)
     site_name = str(params.get("site_name") or "demo")
     database_path = Path(str(params.get("db_path") or context.paths.site_db_path(site_name)))
@@ -449,6 +534,61 @@ def ac_fit_ap_optical_refresh(context: JobContext) -> dict[str, object]:
         fit_ap_rows=result.snapshot.resources,
         include_items=False,
     )
+
+
+def _run_fit_ap_direct_handoff(context: JobContext, handoff: FitApNativeHandoff) -> dict[str, object]:
+    """Internal TEST attachment of this registered worker; never from job JSON."""
+    params = context.params
+    if (type(handoff) is not FitApNativeHandoff or context.task_type != FIT_AP_NATIVE_TASK_TYPE
+            or params.get("mode") != "collect" or params.get("refresh_scope", "all") != "all"
+            or params.get("source", "auto") not in ("auto", "cli")
+            or any(key in params for key in ("db_path", "target_ap_uuids", "target_ap_macs", "target_ap_names",
+                                              "ap_uuid", "ap_id", "ap_mac", "ap_name"))):
+        raise ValueError("private FIT-AP TEST handoff requires the pinned collect task and no database/target overrides")
+    cancelled = context.should_cancel or (lambda: False)
+    site_name = str(params.get("site_name") or "")
+    controller_id = str(params.get("device_uuid") or params.get("ac_uuid") or "")
+    capture = handoff.start(
+        task_id=context.job_id, site_alias=site_name, controller_id=controller_id,
+        active_root=context.paths.data_root, cancelled=cancelled,
+    )
+    try:
+        requested = int(params.get("concurrency") or params.get("max_workers") or DEFAULT_FIT_AP_OPTICAL_CONCURRENCY)
+        result = collect_h3c_fit_ap_optical(
+            Device(name="FIT-AP TEST controller", device_uuid=controller_id), site_name, persist=False,
+            v2_direct_capture=capture, requested_concurrency=requested, should_cancel=cancelled,
+            progress=lambda message: context.progress("ac_fit_ap_optical_collect", 0, 0, message),
+            item_progress=lambda event: context.structured_progress(
+                "ac_fit_ap_optical_collect", _integer(event.get("completed")), _integer(event.get("total")),
+                "FIT-AP TEST command worker", **{
+                    key: event[key] for key in ("ap_uuid", "status", "collect_run_uuid") if key in event
+                },
+            ),
+        )
+        if result.status == "cancelled" or cancelled():
+            raise BackgroundTaskCancelled("FIT-AP TEST task cancelled; confirmed Raw retained")
+        if not result.success:
+            raise RuntimeError(result.error_message or "FIT-AP TEST product task failed")
+        try:
+            ready = handoff._confirm_product_result(
+                run_id=result.collect_run_uuid, status=result.status, rows=result.optical_rows, cancelled=cancelled,
+            )
+        except InterruptedError as exc:
+            raise BackgroundTaskCancelled(str(exc)) from exc
+        return {
+            "task_id": context.job_id,
+            "ac_uuid": result.ac_device_uuid,
+            "collect_run_uuid": result.collect_run_uuid,
+            "status": result.status,
+            "failed_aps": result.failed_aps,
+            "optical_rows_updated": result.optical_rows_updated,
+            "v2_handoff_ready_ap_uuids": ready,
+            "v2_responses_by_ap": {
+                str(row["ap_uuid"]): int(row.get("v2_responses_persisted") or 0) for row in result.optical_rows
+            },
+        }
+    finally:
+        handoff._close_product_task()
 
 
 def _append_optical_identity_shadow(
@@ -541,6 +681,7 @@ HANDLERS = {
     name: globals()[name]
     for name in (
         "fit_ap_metadata_import",
+        "fit_ap_metadata_save",
         "fit_ap_extension_preview",
         "fit_ap_extension_commit",
         "ac_overview_refresh",
@@ -556,10 +697,7 @@ HANDLERS = {
         "ac_ap_extensions_refresh",
         "omnipeek_name_table_preview",
         "ac_overview_history_snapshot",
-        "ac_station_online_history_page",
-        "ac_ap_history_page",
         "ac_trackside_business_refresh",
-        "ac_devices_refresh",
         "ac_fit_ap_delete_many",
         "ac_ap_extension_save",
         "ac_ap_extension_delete",

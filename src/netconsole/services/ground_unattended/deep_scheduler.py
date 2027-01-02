@@ -4,6 +4,7 @@ import hashlib
 import ipaddress
 import random
 import re
+import sqlite3
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -95,7 +96,16 @@ class DeepMrCollectionScheduler:
                 title="Online MR 任务映射恢复失败",
                 message=exc.message,
             )
-        self._synchronize_operations(run_id, self.repository.get_profile())
+        try:
+            self._synchronize_operations(run_id, self.repository.get_profile())
+        except OnlineMrApplicationError as exc:
+            self.repository.add_event(
+                run_id=run_id,
+                event_type="deep_recovery_failed",
+                severity="warning",
+                title="Online MR 深采任务同步恢复失败",
+                message=exc.message,
+            )
 
     def tick(
         self, run_id: str, profile, trains: list[dict[str, Any]], *, paused: bool
@@ -326,6 +336,7 @@ class DeepMrCollectionScheduler:
         active_devices = {str(item.operation.device_id) for item in allocations}
         train_by_id = {row["train_id"]: row for row in trains}
         started_in_batch = 0
+        start_attempted = False
         for candidate in candidates:
             if mr_slots <= 0 or starting_slots <= 0:
                 break
@@ -352,6 +363,7 @@ class DeepMrCollectionScheduler:
                 break
             operations_by_end: dict[str, str] = {}
             failures = []
+            candidate_start_attempted = False
             for endpoint in selected:
                 decision = self.policy.can_start(
                     site_id=self.site_id,
@@ -369,6 +381,8 @@ class DeepMrCollectionScheduler:
                     continue
                 try:
                     request = self._build_start_request(endpoint, profile)
+                    start_attempted = True
+                    candidate_start_attempted = True
                     self.repository.add_event(
                         run_id=run_id,
                         event_type="unattended_deep_fping_starting",
@@ -386,32 +400,44 @@ class DeepMrCollectionScheduler:
                     )
                     operation = self.application_service.start_local_collection(request)
                     endpoint_code = str(endpoint.get("endpoint") or "")
+                    try:
+                        self.repository.save_deep_operation(
+                            {
+                                "operation_id": operation.controller_task_id,
+                                "site_id": self.site_id,
+                                "run_id": run_id,
+                                "train_id": candidate.train_id,
+                                "mr_id": str(endpoint.get("mr_id") or ""),
+                                "mr_position_code": endpoint_code,
+                                "session_id": operation.session_id or "",
+                                "state": "STARTING",
+                                "started_at": operation.started_at
+                                or datetime.now()
+                                .astimezone()
+                                .isoformat(timespec="milliseconds"),
+                                "ended_at": "",
+                                "stop_reason": "",
+                                "error_summary": "",
+                                "finalization_complete": 0,
+                                "package_verified": 0,
+                                "updated_at": datetime.now()
+                                .astimezone()
+                                .isoformat(timespec="milliseconds"),
+                            }
+                        )
+                    except sqlite3.Error as exc:
+                        failures.append(
+                            f"无法登记已启动的深采任务 {operation.controller_task_id}："
+                            f"{exc.__class__.__name__}: {exc}"
+                        )
+                        self._submit_stop(
+                            run_id,
+                            operation.controller_task_id,
+                            "deep_operation_persistence_failed",
+                        )
+                        continue
                     operations_by_end[endpoint_code] = operation.controller_task_id
                     active_devices.add(str(endpoint["device_id"]))
-                    self.repository.save_deep_operation(
-                        {
-                            "operation_id": operation.controller_task_id,
-                            "site_id": self.site_id,
-                            "run_id": run_id,
-                            "train_id": candidate.train_id,
-                            "mr_id": str(endpoint.get("mr_id") or ""),
-                            "mr_position_code": endpoint_code,
-                            "session_id": operation.session_id or "",
-                            "state": "STARTING",
-                            "started_at": operation.started_at
-                            or datetime.now()
-                            .astimezone()
-                            .isoformat(timespec="milliseconds"),
-                            "ended_at": "",
-                            "stop_reason": "",
-                            "error_summary": "",
-                            "finalization_complete": 0,
-                            "package_verified": 0,
-                            "updated_at": datetime.now()
-                            .astimezone()
-                            .isoformat(timespec="milliseconds"),
-                        }
-                    )
                     started_in_batch += 1
                     mr_slots -= 1
                     starting_slots -= 1
@@ -455,11 +481,15 @@ class DeepMrCollectionScheduler:
                 self.repository.update_train_run(
                     run_id,
                     candidate.train_id,
+                    attempt_count=(
+                        int(train.get("attempt_count") or 0)
+                        + int(candidate_start_attempted)
+                    ),
                     failure_reason="；".join(failures),
                 )
             if started_in_batch >= profile.start_batch_size:
                 break
-        if started_in_batch:
+        if started_in_batch or start_attempted:
             self._last_batch_at = now_monotonic
 
     @staticmethod
@@ -585,6 +615,22 @@ class DeepMrCollectionScheduler:
             )
         }
         deep_rows = self.repository.list_deep_operations(run_id)
+        # The Online MR listing API is capped at 1000 newest mappings. A long
+        # unattended run can retain an older still-active deep operation beyond
+        # that window, so resolve missing active run-owned IDs exactly before
+        # treating them as lost after restart.
+        active_states = {"STARTING", "RUNNING", "FINALIZING"}
+        for row in deep_rows:
+            operation_id = str(row.get("operation_id") or "")
+            if row.get("state") not in active_states or operation_id in operations:
+                continue
+            try:
+                operations[operation_id] = self.application_service.get_operation(
+                    operation_id, site_id=self.site_id
+                )
+            except OnlineMrApplicationError as exc:
+                if exc.code != "ONLINE_MR_OPERATION_NOT_FOUND":
+                    raise
         for row in deep_rows:
             operation = operations.get(row["operation_id"])
             if operation is None:

@@ -405,6 +405,83 @@ def test_entrypoint_dispatches_packaged_electron_backend(monkeypatch) -> None:
     assert calls == [["--host", "127.0.0.1", "--port", "0"]]
 
 
+@pytest.mark.parametrize("tail", [
+    ["--confirm-register", "--source-name", "synthetic", "--device-id", "12", "--local-device-id", "13"],
+    ["--allow-production-write"], [],
+])
+def test_entrypoint_collector_source_prepare_dispatches_before_legacy_flags(monkeypatch, tail) -> None:
+    from netconsole import entrypoint
+
+    expected = ["NetConsoleBackend.exe", "--v2-collector-source-prepare", *tail]
+    calls = []
+    monkeypatch.setattr(sys, "argv", expected)
+    monkeypatch.delenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", raising=False)
+    monkeypatch.setenv("NETCONSOLE_SMOKE_TEST", "1")
+
+    def packaged_main():
+        assert sys.argv == expected
+        assert "NETCONSOLE_ALLOW_PRODUCTION_WRITE" not in os.environ
+        calls.append(tail)
+        return 9
+
+    monkeypatch.setitem(sys.modules, "netconsole.backend.v2_product_collector_source_prepare", SimpleNamespace(
+        packaged_main=packaged_main,
+    ))
+    assert entrypoint.main() == 9
+    assert calls == [tail]
+
+
+@pytest.mark.parametrize("tail", [["--confirm-prepare"], ["--confirm-prepare", "--allow-production-write"], []])
+def test_entrypoint_native_launch_prepare_dispatches_before_legacy_flags(monkeypatch, tail) -> None:
+    from netconsole import entrypoint
+
+    # The operator CLI owns its strict frozen/interactive validation. Dispatch
+    # every use of the exact command to it unchanged, before legacy flag handling.
+    expected = ["NetConsoleBackend.exe", "--v2-native-launch-prepare", *tail]
+    calls = []
+    monkeypatch.setattr(sys, "argv", expected)
+    monkeypatch.delenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", raising=False)
+    monkeypatch.setenv("NETCONSOLE_SMOKE_TEST", "1")
+
+    def packaged_main():
+        assert sys.argv == expected
+        assert "NETCONSOLE_ALLOW_PRODUCTION_WRITE" not in os.environ
+        calls.append(tail)
+        return 9
+
+    monkeypatch.setitem(sys.modules, "netconsole.backend.v2_product_native_launch_prepare", SimpleNamespace(
+        packaged_main=packaged_main,
+    ))
+    assert entrypoint.main() == 9
+    assert calls == [tail]
+
+
+def test_entrypoint_dispatches_only_packaged_v2_product_child(monkeypatch) -> None:
+    from netconsole import entrypoint
+    from netconsole.backend import v2_persistent_product_child
+
+    calls = []
+    monkeypatch.setattr(sys, "argv", ["NetConsoleBackend.exe", "--v2-product-child"])
+    monkeypatch.setattr(entrypoint, "is_packaged_runtime", lambda: True)
+    monkeypatch.setattr(
+        v2_persistent_product_child,
+        "packaged_main",
+        lambda: calls.append((sys.stdin, sys.stdout)) or 9,
+    )
+
+    assert entrypoint.main() == 9
+    assert calls == [(sys.stdin, sys.stdout)]
+
+
+def test_entrypoint_rejects_v2_product_child_from_source_runtime(monkeypatch) -> None:
+    from netconsole import entrypoint
+
+    monkeypatch.setattr(sys, "argv", ["python.exe", "--v2-product-child"])
+    monkeypatch.setattr(entrypoint, "is_packaged_runtime", lambda: False)
+
+    assert entrypoint.main() == 1
+
+
 def test_server_mode_uses_requested_loopback_bind(tmp_path: Path, monkeypatch) -> None:
     import netconsole.launcher.runtime_supervisor as supervisor_module
 
@@ -485,3 +562,35 @@ def test_runtime_supervisor_starts_health_endpoint_and_stops(tmp_path: Path) -> 
         runtime.stop()
 
     assert runtime.web_server.thread_alive is False
+
+@pytest.mark.parametrize("command,module,tail", [
+    ("--v2-quick-ping-completion-stage", "v2_product_quick_ping_completion_stage", ["--stage-completion"]),
+    ("--v2-quick-ping-history-approve", "v2_product_quick_ping_history_approve", ["--stage-history"]),
+    ("--v2-heartbeat-history-prepare", "v2_product_heartbeat_history_prepare", ["--confirm-history"]),
+    ("--v2-catalog-write-prepare", "v2_product_catalog_write_prepare", ["--confirm-prepare"]),
+    ("--v2-catalog-write-prepare", "v2_product_catalog_write_prepare", ["--allow-production-write"]),
+    ("--v2-heartbeat-prepare", "v2_product_heartbeat_prepare", ["--confirm-run"]),
+    ("--v2-syslog-settings-prepare", "v2_product_syslog_settings_prepare", ["--confirm-save"]),
+    ("--v2-syslog-prepare", "v2_product_syslog_prepare", ["--prepare-evidence"]),
+    ("--v2-syslog-prepare", "v2_product_syslog_prepare", ["--allow-production-write"]),
+    ("--v2-syslog-projection", "v2_product_syslog_projection", ["--confirm-projection"]),
+    ("--v2-syslog-projection", "v2_product_syslog_projection", []),
+])
+def test_entrypoint_syslog_operator_commands_precede_legacy(monkeypatch, command, module, tail):
+    from netconsole import entrypoint
+
+    expected = ["NetConsoleBackend.exe", command, *tail]
+    calls = []
+    monkeypatch.setattr(sys, "argv", expected)
+    monkeypatch.delenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", raising=False)
+    monkeypatch.setenv("NETCONSOLE_SMOKE_TEST", "1")
+
+    def packaged_main():
+        assert sys.argv == expected
+        assert "NETCONSOLE_ALLOW_PRODUCTION_WRITE" not in os.environ
+        calls.append(command)
+        return 9
+
+    monkeypatch.setitem(sys.modules, f"netconsole.backend.{module}", SimpleNamespace(packaged_main=packaged_main))
+    assert entrypoint.main() == 9
+    assert calls == [command]

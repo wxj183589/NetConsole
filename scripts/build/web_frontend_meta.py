@@ -1,8 +1,28 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from netconsole.backend.web_build import frontend_build_id, read_frontend_build_meta
+from netconsole.core.version import V2_PRODUCT_VERSION
+
+
+RENDERER_PROFILE_ENV = "NETCONSOLE_RENDERER_PROFILE"
+
+
+def renderer_build_mode(profile: str | None = None) -> str:
+    profile = os.environ.get(RENDERER_PROFILE_ENV, "v1") if profile is None else profile
+    if profile not in {"v1", "v2-product"}:
+        raise ValueError(f"Unknown Desktop Renderer build profile: {profile!r}")
+    return profile
+
+
+def renderer_build_command(pnpm: str, *, profile: str | None = None) -> list[str]:
+    return [pnpm, "build", *(["--mode", "v2-product"] if renderer_build_mode(profile) == "v2-product" else [])]
+
+
+def renderer_build_version(legacy_version: str, *, profile: str | None = None) -> str:
+    return V2_PRODUCT_VERSION if renderer_build_mode(profile) == "v2-product" else legacy_version
 
 
 def validate_web_frontend_meta(
@@ -62,4 +82,4 @@ def validate_web_frontend_meta(
         raise ValueError("Web 前端导航 schema 版本无效，请重新构建 Web 资源。")
 
 
-__all__ = ["validate_web_frontend_meta"]
+__all__ = ["validate_web_frontend_meta", "renderer_build_command", "renderer_build_version"]

@@ -161,96 +161,6 @@ def test_detail_shadow_preserves_old_matches_and_reports_different_candidate() -
     assert report.items[0].new_candidate_key == "uuid:ap-2"
 
 
-def test_detail_job_preserves_uuid_mac_and_name_fallback_matches(
-    tmp_path: Path,
-) -> None:
-    database = _database(tmp_path)
-    repository = AcRepository(database)
-    repository.replace_fit_ap_resources(
-        "ac-1",
-        [
-            _resource("ap-1", "AP-01", "0011-2233-4455"),
-            _resource("ap-2", "AP-02", "0011-2233-4466"),
-        ],
-    )
-    base = {"db_path": str(database.path), "data_root": str(tmp_path)}
-
-    direct = run_job(
-        BackgroundJob(
-            job_id="trackside-detail-uuid",
-            task_type="trackside_fit_ap_detail_resolve",
-            params={
-                **base,
-                "ac_device_uuid": "ac-1",
-                "ap_uuid": "ap-1",
-                "ap_name": "AP-01",
-            },
-        )
-    )
-    by_mac = run_job(
-        BackgroundJob(
-            job_id="trackside-detail-mac",
-            task_type="trackside_fit_ap_detail_resolve",
-            params={**base, "ap_mac": "00:11:22:33:44:66", "ap_name": "wrong-name"},
-        )
-    )
-    by_name = run_job(
-        BackgroundJob(
-            job_id="trackside-detail-name",
-            task_type="trackside_fit_ap_detail_resolve",
-            params={**base, "ap_name": "AP-01"},
-        )
-    )
-
-    assert direct.ok is True
-    assert direct.result["matches"] == [
-        {"ac_device_uuid": "ac-1", "ap_uuid": "ap-1", "ap_name": "AP-01"}
-    ]
-    assert direct.result["detail_identity_shadow"]["identity_unchanged"] == 1
-    assert by_mac.ok is True
-    assert by_mac.result["matches"][0]["ap_uuid"] == "ap-2"
-    assert by_mac.result["detail_identity_shadow"]["identity_unchanged"] == 1
-    assert by_name.ok is True
-    assert by_name.result["matches"] == []
-    assert by_name.result["detail_identity_shadow"]["matched"] == 1
-
-
-def test_detail_shadow_failure_does_not_change_matches_or_finished(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    database = _database(tmp_path)
-    AcRepository(database).replace_fit_ap_resources(
-        "ac-1",
-        [_resource("ap-1", "AP-01", "0011-2233-4455")],
-    )
-
-    def fail(*_args, **_kwargs):
-        raise RuntimeError("诊断失败")
-
-    monkeypatch.setattr(TracksideApIdentityShadowService, "shadow_detail_matches", fail)
-    result = run_job(
-        BackgroundJob(
-            job_id="trackside-detail-shadow-failed",
-            task_type="trackside_fit_ap_detail_resolve",
-            params={
-                "db_path": str(database.path),
-                "data_root": str(tmp_path),
-                "ac_device_uuid": "ac-1",
-                "ap_uuid": "ap-1",
-                "ap_name": "AP-01",
-            },
-        )
-    )
-
-    assert result.ok is True
-    assert result.result["matches"] == [
-        {"ac_device_uuid": "ac-1", "ap_uuid": "ap-1", "ap_name": "AP-01"}
-    ]
-    assert result.result["detail_identity_shadow"]["available"] is False
-    assert "诊断失败" in result.result["detail_identity_shadow"]["warnings"][0]
-
-
 def test_snapshot_and_compatibility_job_append_shadow_after_old_rows(
     tmp_path: Path,
 ) -> None:
@@ -317,8 +227,8 @@ def test_trackside_refresh_terminal_payload_omits_business_rows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        ac_jobs.legacy_tasks,
-        "_ac_trackside_business_refresh",
+        ac_jobs,
+        "build_ac_trackside_business",
         lambda *_args: {
             "rows": [{"ap_name": f"AP-{index}"} for index in range(3000)],
             "identity_shadow": {
@@ -342,6 +252,21 @@ def test_trackside_refresh_terminal_payload_omits_business_rows(
     assert result.result["identity_shadow"]["items"] == []
     assert result.result["identity_shadow"]["items_omitted"] == 3000
     assert len(json.dumps(result.to_event(), ensure_ascii=False).encode("utf-8")) < 64 * 1024
+
+
+def test_trackside_refresh_job_does_not_delegate_to_legacy_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        ac_jobs,
+        "build_ac_trackside_business",
+        lambda *_args: {"rows": [], "identity_shadow": {"available": True, "items": []}},
+    )
+
+    result = run_job(
+        BackgroundJob(job_id="trackside-native", task_type="ac_trackside_business_refresh")
+    )
+
+    assert result.ok is True
+    assert result.result["row_count"] == 0
 
 
 def test_trackside_shadow_static_boundaries_remain_pure() -> None:

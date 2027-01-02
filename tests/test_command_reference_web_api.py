@@ -56,6 +56,32 @@ def _client(tmp_path: Path) -> tuple[TestClient, FakeExportProcessAdapter, WebAr
     return TestClient(app), adapter, app.state.web_artifact_store, paths
 
 
+def test_user_command_templates_crud_is_persisted_and_builtin_is_read_only(tmp_path: Path) -> None:
+    client, _adapter, _artifacts, paths = _client(tmp_path)
+    payload = {
+        "id": "user-h3-display-version", "module": "设备管理", "device_scope": "交换机",
+        "vendor": "H3C", "protocol": "SSH", "category": "状态查询",
+        "command_template": "display version", "purpose": "查看设备版本", "notes": "仅供人工复制",
+        "risk_level": "read_only", "interactive_input": False, "is_cli": True,
+    }
+    with client:
+        assert client.get("/api/command-reference/templates").json() == []
+        saved = client.put(f"/api/command-reference/templates/{payload['id']}", json=payload)
+        assert saved.status_code == 200
+        assert saved.json()["command_template"] == "display version"
+        found = client.get("/api/command-reference", params={"query": "user-h3-display-version"}).json()
+        assert found["summary"]["shown"] == 1
+        assert found["items"][0]["vendor"] == "H3C"
+        assert paths.site_files_dir("demo").joinpath("command_reference", "templates.json").is_file()
+        updated = {**payload, "command_template": "display version | include uptime"}
+        assert client.put(f"/api/command-reference/templates/{payload['id']}", json=updated).json()["command_template"] == updated["command_template"]
+        builtin = load_command_references(paths)[0].id
+        assert client.put(f"/api/command-reference/templates/{builtin}", json={**payload, "id": builtin}).status_code == 409
+        assert client.delete(f"/api/command-reference/templates/{payload['id']}").status_code == 204
+        assert client.get("/api/command-reference", params={"query": "user-h3-display-version"}).json()["summary"]["shown"] == 0
+        assert client.delete(f"/api/command-reference/templates/{payload['id']}").status_code == 404
+
+
 def _complete(adapter: FakeExportProcessAdapter, task_id: str, artifact_id: str, content: bytes) -> None:
     job = adapter.jobs[task_id]
     output = Path(job.output_path)

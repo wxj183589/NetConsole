@@ -4,14 +4,17 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterable, Mapping
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from netconsole.models.ap_identity_index import ApIdentityMatch
-from netconsole.services.ap_identity import ApIdentityMapService
 from netconsole.services.ap_identity.normalizers import (
     normalize_mac as canonical_normalize_mac,
     normalize_mac_key,
 )
+
+
+if TYPE_CHECKING:
+    from netconsole.services.ap_identity import ApIdentityMapService
 
 
 class GroundApDisplayResolver:

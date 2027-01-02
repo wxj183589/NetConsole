@@ -5,13 +5,11 @@ import errno
 import os
 import re
 import socket
-import struct
-import threading
 import time
-from contextlib import ExitStack
-from typing import Any, Protocol
+from typing import Protocol
 
 from netconsole.core.paths import PathResolver
+from netconsole.models.connection_target import ConnectionTarget
 from netconsole.models.device import Device
 from netconsole.services.host_key_manager import HostKeyManager, HostKeyManagerError
 from netconsole.services.host_key_trust_service import (
@@ -19,27 +17,15 @@ from netconsole.services.host_key_trust_service import (
     finalize_managed_host_key,
     install_managed_host_key_policy,
 )
-from netconsole.services.netmiko_connection import (
-    ConnectionTarget,
-    prepared_connection_target,
-)
+from netconsole.services.netmiko_connection import prepared_connection_target
 from netconsole.services.site_ssh_relay import SiteSSHRelayService
 from netconsole.services.terminal_serial import SerialConnectionOptions
-
-
-KEEPALIVE_INTERVAL_SECONDS = 30
-KEEPALIVE_COUNT_MAX = 3
-_TELNET_AUTH_PROMPT = re.compile(r"(?i)(?:login|username|user\s*name|password)\s*[:：]\s*$")
-_TELNET_AUTH_FAILURE = re.compile(
-    r"(?i)(?:authentication failed|login incorrect|login failed|invalid password|"
-    r"incorrect password|bad password|invalid credentials|access denied|"
-    r"用户名或密码错误|密码错误|认证失败|登录失败)"
+from netconsole.services.terminal_transport_io import (
+    TerminalAuthenticationError,
+    _DirectTelnetTransport,
+    _SshShellTransport,
+    _enable_tcp_keepalive,
 )
-_TELNET_SHELL_PROMPT = re.compile(r"(?m)(?:<[^<>\r\n]+>|\[[^\[\]\r\n]+\]|[\w./()@~-]+[#$>])\s*$")
-
-
-class TerminalAuthenticationError(RuntimeError):
-    pass
 
 
 def terminal_connection_failure(exc: Exception) -> tuple[bool, bool]:
@@ -65,36 +51,6 @@ def terminal_connection_failure(exc: Exception) -> tuple[bool, bool]:
     return False, isinstance(exc, paramiko.SSHException) and "Error reading SSH protocol banner" in str(exc)
 
 
-def _enable_tcp_keepalive(sock: socket.socket) -> None:
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-    for name, value in (
-        ("TCP_KEEPIDLE", KEEPALIVE_INTERVAL_SECONDS),
-        ("TCP_KEEPINTVL", KEEPALIVE_INTERVAL_SECONDS),
-        ("TCP_KEEPCNT", KEEPALIVE_COUNT_MAX),
-    ):
-        option = getattr(socket, name, None)
-        if option is not None:
-            try:
-                sock.setsockopt(socket.IPPROTO_TCP, option, value)
-            except OSError:
-                # The platform default still applies when these tuning knobs are unavailable.
-                continue
-    if os.name == "nt" and not hasattr(socket, "TCP_KEEPIDLE"):
-        interval_ms = KEEPALIVE_INTERVAL_SECONDS * 1000
-        try:
-            sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, interval_ms, interval_ms))
-        except OSError:
-            pass
-
-
-def _interrupt_socket(sock: Any) -> None:
-    if sock is not None:
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-
-
 class TerminalTransport(Protocol):
     def connect(self, cols: int, rows: int) -> None: ...
     def read(self, maximum: int = 65536) -> str: ...
@@ -104,9 +60,7 @@ class TerminalTransport(Protocol):
     def close(self) -> None: ...
 
 
-class SshInteractiveTransport:
-    SHELL_TIMEOUT_SECONDS = 10
-
+class SshInteractiveTransport(_SshShellTransport):
     def __init__(
         self,
         paths: PathResolver,
@@ -123,17 +77,7 @@ class SshInteractiveTransport:
         self.site_name = site_name
         self.site_id = site_id
         self.managed_device = managed_device
-        self.encoding = target.encoding or "utf-8"
-        self._decoder = codecs.getincrementaldecoder(self.encoding)(errors="replace")
-        self._stack = ExitStack()
-        self._client = None
-        self._channel = None
-        self._relay_channel = None
-        self._last_activity = time.monotonic()
-        self._probe: threading.Thread | None = None
-        self._probe_deadline = 0.0
-        self._interrupted = threading.Event()
-        self._direct_socket: socket.socket | None = None
+        super().__init__(target)
 
     def connect(self, cols: int, rows: int) -> None:
         import paramiko
@@ -204,316 +148,11 @@ class SshInteractiveTransport:
             self.close()
             raise
 
-    def _open_shell(self, client, cols: int, rows: int):
-        timed_out = threading.Event()
-
-        def interrupt_stalled_request() -> None:
-            timed_out.set()
-            self.interrupt()
-
-        timeout = threading.Timer(self.SHELL_TIMEOUT_SECONDS, interrupt_stalled_request)
-        timeout.daemon = True
-        timeout.start()
-        try:
-            channel = client.invoke_shell(term="xterm-256color", width=int(cols), height=int(rows))
-        except Exception as exc:
-            if timed_out.is_set():
-                raise TimeoutError("SSH interactive shell setup timeout") from exc
-            raise
-        finally:
-            timeout.cancel()
-            timeout.join()
-        if timed_out.is_set():
-            raise TimeoutError("SSH interactive shell setup timeout")
-        return channel
-
-    def read(self, maximum: int = 65536) -> str:
-        if self._channel is None:
-            raise RuntimeError("SSH shell is not connected")
-        if not self._channel.recv_ready():
-            if self._channel.closed or not self._channel.active:
-                raise ConnectionError("SSH shell closed")
-            self._check_keepalive()
-            return ""
-        data = self._channel.recv(maximum)
-        if not data:
-            raise ConnectionError("SSH shell closed")
-        self._last_activity = time.monotonic()
-        return self._decoder.decode(data, final=False)
-
-    def _check_keepalive(self) -> None:
-        now = time.monotonic()
-        if self._probe is not None:
-            if self._probe.is_alive():
-                if now >= self._probe_deadline:
-                    raise TimeoutError("SSH keepalive response timeout")
-                return
-            self._probe = None
-            self._last_activity = now
-        if now - self._last_activity < KEEPALIVE_INTERVAL_SECONDS:
-            return
-        transport = self._client.get_transport()
-
-        def probe() -> None:
-            # SSH request success and request failure both prove the peer is responsive.
-            try:
-                transport.global_request("keepalive@openssh.com", wait=True)
-            except (EOFError, OSError):
-                self.interrupt()
-
-        self._probe_deadline = now + KEEPALIVE_INTERVAL_SECONDS * KEEPALIVE_COUNT_MAX
-        self._probe = threading.Thread(target=probe, name="terminal-ssh-keepalive", daemon=True)
-        self._probe.start()
-
-    def write(self, data: str) -> None:
-        if self._channel is None:
-            raise RuntimeError("SSH shell is not connected")
-        self._channel.sendall(str(data).encode(self.encoding, errors="replace"))
-
-    def write_input(self, data: str, *, input_key: str = "") -> None:
-        # SSH keeps the existing PTY byte contract. The remote shell remains
-        # authoritative for line editing and echo, including its configured DEL.
-        self.write(data)
-
-    def resize(self, cols: int, rows: int) -> None:
-        if self._channel is not None:
-            self._channel.resize_pty(width=int(cols), height=int(rows))
-
-    def interrupt(self) -> None:
-        self._interrupted.set()
-        _interrupt_socket(self._direct_socket)
-        _interrupt_socket(self._relay_channel)
-
-    def close(self) -> None:
-        try:
-            if self._channel is not None:
-                self._channel.close()
-            if self._client is not None:
-                self._client.close()
-            if self._relay_channel is not None:
-                self._relay_channel.close()
-            if self._direct_socket is not None:
-                self._direct_socket.close()
-            if self._probe is not None:
-                self._probe.join(timeout=0.5)
-        finally:
-            self._stack.close()
-            self._channel = self._client = self._relay_channel = self._direct_socket = self._probe = None
-
-
-class TelnetInteractiveTransport:
-    IAC, DONT, DO, WONT, WILL, SB, SE = 255, 254, 253, 252, 251, 250, 240
-    IS, SEND, ECHO, SGA, TTYPE, NAWS = 0, 1, 1, 3, 24, 31
-
-    MAX_IAC_BUFFER = 65536
-
-    def __init__(self, paths: PathResolver, target: ConnectionTarget, *, site_id: str) -> None:
+class TelnetInteractiveTransport(_DirectTelnetTransport):
+    def __init__(self, paths: PathResolver | None, target: ConnectionTarget, *, site_id: str) -> None:
+        super().__init__(target)
         self.paths = paths
-        self.target = target
         self.site_id = site_id
-        self.encoding = target.encoding or "utf-8"
-        self._decoder = codecs.getincrementaldecoder(self.encoding)(errors="replace")
-        self._stack = ExitStack()
-        self._socket: Any | None = None
-        self._application_buffer = bytearray()
-        self._iac_buffer = bytearray()
-        self._cols, self._rows = 120, 32
-        self._previous_write_ended_with_cr = False
-        self._auth_check_until = 0.0
-        self._auth_visible = ""
-        self._interrupted = threading.Event()
-
-    def connect(self, cols: int, rows: int) -> None:
-        self._cols, self._rows = int(cols), int(rows)
-        # Telnet is an independent direct transport. Site SSH jump-host policy
-        # applies only to SSH/SFTP and must never wrap the Telnet IAC channel.
-        if self._interrupted.is_set():
-            return
-        sock = socket.create_connection((self.target.host, int(self.target.port)), timeout=4)
-        self._socket = sock
-        try:
-            if self._interrupted.is_set():
-                return
-            _enable_tcp_keepalive(sock)
-            sock.settimeout(0.2)
-            self._login()
-            sock.setblocking(False)
-        except BaseException:
-            self.close()
-            raise
-
-    def _login(self) -> None:
-        deadline = time.monotonic() + 15
-        username_sent = not bool(self.target.username)
-        password_sent = not bool(self.target.password)
-        visible = ""
-        while time.monotonic() < deadline and not (username_sent and password_sent):
-            try:
-                chunk = self._require_socket().recv(4096)
-            except socket.timeout:
-                continue
-            if not chunk:
-                raise ConnectionError("Telnet server closed during login")
-            visible = (visible + self._process_iac(chunk).decode(self.encoding, errors="replace"))[-2048:]
-            if _TELNET_AUTH_FAILURE.search(visible) or (
-                username_sent and re.search(r"(?i)(?:login|username|user\s*name)\s*[:：]\s*$", visible)
-            ):
-                raise TerminalAuthenticationError("Telnet authentication rejected")
-            if not username_sent and re.search(r"(?i)(login|username|user\s*name)\s*[:：]\s*$", visible):
-                self._send_bytes((self.target.username + "\r\n").encode(self.encoding, errors="replace"))
-                username_sent, visible = True, ""
-            elif not password_sent and re.search(r"(?i)password\s*[:：]\s*$", visible):
-                # Password-only Comware console access never prompts for a username.
-                username_sent = True
-                self._send_bytes((self.target.password + "\r\n").encode(self.encoding, errors="replace"))
-                password_sent, visible = True, ""
-                self._auth_check_until = time.monotonic() + 15
-        if not (username_sent and password_sent):
-            raise TimeoutError("Telnet login prompt timeout")
-        if self._auth_check_until:
-            self._read_login_reply()
-        if visible:
-            self._application_buffer.extend(visible.encode(self.encoding, errors="replace"))
-
-    def _read_login_reply(self) -> None:
-        # Give explicit rejections and repeated prompts a chance to arrive before
-        # enabling terminal input. Some servers stay silent after a valid login.
-        deadline = time.monotonic() + 1
-        while self._auth_check_until and time.monotonic() < deadline:
-            try:
-                chunk = self._require_socket().recv(4096)
-            except socket.timeout:
-                continue
-            if not chunk:
-                raise TerminalAuthenticationError("Telnet authentication could not be confirmed before EOF")
-            data = self._process_iac(chunk)
-            self._check_auth_output(self._decoder.decode(data, final=False))
-            self._application_buffer.extend(data)
-        self._decoder.reset()
-
-    def read(self, maximum: int = 65536) -> str:
-        if self._application_buffer:
-            data = bytes(self._application_buffer[:maximum])
-            del self._application_buffer[:maximum]
-            return self._decoder.decode(data, final=False)
-        try:
-            chunk = self._require_socket().recv(maximum)
-        except BlockingIOError:
-            return ""
-        if not chunk:
-            raise ConnectionError("Telnet connection closed")
-        output = self._decoder.decode(self._process_iac(chunk), final=False)
-        self._check_auth_output(output)
-        return output
-
-    def _check_auth_output(self, output: str) -> None:
-        if time.monotonic() < self._auth_check_until:
-            self._auth_visible = (self._auth_visible + output)[-2048:]
-            if _TELNET_AUTH_FAILURE.search(self._auth_visible) or _TELNET_AUTH_PROMPT.search(self._auth_visible):
-                raise TerminalAuthenticationError("Telnet authentication rejected")
-            if _TELNET_SHELL_PROMPT.search(self._auth_visible):
-                self._auth_check_until = 0
-                self._auth_visible = ""
-
-    def write(self, data: str) -> None:
-        self.write_input(data)
-
-    def write_input(self, data: str, *, input_key: str = "") -> None:
-        if not data:
-            return
-        # xterm sends DEL for the physical Backspace key. H3C Comware Telnet
-        # line editors accept BS consistently across V5/V7/V9, so both the
-        # browser's semantic Backspace and raw DEL are normalized at this
-        # protocol boundary. SSH is deliberately not passed through here.
-        data = str(data).replace("\x7f", "\x08")
-        # xterm emits CR for Enter. Encode each logical newline once for Telnet,
-        # including a CRLF pair split across consecutive input messages.
-        previous_cr = self._previous_write_ended_with_cr
-        self._previous_write_ended_with_cr = data.endswith("\r")
-        if previous_cr and data.startswith("\n"):
-            data = data[1:]
-        data = re.sub(r"\r\n|\r|\n", "\r\n", data)
-        self._send_bytes(data.encode(self.encoding, errors="replace").replace(b"\xff", b"\xff\xff"))
-
-    def resize(self, cols: int, rows: int) -> None:
-        self._cols, self._rows = int(cols), int(rows)
-        payload = struct.pack("!HH", self._cols, self._rows).replace(b"\xff", b"\xff\xff")
-        self._send_bytes(bytes((self.IAC, self.SB, self.NAWS)) + payload + bytes((self.IAC, self.SE)))
-
-    def interrupt(self) -> None:
-        self._interrupted.set()
-        _interrupt_socket(self._socket)
-
-    def close(self) -> None:
-        try:
-            if self._socket is not None:
-                try:
-                    self._socket.shutdown(socket.SHUT_RDWR)
-                except (OSError, TypeError):
-                    pass
-                self._socket.close()
-        finally:
-            self._socket = None
-            self._iac_buffer.clear()
-            self._stack.close()
-
-    def _process_iac(self, data: bytes) -> bytes:
-        pending = bytes(self._iac_buffer) + data
-        self._iac_buffer.clear()
-        output = bytearray()
-        index = 0
-        while index < len(pending):
-            if pending[index] != self.IAC:
-                output.append(pending[index])
-                index += 1
-                continue
-            if index + 1 >= len(pending):
-                self._iac_buffer.extend(pending[index:])
-                break
-            command = pending[index + 1]
-            if command == self.IAC:
-                output.append(self.IAC)
-                index += 2
-            elif command in {self.DO, self.DONT, self.WILL, self.WONT}:
-                if index + 2 >= len(pending):
-                    self._iac_buffer.extend(pending[index:])
-                    break
-                self._negotiate(command, pending[index + 2])
-                index += 3
-            elif command == self.SB:
-                end = pending.find(bytes((self.IAC, self.SE)), index + 2)
-                if end < 0:
-                    self._iac_buffer.extend(pending[index:])
-                    if len(self._iac_buffer) > self.MAX_IAC_BUFFER:
-                        raise ConnectionError("Telnet IAC subnegotiation exceeds limit")
-                    break
-                self._subnegotiate(pending[index + 2 : end])
-                index = end + 2
-            else:
-                index += 2
-        return bytes(output)
-
-    def _negotiate(self, command: int, option: int) -> None:
-        if command == self.DO:
-            response = self.WILL if option in {self.TTYPE, self.NAWS, self.SGA} else self.WONT
-            self._send_bytes(bytes((self.IAC, response, option)))
-            if option == self.NAWS and response == self.WILL:
-                self.resize(self._cols, self._rows)
-        elif command == self.WILL:
-            response = self.DO if option in {self.ECHO, self.SGA} else self.DONT
-            self._send_bytes(bytes((self.IAC, response, option)))
-
-    def _subnegotiate(self, payload: bytes) -> None:
-        if payload[:2] == bytes((self.TTYPE, self.SEND)):
-            self._send_bytes(bytes((self.IAC, self.SB, self.TTYPE, self.IS)) + b"xterm-256color" + bytes((self.IAC, self.SE)))
-
-    def _send_bytes(self, data: bytes) -> None:
-        self._require_socket().sendall(data)
-
-    def _require_socket(self) -> socket.socket:
-        if self._socket is None:
-            raise RuntimeError("Telnet transport is not connected")
-        return self._socket
 
 
 class SerialInteractiveTransport:

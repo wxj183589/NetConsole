@@ -1,0 +1,52 @@
+{
+  "baseline_git": "0867512f14f8eb7347099e0683b893c3036e5f0d",
+  "scope": "warm Linux in-process desktop-session middleware, product GET route and product site service; no sockets, devices or frontend",
+  "before": {
+    "sites": 9,
+    "samples": 100,
+    "body_sha256": "787fa460ae57501df719441eba661e9d1477ec5bf2948dcc890bcb3e656b132f",
+    "response_bytes": 691,
+    "registry_sha256": "98be2ce4c415bc7b8f89db24d7a8e0afb91ce73d850adffe19e0dffe9bb15c41",
+    "opens_per_request": {
+      "registry_opens": 4,
+      "site_meta_opens": 27,
+      "sqlite_connections": 0
+    },
+    "wall_ms": {
+      "p50": 3.979,
+      "p95": 15.033,
+      "p99": 21.007
+    },
+    "cpu_ms": {
+      "p50": 3.86,
+      "p95": 11.984,
+      "p99": 21.2
+    },
+    "mean_cpu_ms": 4.987,
+    "process_peak_rss_kib_linux": 206700
+  },
+  "after": {
+    "sites": 9,
+    "samples": 100,
+    "body_sha256": "787fa460ae57501df719441eba661e9d1477ec5bf2948dcc890bcb3e656b132f",
+    "response_bytes": 691,
+    "registry_sha256": "98be2ce4c415bc7b8f89db24d7a8e0afb91ce73d850adffe19e0dffe9bb15c41",
+    "opens_per_request": {
+      "registry_opens": 2,
+      "site_meta_opens": 18,
+      "sqlite_connections": 0
+    },
+    "wall_ms": {
+      "p50": 3.861,
+      "p95": 6.328,
+      "p99": 7.703
+    },
+    "cpu_ms": {
+      "p50": 3.731,
+      "p95": 5.359,
+      "p99": 6.272
+    },
+    "mean_cpu_ms": 3.904,
+    "process_peak_rss_kib_linux": 206628
+  }
+}

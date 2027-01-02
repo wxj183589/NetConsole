@@ -13,12 +13,13 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import BoundedSemaphore
 from time import monotonic
 from typing import Any, Iterator
 
+from netconsole.services.ground_unattended.errors import GroundHistoryQueryError
 
 HISTORY_DATA_TYPES = (
     "run", "train", "heartbeat", "quick_ping", "syslog_raw", "syslog_parsed",
@@ -26,12 +27,6 @@ HISTORY_DATA_TYPES = (
 )
 _INTERACTIVE_READ_SLOTS = BoundedSemaphore(2)
 _INTERACTIVE_READ_TIMEOUT_SECONDS = 5
-
-
-class GroundHistoryQueryError(ValueError):
-    def __init__(self, code: str, message: str, *, status_code: int = 400) -> None:
-        super().__init__(message)
-        self.code, self.message, self.status_code = code, message, status_code
 
 
 @dataclass(frozen=True)
@@ -133,7 +128,7 @@ class GroundHistoryQueryService:
             _INTERACTIVE_READ_SLOTS.release()
 
     @staticmethod
-    def _validate(filters: dict[str, Any]) -> None:
+    def _validate(filters: dict[str, Any]) -> dict[str, Any]:
         if filters["data_type"] and filters["data_type"] not in HISTORY_DATA_TYPES:
             raise GroundHistoryQueryError("GROUND_HISTORY_TYPE_INVALID", "历史数据类型无效")
         if filters["mr_role"] and filters["mr_role"] not in {"CT", "CW"}:
@@ -141,6 +136,7 @@ class GroundHistoryQueryService:
         if filters["sort_order"] not in {"asc", "desc"}:
             raise GroundHistoryQueryError("GROUND_HISTORY_SORT_INVALID", "历史排序必须为 asc 或 desc")
         times = []
+        sql_filters = filters.copy()
         for name in ("start_at", "end_at"):
             value = filters[name]
             if not value:
@@ -150,11 +146,16 @@ class GroundHistoryQueryService:
                 stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
                 if stamp.tzinfo is None:
                     raise ValueError("timezone required")
-                times.append(stamp)
-            except (ValueError, TypeError) as exc:
+                utc_stamp = stamp.astimezone(UTC)
+                times.append(utc_stamp)
+                # SQLite does not accept every ISO spelling accepted by Python.
+                # Keep the original inputs for cursor binding, not SQL bounds.
+                sql_filters[name] = utc_stamp.isoformat()
+            except (ValueError, TypeError, OverflowError) as exc:
                 raise GroundHistoryQueryError("GROUND_HISTORY_TIME_INVALID", "历史时间范围必须包含时区") from exc
         if all(times) and times[0] > times[1]:
             raise GroundHistoryQueryError("GROUND_HISTORY_TIME_RANGE_INVALID", "历史开始时间不能晚于结束时间")
+        return sql_filters
 
     @staticmethod
     def validate_filters(
@@ -322,9 +323,36 @@ class GroundHistoryQueryService:
                     details[key[:-5]] = value
             else:
                 details[key] = value
+        event_at = str(row["ts"] or "")
+        event_details = details.get("details") if isinstance(details.get("details"), dict) else {}
+
+        def detail_value(*keys: str) -> Any:
+            for key in keys:
+                if details.get(key) not in (None, ""):
+                    return details[key]
+                if event_details.get(key) not in (None, ""):
+                    return event_details[key]
+            return ""
+
+        received_at = str(
+            detail_value("received_at", "receive_time", "received_utc")
+        )
+        device_time = str(detail_value("device_time", "device_time_with_offset"))
+        raw_file_id = str(detail_value("raw_file_id", "file_id"))
+        raw_line_number = detail_value("raw_line_number", "line_number")
+        raw_ref = (
+            f"{raw_file_id}#line={raw_line_number}"
+            if raw_file_id and raw_line_number is not None
+            else raw_file_id
+        )
         return {
             "record_id": f"{row['source_table']}:{row['source_identity']}",
             **{key: str(row[key] or "") for key in ("data_type", "ts", "run_id", "train_id", "mr_id", "mr_role", "status", "summary", "event_type")},
+            "event_at": event_at,
+            "time_semantic": "receive_time" if received_at and received_at != event_at else "event_time",
+            "device_time": device_time,
+            "received_at": received_at,
+            "raw_ref": raw_ref,
             "details": details,
         }
 
@@ -514,7 +542,7 @@ class GroundHistoryQueryService:
         page: int = 1, page_size: int = 100, cursor: str = "", include_total: bool = True,
     ) -> dict[str, Any]:
         filters = {name: value for name, value in locals().items() if name not in {"self", "page", "page_size", "cursor", "include_total"}}
-        self._validate(filters)
+        sql_filters = self._validate(filters)
         page, page_size = max(1, int(page)), max(1, min(500, int(page_size)))
         anchor = self._decode_cursor(cursor, filters=filters, page_size=page_size) if cursor else None
         result: dict[str, Any] = {"items": [], "total": 0, "page": page, "page_size": page_size, "sources": {name: "UNAVAILABLE" for name in HISTORY_DATA_TYPES}, "has_more": False, "next_cursor": ""}
@@ -522,7 +550,7 @@ class GroundHistoryQueryService:
         with self._interactive_snapshot() as conn:
             if conn is None:
                 return result
-            queries, counts, result["sources"] = self._plan(conn, filters, keys_only=True)
+            queries, counts, result["sources"] = self._plan(conn, sql_filters, keys_only=True)
             if include_total and counts:
                 count_parts = [
                     query.replace("SELECT COUNT(*)", "SELECT COUNT(*) AS item_count", 1)
@@ -537,23 +565,25 @@ class GroundHistoryQueryService:
                     + ")",
                     count_params,
                 ).fetchone()[0])
-            history_indexes = {
-                str(row[0])
-                for row in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='index'"
-                )
-            }
-            indexed_sources_ready = bool(queries) and not run_id
-            for source_sql, _source_params in queries:
-                source_table = next(
-                    table for table in _SOURCE_BY_TABLE
-                    if f"'{table}' AS source_table" in source_sql
-                )
-                source = _SOURCE_BY_TABLE[source_table]
-                if f"idx_ground_history_{source.table}_time_desc" not in history_indexes:
-                    indexed_sources_ready = False
-                    break
-            if indexed_sources_ready and not run_id and (cursor or page == 1):
+            indexed_sources_ready = False
+            if queries and not run_id and (cursor or page == 1):
+                indexed_sources_ready = True
+                history_indexes = {
+                    str(row[0])
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='index'"
+                    )
+                }
+                for source_sql, _source_params in queries:
+                    source_table = next(
+                        table for table in _SOURCE_BY_TABLE
+                        if f"'{table}' AS source_table" in source_sql
+                    )
+                    source = _SOURCE_BY_TABLE[source_table]
+                    if f"idx_ground_history_{source.table}_time_desc" not in history_indexes:
+                        indexed_sources_ready = False
+                        break
+            if indexed_sources_ready:
                 candidate_rows = self._indexed_source_page(
                     conn,
                     queries,
@@ -633,11 +663,11 @@ class GroundHistoryQueryService:
     ) -> Iterator[dict[str, Any]]:
         """Export every matching indexed row in one read snapshot, without page caps."""
         filters = {name: value for name, value in locals().items() if name != "self"}
-        self._validate(filters)
+        sql_filters = self._validate(filters)
         with self._read_snapshot() as conn:
             if conn is None:
                 return
-            queries, _counts, _sources = self._plan(conn, filters)
+            queries, _counts, _sources = self._plan(conn, sql_filters)
             if not queries:
                 return
             sql = " UNION ALL ".join(query for query, _values in queries)

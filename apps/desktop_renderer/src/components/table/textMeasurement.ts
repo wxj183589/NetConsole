@@ -1,3 +1,4 @@
+const MAX_WIDTH_CACHE_ENTRIES = 512
 const widthCache = new Map<string, number>()
 let canvasContext: CanvasRenderingContext2D | null | undefined
 
@@ -35,7 +36,11 @@ export function measureTextWidth(text: unknown, font = '14px "Microsoft YaHei UI
   const normalized = String(text ?? '')
   const key = `${font}\u0000${normalized}`
   const cached = widthCache.get(key)
-  if (cached != null) return cached
+  if (cached != null) {
+    widthCache.delete(key)
+    widthCache.set(key, cached)
+    return cached
+  }
 
   let width = 0
   const context = resolveCanvasContext()
@@ -49,7 +54,13 @@ export function measureTextWidth(text: unknown, font = '14px "Microsoft YaHei UI
     width = estimateGlyphWidth(normalized, fontSize)
   }
   const rounded = Math.ceil(width)
+  widthCache.delete(key)
   widthCache.set(key, rounded)
+  while (widthCache.size > MAX_WIDTH_CACHE_ENTRIES) {
+    const oldest = widthCache.keys().next().value
+    if (oldest === undefined) break
+    widthCache.delete(oldest)
+  }
   return rounded
 }
 

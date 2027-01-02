@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable
 
+from netconsole.adapters.h3c.trackside_command_profile import (
+    H3C_PROFILE_ID,
+    H3C_TRACKSIDE_COMMAND_PROFILE,
+)
+from netconsole.core.command_observation import CommandObservation, CommandSink
 from netconsole.models.device import Device
 from netconsole.models.trackside_switch import (
     CommandCapabilityState,
@@ -47,7 +53,6 @@ from netconsole.services.netmiko_connection import (
 TRACKSIDE_COMMAND_CONTEXT = "trackside_switch_collect"
 SWITCH_VENDOR_SAMPLE_CONTEXT = "switch_vendor_sample_collect"
 ZTE_PROFILE_ID = "zte_zxr10_5960x_es_v2"
-H3C_PROFILE_ID = "h3c_comware_trackside_v1"
 _SAFE_INTERFACE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9./:_-]{0,79}$")
 _PROMPT_RE = re.compile(
     r"(?m)^\s*(?P<prompt>[A-Za-z0-9_.:/-]{1,128}"
@@ -63,6 +68,31 @@ _SAMPLE_OUTPUT_FILES = {
     "lldp_global": "lldp-global.txt",
     "lldp_interface": "lldp-interface.txt",
 }
+
+
+def _project_zte_lldp_snapshot(
+    brief_parse: ZteParseResult[list[dict[str, object | None]]] | None,
+    entry_parse: ZteParseResult[list[dict[str, object | None]]] | None,
+) -> list[dict[str, object | None]] | None:
+    """Accept LLDP zero only when both independent views agree."""
+    if brief_parse is not None and brief_parse.status == "OK":
+        if entry_parse is not None and entry_parse.status == "OK":
+            return merge_lldp_neighbors(brief_parse.value, entry_parse.value)
+        if brief_parse.value:
+            return merge_lldp_neighbors(brief_parse.value, [])
+        if entry_parse is not None and entry_parse.status == "NO_NEIGHBOR":
+            return []
+        return None
+    if entry_parse is not None and entry_parse.status == "OK":
+        return entry_parse.value
+    if (
+        brief_parse is not None
+        and entry_parse is not None
+        and brief_parse.status == "NO_NEIGHBOR"
+        and entry_parse.status == "NO_NEIGHBOR"
+    ):
+        return []
+    return None
 
 ZTE_TRACKSIDE_COMMAND_PROFILE = TracksideCommandProfile(
     profile_id=ZTE_PROFILE_ID,
@@ -83,19 +113,6 @@ ZTE_TRACKSIDE_COMMAND_PROFILE = TracksideCommandProfile(
         "show lldp neighbor brief",
         "show lldp entry",
     ),
-)
-
-H3C_TRACKSIDE_COMMAND_PROFILE = TracksideCommandProfile(
-    profile_id=H3C_PROFILE_ID,
-    vendor="H3C",
-    platform="Comware",
-    product_family="*",
-    reference_version="",
-    device_version=("display version",),
-    interface_brief=("display interface brief",),
-    interface_detail=("display interface <interface>",),
-    optical_brief=("display transceiver diagnosis interface",),
-    lldp_global_candidates=("display lldp neighbor-information list",),
 )
 
 
@@ -398,6 +415,7 @@ class TracksideSwitchAdapter(ABC):
         cancel_check: Callable[[], bool] | None,
         *,
         command_context: str = TRACKSIDE_COMMAND_CONTEXT,
+        retain_completed_on_cancel: bool = False,
     ) -> PagedCommandResult:
         command_guard.validate_command_list((command,), command_context)
         return safe_send_command_with_paging(
@@ -409,6 +427,7 @@ class TracksideSwitchAdapter(ABC):
             idle_timeout=10,
             encoding=self.encoding,
             cancel_check=cancel_check,
+            **({"retain_completed_on_cancel": True} if retain_completed_on_cancel else {}),
         )
 
     def _sampling_commands_by_selector(
@@ -490,6 +509,18 @@ class TracksideSwitchAdapter(ABC):
         )
 
 
+def _explicit_h3c_lldp_zero(raw: str) -> bool:
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if len(lines) == 3:
+        boundary = re.fullmatch(r"(<[^<>\s]+>)\s*display lldp neighbor-information list", lines[0], re.I)
+        if boundary is None or lines[2] != boundary[1]:
+            return False
+        lines = lines[1:2]
+    return len(lines) == 1 and re.fullmatch(
+        r"total(?: number of)?(?: LLDP)? neighbors?\s*[:=]\s*0", lines[0], re.I
+    ) is not None
+
+
 class H3CTracksideSwitchAdapter(TracksideSwitchAdapter):
     vendor = "H3C"
     platform_family = "Comware"
@@ -508,6 +539,7 @@ class H3CTracksideSwitchAdapter(TracksideSwitchAdapter):
         artifact_dir: Path | None = None,
         cancel_check: Callable[[], bool] | None = None,
         optical_fast_only: bool = False,
+        response_sink: CommandSink | None = None,
     ) -> TracksideSwitchCollection:
         result = TracksideSwitchCollection(
             self.vendor, self.profile_id, self.capabilities
@@ -518,17 +550,61 @@ class H3CTracksideSwitchAdapter(TracksideSwitchAdapter):
             "optical": "display transceiver diagnosis interface",
             "lldp": "display lldp neighbor-information list",
         }
-        for selector, command in commands.items():
-            command_result = self._execute(connection, command, cancel_check)
+        optical_received_at = ""
+        for ordinal, (selector, command) in enumerate(commands.items(), 1):
+            if response_sink is None:
+                command_result = self._execute(connection, command, cancel_check)
+            else:
+                if cancel_check and cancel_check():
+                    raise CommandCancelled("设备命令已取消")
+                try:
+                    command_result = self._execute(
+                        connection, command, cancel_check, retain_completed_on_cancel=True,
+                    )
+                except Exception as exc:
+                    # Exception messages can contain credentials; record only classification.
+                    response_sink(CommandObservation(
+                        ordinal, selector, command, datetime.now(timezone.utc).isoformat(),
+                        None, None, type(exc).__name__,
+                    ))
+                    raise
+            observed_at = datetime.now(timezone.utc).isoformat()
+            if response_sink is not None:
+                # No cancellation, parser, or next command between reception and acknowledgement.
+                response_sink(CommandObservation(
+                    ordinal, selector, command, observed_at,
+                    command_result.raw_output, command_result.page_count, None,
+                ))
+                if cancel_check and cancel_check():
+                    raise CommandCancelled("设备命令已取消")
+            if selector == "optical":
+                optical_received_at = observed_at
             result.raw_outputs[selector] = command_result.raw_output
             result.command_pages[selector] = command_result.page_count
         result.interfaces = parse_h3c_interfaces(result.raw_outputs["interfaces"])
-        result.optical_modules = parse_transceiver_diagnosis(
-            result.raw_outputs["optical"]
+        result.optical_modules = [
+            {**row, "collected_at": optical_received_at}
+            for row in parse_transceiver_diagnosis(result.raw_outputs["optical"])
+        ]
+        lldp_raw = result.raw_outputs["lldp"]
+        result.lldp_neighbors = parse_lldp_neighbors(lldp_raw)
+        # Only the full command above can establish a trustworthy absence.
+        # A blank/parser-empty, truncated, or contradictory reply is not zero.
+        explicit_zero = (
+            result.command_pages["lldp"] <= 1
+            and not result.lldp_neighbors
+            and _explicit_h3c_lldp_zero(lldp_raw)
         )
-        result.lldp_neighbors = parse_lldp_neighbors(result.raw_outputs["lldp"])
-        result.lldp_status = "OK" if result.lldp_neighbors else "NO_NEIGHBOR"
+        result.lldp_status = (
+            "OK" if result.lldp_neighbors else
+            "CONFIRMED_ZERO" if explicit_zero and (response_sink is not None or artifact_dir is not None) else
+            "UNCONFIRMED_EMPTY"
+        )
         self._write_artifacts(artifact_dir, result, commands)
+        if result.lldp_status == "CONFIRMED_ZERO" and response_sink is None:
+            assert artifact_dir is not None
+            with (artifact_dir / _artifact_file_name("lldp")).open("r+b") as raw_file:
+                os.fsync(raw_file.fileno())
         return result
 
     def describe_capabilities(self) -> TracksideAdapterDescription:
@@ -838,23 +914,7 @@ class ZteZxr10TracksideSwitchAdapter(TracksideSwitchAdapter):
             except Exception:
                 result.warnings.append(f"{selector} 只读采集失败")
 
-        lldp_snapshot: list[dict[str, object | None]] | None = None
-        if brief_parse is not None and brief_parse.status == "OK":
-            lldp_snapshot = merge_lldp_neighbors(
-                brief_parse.value,
-                (
-                    entry_parse.value
-                    if entry_parse is not None and entry_parse.status == "OK"
-                    else []
-                ),
-            )
-        elif entry_parse is not None and entry_parse.status == "OK":
-            lldp_snapshot = entry_parse.value
-        elif any(
-            parsed is not None and parsed.status == "NO_NEIGHBOR"
-            for parsed in (brief_parse, entry_parse)
-        ):
-            lldp_snapshot = []
+        lldp_snapshot = _project_zte_lldp_snapshot(brief_parse, entry_parse)
         result.lldp_neighbors = lldp_snapshot or []
         _annotate_raw_output_refs(result.lldp_neighbors, "lldp-entry.txt")
         result.lldp_status = (

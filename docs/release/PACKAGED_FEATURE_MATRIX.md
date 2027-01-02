@@ -1,5 +1,7 @@
 # 正式 Electron 包功能矩阵
 
+> 归档。以下为旧版交付记录，当前构建见 [V2 指南](BUILD_AND_RELEASE.md)。
+
 > 当前交付说明：正式 Electron 输出统一为 Full Installer 与 Full Portable，包内基线为 `full/full`。文中若出现 Customer，是历史版本或兼容审计事实，不是当前构建目标、运行时入口或功能矩阵 API。
 
 本矩阵用于 v1.5.6 跨电脑交付门禁。`release included=是` 表示功能代码、页面和 API 属于正式构建契约，不代表已经完成真实 Windows/真实设备人工验收。自动测试不能替代 NSIS 安装、跨电脑导入或现场 SSH。本文保持 v1.5.6 版本隔离和原始人工验收状态；当前 v1.5.8 及主线能力状态见[真实设备能力矩阵](../development/REAL_DEVICE_CAPABILITY_MATRIX_20260920.md)和 [CHANGELOG](../CHANGELOG.md)，不得把其他版本制品的验收结果回填到本表。入口实现与五类验收证据的交叉视图见[迁移矩阵事实维度验收矩阵](../archive/migrations/qt-to-electron/MIGRATION_MATRIX.md#事实维度验收矩阵)。

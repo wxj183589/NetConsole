@@ -313,7 +313,7 @@ def test_app_dir_requires_final_artifact_evidence(
     app_dir = tmp_path / "dist" / "Demo"
     app_dir.mkdir(parents=True)
     monkeypatch.setattr(
-        inventory, "_read_final_archive_names", lambda _path: (set(), set())
+        inventory, "read_final_archive_names", lambda _path: (set(), set())
     )
 
     with pytest.raises(
@@ -347,7 +347,7 @@ def test_app_dir_accepts_pyz_module_evidence(
     app_dir.mkdir(parents=True)
     monkeypatch.setattr(
         inventory,
-        "_read_final_archive_names",
+        "read_final_archive_names",
         lambda _path: ({"PYZ.pyz"}, {"demo.module"}),
     )
 
@@ -426,3 +426,30 @@ def test_approval_rejects_platform_drift_and_unsorted_self_approval(tmp_path: Pa
             platform="linux-x64",
             python_version="3.13",
         )
+
+
+def test_approval_applies_only_explicit_v2_distribution_exclusions(tmp_path: Path):
+    path = tmp_path / "approved.json"
+    payload = {
+        "schema": inventory.APPROVAL_SCHEMA_ID,
+        "platform": "windows-x64",
+        "python_version": "3.13",
+        "distributions": [
+            {"name": "demo", "version": "1.0"},
+            {"name": "pyftpdlib", "version": "2.2.0"},
+        ],
+        "v2_product_excluded_distributions": ["pyftpdlib"],
+    }
+    platform = {"platform": "windows-x64", "python_version": "3.13"}
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    assert inventory.load_approved_distributions(path, **platform) == {
+        "demo": "1.0", "pyftpdlib": "2.2.0",
+    }
+    assert inventory.load_approved_distributions(
+        path, profile="v2-product", required=["pyftpdlib"], **platform,
+    ) == {"demo": "1.0"}
+
+    payload["v2_product_excluded_distributions"] = ["unapproved"]
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(inventory.ArtifactInventoryError, match="V2 exclusions"):
+        inventory.load_approved_distributions(path, profile="v2-product", **platform)

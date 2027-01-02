@@ -905,11 +905,8 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
   </section>
 </template>
 
+<style scoped src="./infrastructureWorkspace.css"></style>
 <style scoped>
-.infrastructure-workbench { container-type: inline-size; display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; gap: 8px; }
-.workbench-header { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-height: 42px; }
-.site-title { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1 1 180px; }
-.site-title strong { flex: none; }
 .selected-node { overflow-wrap: anywhere; }
 .preflight-summary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 18px; margin: 0 0 12px; }
 .preflight-summary div { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 8px; }
@@ -924,8 +921,6 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
 .dependency-actions { display: flex; gap: 4px; }
 .reassign-form { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--nc-border); }
 
-.site-title span, .site-counts dt, .empty-state, .tree-empty { color: var(--nc-text-secondary); font-size: 12px; }
-.site-title strong { font-size: 16px; }
 .site-counts { display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 0; }
 .site-counts > div { display: flex; align-items: baseline; gap: 5px; white-space: nowrap; }
 .site-counts dd { margin: 0; font-weight: 650; }
@@ -935,10 +930,6 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
 .compact-switch button { padding: 5px 10px; color: inherit; background: transparent; border: 1px solid var(--nc-border); border-radius: 5px; cursor: pointer; }
 .compact-switch button:disabled { color: var(--nc-text-secondary); cursor: default; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.workbench-columns { --organization-width: clamp(280px, 16cqw, 356px); position: relative; display: grid; flex: 1; grid-template-columns: var(--organization-width) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); min-width: 0; min-height: 0; gap: var(--nc-space-2); overflow: hidden; }
-.workbench-columns.navigation-collapsed { --organization-width: 44px; }
-.organization, .organization-main { background: var(--nc-bg-panel); border: 1px solid var(--nc-border); border-radius: 8px; }
-.navigation-heading, .list-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .workbench-column.organization { display: flex; flex-direction: column; overflow: hidden; }
 .navigation-heading { flex: none; margin: 8px 0 2px; }
 .navigation-actions { display: flex; align-items: center; gap: 6px; }
@@ -951,34 +942,12 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
 .navigation-tabs { display: grid; grid-template-columns: 1fr 1fr; margin: -12px -12px 10px; border-bottom: 1px solid var(--nc-border); }
 .navigation-tabs button { padding: 11px 8px; color: var(--nc-text-secondary); background: transparent; border: 0; border-bottom: 2px solid transparent; cursor: pointer; }
 .navigation-tabs button.active { color: var(--el-color-primary); border-bottom-color: var(--el-color-primary); }
-.organization-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; gap: var(--nc-space-2); padding: var(--nc-space-3); }
-.organization-table { flex: 1; min-height: 0; }
 .organization-context { min-width: 0; border: 1px solid var(--nc-border); border-radius: 8px; box-shadow: var(--nc-shadow-sidebar); }
-.node-breadcrumb { display: flex; flex: none; align-items: center; gap: 8px; min-height: 24px; color: var(--nc-text-secondary); font-size: 12px; }
-.node-breadcrumb b { color: var(--nc-border-strong); font-weight: 400; }
-.node-breadcrumb strong { color: var(--nc-text-primary); }
-.node-tabs { display: flex; flex: none; gap: 24px; min-height: 38px; padding: 0 4px; border-bottom: 1px solid var(--nc-border); }
-.node-tabs button { position: relative; padding: 0 2px 10px; color: var(--nc-text-secondary); background: transparent; border: 0; cursor: pointer; }
-.node-tabs button[aria-pressed="true"] { color: var(--el-color-primary); background: transparent; }
-.node-tabs button[aria-pressed="true"]::after { position: absolute; right: 0; bottom: -1px; left: 0; height: 2px; background: var(--el-color-primary); content: ''; }
-.tab-workspace { min-width: 0; min-height: 0; flex: 1; }
-.devices-workspace { display: flex; flex-direction: column; gap: var(--nc-space-2); }
-.detail-workspace { padding: 8px 4px 4px; overflow: auto; }
 .overview-cards { display: grid; grid-template-columns: repeat(4, minmax(110px, 1fr)); gap: var(--nc-space-2); }
 .overview-cards button { display: grid; min-height: 72px; gap: 3px; padding: 12px 16px; text-align: start; background: var(--nc-bg-page); border: 1px solid var(--nc-border); border-radius: 7px; color: var(--nc-text-primary); cursor: default; }
 .overview-cards button:hover { border-color: var(--nc-primary); }
 .overview-cards span { color: var(--nc-text-secondary); }
 .overview-cards strong { font-size: var(--nc-font-size-title); }
-.list-toolbar { justify-content: flex-start; }
-.device-search { min-width: 230px; flex: 1 1 260px; }
-.device-search input { width: 100%; min-height: 32px; padding: 0 10px; color: var(--nc-text-primary); background: var(--nc-bg-page); border: 1px solid var(--nc-border); border-radius: 6px; }
-.tab-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
-.tab-heading h3, .tab-heading p { margin: 0; }
-.tab-heading p { margin-top: 5px; color: var(--nc-text-secondary); font-size: 12px; }
-.node-info-grid { display: grid; grid-template-columns: repeat(2, minmax(220px, 1fr)); gap: 1px; overflow: hidden; margin: 0 0 18px; background: var(--nc-border); border: 1px solid var(--nc-border); border-radius: 8px; }
-.node-info-grid div { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 12px; min-height: 46px; padding: 12px 14px; background: var(--nc-bg-panel); }
-.node-info-grid dt { color: var(--nc-text-secondary); }
-.node-info-grid dd { margin: 0; overflow-wrap: anywhere; }
 .engineering-summary { display: grid; grid-template-columns: repeat(3, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
 .engineering-summary article { display: grid; gap: 7px; padding: 14px 16px; background: var(--nc-bg-page); border: 1px solid var(--nc-border); border-radius: 7px; }
 .engineering-summary span, .engineering-device-list span { color: var(--nc-text-secondary); font-size: 12px; }
@@ -994,7 +963,6 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
 .history-timeline p { margin: 5px 0; color: var(--nc-text-secondary); }
 .history-timeline time { color: var(--nc-text-secondary); font-size: 12px; }
 .name-history-block { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--nc-border); }
-.density-comfortable :deep(.el-table__cell) { padding-block: 10px; }
 .workbench-column { min-width: 0; min-height: 0; padding: 12px; overflow: auto; overscroll-behavior: contain; }
 .workbench-column + .workbench-column { border-left: 1px solid var(--nc-border); }
 .organization details { margin: 6px 0 10px; }
@@ -1029,7 +997,6 @@ button[aria-pressed="true"] { color: var(--el-color-primary); }
 .device-content :deep(.device-detail-panel) { min-height: 0; flex: 1; height: auto; }
 .device-content :deep(.detail-heading > div > p) { display: none; }
 .device-content > .relationship-editor { flex: 0 1 auto; overflow: auto; }
-.kind-filter { width: 132px; }
 .section-heading { flex: 1 1 100%; }
 .node-content { flex: none; }
 .device-content { min-height: 420px; }

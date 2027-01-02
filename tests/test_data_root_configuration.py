@@ -706,3 +706,22 @@ def test_installer_entrypoint_import_has_no_configured_data_root_side_effect() -
     )
 
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("extra", ["other-lock", "runtime-data", "wrong-marker"])
+def test_clean_install_rejects_runtime_contents_beyond_retry_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: str,
+) -> None:
+    _allow_non_production_test_root(monkeypatch, tmp_path)
+    target = tmp_path / "retry-with-unknown-data"
+    lock = target / "runtime" / "locks" / "site-pointer.lock"
+    lock.parent.mkdir(parents=True)
+    lock.write_bytes(b"9" if extra == "wrong-marker" else b"0")
+    if extra == "other-lock":
+        (lock.parent / "other.lock").write_bytes(b"0")
+    elif extra == "runtime-data":
+        (target / "runtime" / "devices.db").write_bytes(b"keep")
+    before = {path.relative_to(target): path.read_bytes() for path in target.rglob("*") if path.is_file()}
+    with pytest.raises(DataRootConfigurationError, match="清洁安装目标包含"):
+        prepare_installation_data_root(target, clean_install=True)
+    assert {path.relative_to(target): path.read_bytes() for path in target.rglob("*") if path.is_file()} == before

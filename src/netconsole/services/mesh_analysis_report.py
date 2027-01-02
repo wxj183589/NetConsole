@@ -3,13 +3,14 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from statistics import mean, median
 from typing import Callable, Mapping
 
-from netconsole.models.mesh_log_models import LINK_STATE_ACTIVE, LINK_STATE_STANDBY, PAIRED_METRICS, format_mac_h3c, normalize_link_state
+from netconsole.models.mesh_log_models import LINK_STATE_ACTIVE, LINK_STATE_STANDBY, PAIRED_METRICS, format_mac_h3c, mesh_metric_mapping, normalize_link_state
 from netconsole.models.mesh_analysis_params import (
     DEFAULT_MESH_ANALYSIS_PARAMS, MeshAnalysisParams,
 )
@@ -350,7 +351,7 @@ class MeshAnalysisReportService:
             clauses.append("event_time <= ?")
             values.append(options.end_time)
         where = "WHERE " + " AND ".join(clauses) if clauses else ""
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             rows = conn.execute(f"SELECT * FROM switch_events {where} ORDER BY event_time ASC, id ASC", values).fetchall()
         return [dict(row) for row in rows]
 
@@ -361,7 +362,7 @@ class MeshAnalysisReportService:
             clauses.append("source_file_id = ?")
             values.append(options.source_file_id)
         where = "WHERE " + " AND ".join(clauses) if clauses else ""
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             rows = conn.execute(
                 f"""
                 SELECT *,
@@ -381,7 +382,7 @@ class MeshAnalysisReportService:
             clauses.append("id = ?")
             values.append(options.source_file_id)
         where = "WHERE " + " AND ".join(clauses) if clauses else ""
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             rows = conn.execute(f"SELECT * FROM source_files {where} ORDER BY COALESCE(first_sample_time, imported_at) ASC, id ASC", values).fetchall()
         return [dict(row) for row in rows]
 
@@ -646,15 +647,6 @@ def build_analysis_parameter_rows(
         remark="mesh_business_v1",
     )
     return rows
-
-
-_SOURCE_PRIORITY = {"global_default": 0, "site_config": 1, "source_snapshot": 1, "report_override": 2}
-
-
-def _higher_priority_source(left: object, right: object) -> str:
-    left_text = str(left or "global_default")
-    right_text = str(right or "global_default")
-    return left_text if _SOURCE_PRIORITY.get(left_text, 0) >= _SOURCE_PRIORITY.get(right_text, 0) else right_text
 
 
 def _parameter_choice(
@@ -1136,7 +1128,7 @@ def _report_row_payload(row: dict[str, object]) -> dict[str, object]:
 
 
 def _normalize_link_row(row: dict[str, object]) -> dict[str, object]:
-    metrics = _json_dict(row.get("metrics_json"))
+    metrics = mesh_metric_mapping(row.get("metrics_json"))
     normalized = dict(row)
     normalized["mr_rssi"] = metrics.get("local_rssi_db")
     normalized["peer_rssi"] = metrics.get("peer_rssi_db")
@@ -1306,18 +1298,6 @@ def _canonical(value: object) -> str:
 
 def _state(row: dict[str, object]) -> str:
     return normalize_link_state(row.get("link_state") or row.get("state") or row.get("link_state_raw") or "")
-
-
-def _json_dict(value: object) -> dict[str, object]:
-    if isinstance(value, dict):
-        return value
-    if not value:
-        return {}
-    try:
-        parsed = json.loads(str(value))
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
 
 
 def _number(value: object) -> float | None:

@@ -1153,23 +1153,53 @@ class MeshAnalysisQueryService:
                        ORDER BY p.sample_time DESC, p.id DESC LIMIT 1) AS monitor_raw_physical_role
                 """
             total = 1 if nearest_time else int(conn.execute(f"SELECT COUNT(*) FROM mesh_links ml {where}", values).fetchone()[0] or 0)
+            order = (
+                f"{sort_column} {direction}, s.timestamp_tag {direction}, "
+                f"ml.record_seq {direction}, ml.id {direction}"
+            )
+            sample_join = "LEFT JOIN samples s ON s.id = ml.sample_id"
+            rank = "DENSE_RANK() OVER (ORDER BY ml.source_file_id, ml.sample_time, s.timestamp_tag) - 1"
+            page_cte = ""
+            source = "mesh_links ml"
+            projection_where = where
             if raw_samples:
+                rank = "CASE WHEN s.id IS NULL THEN NULL ELSE s.id - 1 END"
                 query_limit = "LIMIT ?"
                 query_values: tuple[Any, ...] = (*values, raw_max_rows + 1)
             elif metric_group or include_zero:
                 query_limit = ""
                 query_values = tuple(values)
-            else:
+            elif (
+                nearest_time
+                # A small scope or a page close to the full range cannot
+                # amortize the shape checks and extra indexed lookups.
+                or total <= max(1_000, 4 * size)
+                or not self._link_page_joins_are_unique(conn)
+            ):
                 query_limit = "LIMIT ? OFFSET ?"
+                query_values = (*values, size, offset)
+            else:
+                # Retain the rank across all filtered rows and the full
+                # original tie order, but carry only ID/rank into the page.
+                # Look up wide evidence and display columns only on that page.
+                page_cte = f"""
+                    WITH selected_page AS (
+                        SELECT ml.id, {rank} AS sample_group_index
+                        FROM mesh_links ml {sample_join}
+                        {where}
+                        ORDER BY {order} LIMIT ? OFFSET ?
+                    )
+                """
+                source = "selected_page page JOIN mesh_links ml ON ml.id = page.id"
+                rank = "page.sample_group_index"
+                projection_where = ""
+                query_limit = ""
                 query_values = (*values, size, offset)
             cursor = conn.execute(
                 f"""
+                {page_cte}
                 SELECT ml.id, ml.sample_id, ml.source_file_id, ml.sample_time, s.timestamp_tag,
-                       {(
-                           "CASE WHEN s.id IS NULL THEN NULL ELSE s.id - 1 END AS sample_group_index"
-                           if raw_samples
-                           else "DENSE_RANK() OVER (ORDER BY ml.source_file_id, ml.sample_time, s.timestamp_tag) - 1 AS sample_group_index"
-                       )},
+                       {rank} AS sample_group_index,
                        ml.radio, ml.link_state, ml.peer_mac_raw, ml.peer_mac_normalized,
                        ml.peer_ap_name, ml.peer_ap_mac, ml.peer_site, ml.peer_radio_mac,
                        {location_select},
@@ -1193,11 +1223,11 @@ class MeshAnalysisQueryService:
                           AND se.event_time = ml.sample_time
                         ORDER BY se.id LIMIT 1) AS event_type
                        {counter_context_select}
-                FROM mesh_links ml
-                LEFT JOIN samples s ON s.id = ml.sample_id
+                FROM {source}
+                {sample_join}
                 LEFT JOIN source_files sf ON sf.id = ml.source_file_id
-                {where}
-                ORDER BY {sort_column} {direction}, s.timestamp_tag {direction}, ml.record_seq {direction}, ml.id {direction}
+                {projection_where}
+                ORDER BY {order}
                 {query_limit}
                 """,
                 query_values,
@@ -1433,6 +1463,25 @@ class MeshAnalysisQueryService:
             query_id=query_id,
             operation_id=operation_id or None,
         )
+
+    @staticmethod
+    def _link_page_joins_are_unique(conn: sqlite3.Connection) -> bool:
+        # A missing/weak legacy key could multiply rows before ranking, so
+        # in that schema retain the original wide JOIN and its paging behavior.
+        # INTEGER PRIMARY KEY with no separate PK index identifies rowid.
+        for table in ("mesh_links", "samples", "source_files"):
+            primary, integer_id = conn.execute(
+                """
+                SELECT COUNT(*) FILTER (WHERE pk > 0),
+                       COUNT(*) FILTER (WHERE name='id' AND UPPER(type)='INTEGER' AND pk=1)
+                FROM pragma_table_info(?)
+                WHERE NOT EXISTS (SELECT 1 FROM pragma_index_list(?) WHERE origin='pk')
+                """,
+                (table, table),
+            ).fetchone()
+            if (primary, integer_id) != (1, 1):
+                return False
+        return True
 
     @staticmethod
     def _raw_context_rows(conn: sqlite3.Connection, target_rows: list[dict[str, Any]], start: str) -> list[dict[str, Any]]:
@@ -3125,6 +3174,7 @@ class MeshAnalysisQueryService:
         site_id: str,
         session_id: str,
         *,
+        physical_ap_mac: str = "",
         query: str = "",
         station: str = "",
         signal_grade: str = "",
@@ -3140,7 +3190,9 @@ class MeshAnalysisQueryService:
         trace: bool = False,
         operation_id: str = "",
     ) -> MeshApStatisticsPageDTO:
-        from netconsole.services.mesh_business_statistics import statistics_page
+        from netconsole.services.mesh_business_statistics import canonical_ap_scope, statistics_page
+
+        ap_scope = canonical_ap_scope(physical_ap_mac)
 
         result = self.business_statistics(
             site_id,
@@ -3158,6 +3210,7 @@ class MeshAnalysisQueryService:
             result["aps"],
             page=current,
             page_size=size,
+            physical_ap_mac=ap_scope,
             query=query,
             station=station,
             grade=signal_grade,
@@ -3166,6 +3219,9 @@ class MeshAnalysisQueryService:
         )
         query_trace = result.get("_query_trace", {})
         summary = dict(result["summary"])
+        if ap_scope:
+            # Page scope only; legacy summary totals still describe the whole session.
+            summary["page_physical_ap_mac"] = ap_scope
         if query_trace:
             summary.update({key: query_trace.get(key) for key in ("query_duration_ms", "sql_query_count", "query_kind", "query_id", "operation_id")})
         return MeshApStatisticsPageDTO(

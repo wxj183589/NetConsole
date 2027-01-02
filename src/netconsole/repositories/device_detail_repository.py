@@ -11,6 +11,7 @@ from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
 from netconsole.core.site_identity import current_site_name, validate_site_name
 from netconsole.models.device import Device
+from netconsole.repositories.config_snapshot_repository import ConfigSnapshotRepository
 from netconsole.repositories.device_fact_repository import DeviceFactRepository
 from netconsole.repositories.device_group_repository import DeviceGroupRepository
 from netconsole.repositories.device_repository import DeviceRepository
@@ -148,6 +149,13 @@ class DeviceDetailDataGateway(Protocol):
         self, device_uuid: str, interface_name: str, *, limit: int
     ) -> tuple[list[dict[str, object | None]], int, bool]: ...
 
+class _ReadOnlyOverviewDatabase(Database):
+    """Keep legacy SELECT call sites read-only when serving the isolated overview."""
+
+    def connect(self):
+        return self.connect_readonly()
+
+
 class DeviceDetailRepository:
     """设备详情 SQLite Data Gateway；只读取既有设备与快照表。"""
 
@@ -157,10 +165,12 @@ class DeviceDetailRepository:
         *,
         site_name: str | None = None,
         site_resolver: Callable[[], str] | None = None,
+        read_only: bool = False,
     ) -> None:
         self.paths = paths
         self.site_name = site_name
         self.site_resolver = site_resolver
+        self._database = _ReadOnlyOverviewDatabase if read_only else Database
 
     def current_site_id(self) -> str:
         selected = (
@@ -175,7 +185,7 @@ class DeviceDetailRepository:
         path = self.paths.site_db_path(site_id)
         if not path.is_file():
             raise KeyError(site_id)
-        return LldpIncidentRepository(Database(path), site_id)
+        return LldpIncidentRepository(self._database(path), site_id)
 
     def get_device(self, device_uuid: str) -> Device | None:
         repositories = self._repositories()
@@ -195,6 +205,14 @@ class DeviceDetailRepository:
             ).get(int(group_id)).name
         except KeyError:
             return None
+
+    def count_config_snapshots(self, device_uuid: str) -> int:
+        repositories = self._repositories()
+        if repositories is None:
+            raise KeyError(device_uuid)
+        return ConfigSnapshotRepository(
+            repositories[0].database, ensure_schema=False
+        ).count_for_device(device_uuid)
 
     def snapshot_source(
         self, device_uuid: str, dataset: str
@@ -376,7 +394,7 @@ class DeviceDetailRepository:
         path = self.paths.site_db_path(self.current_site_id())
         if not path.is_file():
             return None
-        database = Database(path)
+        database = self._database(path)
         return DeviceRepository(database), DeviceFactRepository(database)
 
     def _facts(self) -> DeviceFactRepository:

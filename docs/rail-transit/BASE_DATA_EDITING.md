@@ -2,6 +2,14 @@
 
 `/rail-transit/base-data` 是独立轨道交通基础资料入口，默认落在“基础资料总览”查看态；基础设施另用 `/rail-transit/infrastructure`。总览、站点与区间、轨旁 AP、轨旁 AP 规划、列车与车载 MR 都先展示已保存数据；用户必须点击各自的“解锁当前子页”后，才为该 scope 建立草稿并显示输入、选择和保存控件。不存在全局解锁、全局草稿或全局保存。数据质量、导入预览、导入审计和关联运行状态保持原生命周期。恢复来源与兼容差异见 [基础资料兼容](./BASE_DATA_COMPATIBILITY.md)。
 
+## V2 原生 Static：车站与方向区间
+
+V2 原生基础资料的「车站及区间」从当前局点已登记车站中按名称查找起终点。同名车站通过上级组织和整数 ID 区分，不能将同一车站选为两个端点。登记方向区间后，界面重新读取当前局点，只有区间 ID、起终点 ID 和方向一致才显示成功；不推算站序或里程。车站改名或安全退役使用所读到的实际组织归属作为校验条件，既有引用和历史保护规则不变。
+
+V2 原生「车辆基础信息」允许选择同名车辆段或停车场。归属候选及车辆列表显示上级组织和整数 ID；登记和修改仍按选中的组织 ID 及当前名称、类型、上级组织 ID 校验写入，保存后按 ID 核对读回。归属未确认时仍可显式留空。
+
+以下草稿编辑规则适用于兼容基础资料界面。
+
 ## 可编辑范围
 
 - 局点基础信息：线路名称、项目类型、网络类型、站序方向名称、对应线路侧映射和备注；局点名称为只读。
@@ -80,3 +88,11 @@ NETCONSOLE_ALLOW_REAL_BASE_DATA_WRITE=1  # 正式局点的额外授权
 pnpm exec vitest run src/views/rail-transit/RailTransitBaseDataView.behavior.test.ts src/components/rail-transit/base-data/TracksideApPlanningTab.behavior.test.ts src/stores/railTransitBaseData.test.ts
 .venv/Scripts/python.exe -m pytest tests/test_rail_transit_base_data_edit_api.py tests/test_rail_transit_write_guard.py -q
 ```
+
+## V2 整数身份基础资料写入复核
+
+`RailBaseDataNativeWorkspace.vue` 使用当前整数局点与 launch 的 ready 能力分别控制组织改名、空组织安全退役、车辆创建和车辆编辑。组织操作不继承车辆创建权限。
+
+用户接受确认后，页面在提交写入前重新读取 ready，核对局点、launch、ready 状态及本次动作的独立权限。权限撤销、读取失败或范围不一致时不发起写入，关闭写入入口并提示刷新。用户取消确认时既不复核 ready，也不写入。刷新、局点重新绑定或页面卸载会取消在途授权读取，旧范围迟到结果不产生写入或覆盖新范围反馈。
+
+本轮不改变后端整数身份、expected 字段、事务或写入后独立回读契约。车辆新增/编辑及组织改名/退役继续按原接口提交，页面只在核验当前范围的回执或回读结果后报告成功。

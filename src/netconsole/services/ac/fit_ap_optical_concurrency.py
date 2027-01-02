@@ -29,22 +29,20 @@ def clamp_fit_ap_optical_concurrency(
     return max(1, min(targets, requested, limit))
 
 
-def acquire_collection_permit(
-    semaphore: Semaphore | None, should_cancel: Callable[[], bool] | None,
+def acquire_trackside_connection(
+    semaphore: Semaphore | None, should_cancel: Callable[[], bool],
 ) -> bool:
-    """Admit a connection, or decline a stop while waiting without leaking a permit."""
-    if semaphore is None:
-        return should_cancel is None or not should_cancel()
-    if should_cancel is None:
-        return semaphore.acquire()
+    # Do not admit a waiter if cancellation raced with capacity being returned.
     while not should_cancel():
+        if semaphore is None:
+            return True
         if semaphore.acquire(timeout=0.1):
-            admitted = False
+            keep = False
             try:
-                admitted = not should_cancel()
-                return admitted
+                keep = not should_cancel()
+                return keep
             finally:
-                if not admitted:
+                if not keep:
                     semaphore.release()
     return False
 
@@ -61,7 +59,7 @@ __all__ = [
     "DEFAULT_FIT_AP_OPTICAL_CONCURRENCY",
     "FIT_AP_OPTICAL_CONCURRENCY_OTHER",
     "FIT_AP_OPTICAL_CONCURRENCY_WINDOWS",
-    "acquire_collection_permit",
+    "acquire_trackside_connection",
     "clamp_fit_ap_optical_concurrency",
     "fit_ap_optical_platform_concurrency_limit",
 ]

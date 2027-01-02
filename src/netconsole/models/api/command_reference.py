@@ -55,12 +55,28 @@ class CommandReferencePageDTO(ApiModel):
     summary: CommandReferenceSummaryDTO
 
 
+class CommandReferenceTemplateDTO(ApiModel):
+    id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
+    module: str = Field(min_length=1, max_length=100)
+    device_scope: str = Field(min_length=1, max_length=100)
+    vendor: str = Field(min_length=1, max_length=100)
+    protocol: str = Field(min_length=1, max_length=100)
+    category: str = Field(min_length=1, max_length=100)
+    command_template: str = Field(min_length=1, max_length=4000)
+    purpose: str = Field(default="", max_length=1000)
+    notes: str = Field(default="", max_length=2000)
+    risk_level: str = Field(default="unknown", max_length=50)
+    interactive_input: bool = False
+    is_cli: bool = True
+
+
 class CommandReferenceExportRequestDTO(ApiModel):
     selected_ids: list[str] = Field(default_factory=list, max_length=500)
 
 
 __all__ = [
     "CommandReferenceDTO",
+    "CommandReferenceTemplateDTO",
     "CommandReferenceExportRequestDTO",
     "CommandReferenceFiltersDTO",
     "CommandReferencePageDTO",

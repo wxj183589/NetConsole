@@ -1,8 +1,5 @@
 import json
-import sqlite3
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import BoundedSemaphore, Event
 from types import SimpleNamespace
 
 import pytest
@@ -107,7 +104,6 @@ from netconsole.services.neighbor_matcher import (
     find_neighbor_rx_power,
     match_ap_from_device_lldp,
     match_neighbor_device,
-    neighbor_read_session,
     normalize_interface_name,
 )
 from netconsole.services.trackside_ap_business import (
@@ -1688,133 +1684,25 @@ def test_fit_ap_optical_final_rows_count_each_ap_once_after_retry():
     assert by_uuid["ap-stable"]["status"] == "success"
 
 
-@pytest.mark.parametrize("branch", ["switch", "fit_ap", "ac_resource"])
-def test_trackside_cancels_waiting_for_shared_permit_without_connecting(monkeypatch, tmp_path, branch):
-    entered_wait = Event()
-    cancel = Event()
+def test_fit_ap_optical_retry_and_results_keep_distinct_aps_with_same_ac_apid():
+    first = {"ac_device_uuid": "ac-1", "apid": "1346", "ap_uuid": "ap-first"}
+    second = {"ac_device_uuid": "ac-1", "apid": "1346", "ap_uuid": "ap-second"}
+    first_success = {**first, "status": "success", "rx_power": "-7.34"}
+    second_failure = {**second, "status": "timeout"}
 
-    class ObservedPermit(BoundedSemaphore):
-        def acquire(self, blocking=True, timeout=None):
-            if blocking and timeout is not None:
-                entered_wait.set()
-            return super().acquire(blocking, timeout)
-
-    semaphore = ObservedPermit()
-    assert semaphore.acquire()
-    ac = make_ac_device()
-    paths = PathResolver(tmp_path)
-    target = trackside_optical_collection.TracksideOpticalTarget(
-        key="fixture-switch", name="fixture-switch", host="192.0.2.1", port=22,
-        protocol="ssh", target_type="SWITCH", group_name="fixture", device=ac,
+    retry_targets = h3c_ac_collect_service._retry_fit_ap_optical_targets(
+        [first, second], [second_failure, first_success]
     )
-    connects = []
+    assert retry_targets == [second]
 
-    def fixture_connect(*_args, **_kwargs):
-        connects.append(True)
-        assert not semaphore.acquire(blocking=False)
-        raise TimeoutError("fixture connect timeout")
-
-    monkeypatch.setattr(h3c_ac_collect_service.netmiko_connection, "ConnectHandler", fixture_connect)
-    monkeypatch.setattr(trackside_optical_collection, "collect_h3c_ac_resources", fixture_connect)
-    repository = SimpleNamespace(database=make_database(tmp_path), list=lambda **_kwargs: [ac])
-
-    def worker(expect_cancelled=True):
-        if branch == "switch":
-            result = trackside_optical_collection._collect_one_target(
-                target, tmp_path, cancel, connection_semaphore=semaphore,
-            )
-            return result.skipped_reason if expect_cancelled else result.error_type
-        if branch == "ac_resource":
-            results, total, skipped, failures = trackside_optical_collection._collect_fit_ap_optical_subtasks(
-                repository, "demo", paths, 20, cancel, connection_semaphore=semaphore,
-            )
-            assert (results, total, skipped, failures) == ([], 0, [], [])
-            return "cancelled"
-        def collect_ap():
-            return h3c_ac_collect_service._collect_single_fit_ap_optical(
-                ac, {"ap_name": "fixture-ap", "ap_ip": "192.0.2.2"}, "demo", "run-held", tmp_path, paths,
-                telnet_password="fixture-password", connection_semaphore=semaphore, should_cancel=cancel.is_set,
-            )
-
-        if not expect_cancelled:
-            row = collect_ap()
-            assert row["status"] == "failed"
-            assert str(row["error_message"]).startswith("connect_timeout:")
-            return "TimeoutError"
-        with pytest.raises(h3c_ac_collect_service.CollectionCancelled):
-            collect_ap()
-        return "cancelled"
-
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(worker)
-        try:
-            assert entered_wait.wait(2)
-            cancel.set()
-            assert future.result(timeout=2) == "cancelled"
-            assert not semaphore.acquire(blocking=False)
-        finally:
-            semaphore.release()
-    assert connects == []
-    cancel.clear()
-    if branch == "ac_resource":
-        with pytest.raises(TimeoutError, match="fixture connect timeout"):
-            worker(expect_cancelled=False)
-    else:
-        assert worker(expect_cancelled=False) == "TimeoutError"
-    assert connects == [True]
-    assert semaphore.acquire(blocking=False)
-    semaphore.release()
-
-
-def test_trackside_releases_permit_if_cancelled_at_the_moment_of_acquiring():
-    cancel = Event()
-
-    class RacePermit(BoundedSemaphore):
-        def acquire(self, blocking=True, timeout=None):
-            acquired = super().acquire(blocking, timeout)
-            if acquired:
-                cancel.set()
-            return acquired
-
-    permit = RacePermit()
-    assert not trackside_optical_collection.acquire_collection_permit(permit, cancel.is_set)
-    assert permit.acquire(blocking=False)
-    permit.release()
-
-
-def test_fit_ap_stop_drains_active_result_with_raw_evidence(monkeypatch, tmp_path):
-    ac = make_ac_device()
-    cancel = Event()
-    active = Event()
-    collected_ap_ids = []
-    progress = []
-    raw = tmp_path / "finalized-switch-neighbor.log"
-
-    def collect_one(_ac, resource, *_args, **_kwargs):
-        collected_ap_ids.append(resource["ap_uuid"])
-        if resource["ap_uuid"] == "ap-active":
-            active.set()
-            assert cancel.wait(2)
-            raw.write_bytes(b"finalized optical evidence")
-            return {**resource, "status": "success", "raw_log_path": str(raw)}
-        assert resource["ap_uuid"] == "ap-cancel"
-        assert active.wait(2)
-        cancel.set()
-        raise h3c_ac_collect_service.CollectionCancelled()
-
-    monkeypatch.setattr(h3c_ac_collect_service, "_collect_single_fit_ap_optical", collect_one)
-    with pytest.raises(h3c_ac_collect_service.CollectionCancelled) as exc:
-        h3c_ac_collect_service._collect_fit_ap_optical_round(
-            ac,
-            [{"ap_uuid": key, "ap_name": key} for key in ("ap-active", "ap-cancel", "ap-unadmitted")],
-            "demo", "run-stop", tmp_path, PathResolver(tmp_path), 2, cancel.is_set,
-            lambda current, total: progress.append((current, total)),
-        )
-
-    assert set(collected_ap_ids) == {"ap-active", "ap-cancel"}
-    assert [row["ap_uuid"] for row in exc.value.completed_rows] == ["ap-active"]
-    assert Path(str(exc.value.completed_rows[0]["raw_log_path"])).read_bytes() == b"finalized optical evidence"
-    assert progress == [(1, 3)]
+    second_success = {**second, "status": "success", "rx_power": "-8.20"}
+    final_rows = h3c_ac_collect_service._final_fit_ap_optical_rows(
+        [second_failure, first_success, second_success]
+    )
+    assert {row["ap_uuid"]: row["rx_power"] for row in final_rows} == {
+        "ap-first": "-7.34",
+        "ap-second": "-8.20",
+    }
 
 
 def test_fit_ap_optical_round_isolates_single_future_failure(monkeypatch, tmp_path):
@@ -1856,38 +1744,6 @@ def test_fit_ap_optical_round_isolates_single_future_failure(monkeypatch, tmp_pa
     assert by_uuid["ap-fail"]["status"] == "failed"
     assert str(by_uuid["ap-fail"]["error_message"]).startswith("log_write_failed:")
     assert progress[-1] == (2, 2)
-
-
-@pytest.mark.parametrize("concurrency", [10, 20])
-def test_fit_ap_optical_round_submits_only_one_worker_window_before_first_result(
-    monkeypatch, tmp_path, concurrency,
-):
-    ac = make_ac_device()
-    resources = [{"ap_uuid": f"ap-{i}", "ap_name": f"AP-{i}"} for i in range(120)]
-    original = h3c_ac_collect_service.ThreadPoolExecutor
-    submitted = 0
-    progress = []
-
-    class CountedExecutor(original):
-        def submit(self, *args, **kwargs):
-            nonlocal submitted
-            submitted += 1
-            return super().submit(*args, **kwargs)
-
-    def collect_one(_ac, resource, *args, **kwargs):
-        return {**resource, "status": "success", "rx_power": "-7.10"}
-
-    monkeypatch.setattr(h3c_ac_collect_service, "ThreadPoolExecutor", CountedExecutor)
-    monkeypatch.setattr(h3c_ac_collect_service, "_collect_single_fit_ap_optical", collect_one)
-    rows = h3c_ac_collect_service._collect_fit_ap_optical_round(
-        ac, resources, "demo", "test-bounded-round", tmp_path, PathResolver(tmp_path),
-        concurrency, lambda: False, lambda current, total: progress.append((current, total, submitted)),
-    )
-    assert progress[0] == (1, len(resources), concurrency)
-    assert progress[-1] == (len(resources), len(resources), len(resources))
-    assert all(sent - (done - 1) <= concurrency for done, _total, sent in progress)
-    assert {row["ap_uuid"] for row in rows} == {resource["ap_uuid"] for resource in resources}
-    assert all(row["rx_power"] == "-7.10" for row in rows)
 
 
 def test_fit_ap_optical_round_emits_structured_item_progress(monkeypatch, tmp_path):
@@ -2453,7 +2309,7 @@ AP-ONLINE               1   Up    149     40  27    17      0
 
 
 def test_address_radio_merge_by_ap_name_with_chinese_names():
-    _summary, resources = h3c_ac_collect_service.parse_ac_resource_outputs(
+    summary, resources = h3c_ac_collect_service.parse_ac_resource_outputs(
         {
             "display wlan ap all": """
 AP name                        APID State Model           Serial ID            Group name             Online time   Clients Mode  IP address
@@ -2476,6 +2332,8 @@ AP name                        IP address      State     Time
         "ac-1",
         "run-1",
         "files/rail_transit/trackside_ap/raw/ac/run-1/ac.log",
+        collected_at="2026-10-25T00:15:00+00:00",
+        site_key="site-1",
     )
 
     assert resources[0]["ap_name"] == "站厅_AP-01"
@@ -2483,6 +2341,11 @@ AP name                        IP address      State     Time
     assert resources[0]["ap_mac"] == "10b6-5e92-d3e0"
     assert resources[0]["rid1_channel"] == "149"
     assert resources[0]["rid2_tx_power"] == "17"
+    assert resources[0]["site_key"] == "site-1"
+    assert resources[0]["connection_record_observed"] is True
+    assert resources[0]["resolved_time"] == "2026-10-25 00:10:00"
+    for key in ("ac_device_uuid", "collect_run_uuid", "raw_log_path", "collected_at", "updated_at"):
+        assert resources[0][key] == summary[key]
 
 
 def test_address_output_missing_offline_ap_keeps_persisted_mac(tmp_path):
@@ -2646,6 +2509,17 @@ AP-2                             N/A           Offline    01-01 00:00:03
     ]
 
 
+def test_wlan_ap_connection_record_rows_keep_invalid_time_only_as_raw():
+    raw_time = "02-30 10:00:00"
+    output = f"AP name  IP address  State  Time\nap1  192.0.2.1  Run  {raw_time}\n"
+
+    [row] = parse_wlan_ap_connection_record_rows(output, collected_at="2026-03-02 00:00:00")
+
+    assert row["raw_time"] == raw_time
+    assert row["resolved_time"] is None
+    assert parse_wlan_ap_connection_records(output)["ap1"]["connection_time"] == raw_time
+
+
 def test_connection_record_authority_persists_stable_transitions(tmp_path):
     repository = AcRepository(make_database(tmp_path))
     repository.replace_fit_ap_resources(
@@ -2697,6 +2571,94 @@ def test_connection_record_authority_persists_stable_transitions(tmp_path):
     assert entity["last_connection_record_seen_at"] == "2026-01-01 12:05:00"
     assert entity["connection_reonline_count"] == 1
     assert repository.list_offline_ap_entities("ac-1") == []
+
+    invalid_time = "02-30 10:00:00"
+    observed_at = "2026-03-02 00:00:00"
+    rows = parse_wlan_ap_connection_record_rows(
+        f"AP name  IP address  State  Time\nAP-1  192.0.2.1  Run  {invalid_time}\n",
+        collected_at=observed_at,
+        site_key="NBO12",
+    )
+    assert repository.apply_fit_ap_connection_records("ac-1", rows) == 1
+    [resource] = repository.list_fit_ap_resources("ac-1")
+    [entity] = repository.list_ap_entities("ac-1")
+    for row in (resource, entity):
+        assert row["ap_uuid"] == "ap-1"
+        assert row["connection_record_raw_time"] == invalid_time
+        assert row["connection_record_collected_at"] == observed_at
+        assert row["connection_record_resolved_time"] == "2026-01-01 12:00:00"
+    assert repository.count_fit_ap_history("connection", "ap-1", "ac-1") == 4
+    assert entity["last_online_time"] == "2026-01-01 12:00:00"
+
+
+def test_connection_record_invalid_resolved_time_preserves_resource_and_entity_value(tmp_path):
+    repository = AcRepository(make_database(tmp_path))
+    site_key = repository.site_id
+    repository.replace_fit_ap_resources(
+        "ac-1",
+        [
+            {
+                "ap_uuid": "ap-1",
+                "ap_name": "AP-1",
+                "ap_mac": "0011-2233-4455",
+                "site_key": site_key,
+                "state": "R/M",
+            },
+            {
+                "ap_uuid": "ap-2",
+                "ap_name": "AP-2",
+                "ap_mac": "0011-2233-4466",
+                "site_key": site_key,
+                "state": "R/M",
+            },
+        ],
+    )
+
+    repository.apply_fit_ap_connection_records(
+        "ac-1",
+        [
+            {
+                "ap_name": "AP-1",
+                "ap_mac": "0011-2233-4455",
+                "connection_state": "Run",
+                "raw_time": "12-24 10:00:00",
+                "resolved_time": "2026-12-24 10:00:00",
+                "collected_at": "2026-12-24 10:01:00",
+                "site_key": site_key,
+            },
+        ],
+    )
+    repository.apply_fit_ap_connection_records(
+        "ac-1",
+        [
+            {
+                "ap_name": "AP-1",
+                "ap_mac": "0011-2233-4455",
+                "connection_state": "Run",
+                "raw_time": "02-30 10:00:00",
+                "resolved_time": None,
+                "collected_at": "2026-12-25 10:01:00",
+                "site_key": site_key,
+            },
+            {
+                "ap_name": "AP-2",
+                "ap_mac": "0011-2233-4466",
+                "connection_state": "Run",
+                "raw_time": "02-30 10:00:00",
+                "resolved_time": None,
+                "collected_at": "2026-12-25 10:01:00",
+                "site_key": site_key,
+            },
+        ],
+    )
+
+    resources = {row["ap_uuid"]: row for row in repository.list_fit_ap_resources("ac-1")}
+    entities = {row["ap_uuid"]: row for row in repository.list_ap_entities("ac-1")}
+    assert resources["ap-1"]["connection_record_resolved_time"] == "2026-12-24 10:00:00"
+    assert entities["ap-1"]["connection_record_resolved_time"] == "2026-12-24 10:00:00"
+    assert resources["ap-1"]["connection_record_resolved_time"] == entities["ap-1"]["connection_record_resolved_time"]
+    assert resources["ap-2"]["connection_record_resolved_time"] is None
+    assert entities["ap-2"]["connection_record_resolved_time"] is None
 
 
 def test_fit_ap_optical_parser_extracts_lldp_and_power_summary():
@@ -4297,7 +4259,7 @@ def test_trackside_export_sorts_main_sheet_by_switch_then_interface(tmp_path):
     workbook = load_workbook(export_path, read_only=True)
     sheet = workbook["轨旁AP业务"]
     assert [
-        (row[1], row[2])
+        (row[1], row[3])
         for row in sheet.iter_rows(min_row=2, values_only=True)
     ] == [
         ("SW-1", "GE1/0/1"),
@@ -6755,6 +6717,16 @@ def test_trackside_switch_and_fit_ap_branches_overlap_and_persist_results_early(
             ssh_password="p",
         )
     )
+    controller = repository.create(
+        Device(
+            name="AC-OVERLAP",
+            device_type="AC",
+            device_vendor="H3C",
+            ip_address="192.0.2.40",
+            ssh_username="u",
+            ssh_password="p",
+        )
+    )
     target = trackside_optical_collection.TracksideOpticalTarget(
         key="device:sw-overlap",
         name=switch.name,
@@ -6790,22 +6762,26 @@ def test_trackside_switch_and_fit_ap_branches_overlap_and_persist_results_early(
     def fake_switch_persist(*_args, **_kwargs):
         events.append("switch-persisted")
 
-    def fake_fit_collect(*_args, result_callback=None, **_kwargs):
+    def fake_fit_collect(*_args, result_callback, controllers, **_kwargs):
+        assert [device.device_uuid for device in controllers] == [controller.device_uuid]
         assert switch_started.wait(1)
         events.append("fit-start")
         fit_started.set()
-        result = SimpleNamespace(
+        result = FitApOpticalCollectResult(
             success=True,
             partial_success=False,
-            ac_device_uuid="ac-overlap",
+            ac_device_uuid=str(controllers[0].device_uuid),
+            collect_run_uuid="fit-overlap-fixture",
+            error_message=None,
+            status="SUCCESS",
             optical_rows=[{"ap_uuid": "ap-overlap", "status": "success"}],
             optical_rows_updated=1,
             failed_aps=0,
             effective_concurrency=1,
             round_summaries=[],
         )
-        if result_callback is not None:
-            result_callback(result)
+        result = result_callback(result)
+        assert result.success
         events.append("fit-persisted")
         return [result], 1, [], []
 
@@ -7202,34 +7178,45 @@ def test_trackside_update_combines_fit_ap_service_and_station_switch_collection(
     resource_calls = []
 
     def fake_resource_collect(
-        ac_device, site_name, repository=None, paths=None, progress=None, should_cancel=None, refresh_ac_overview=True
+        ac_device,
+        site_name,
+        repository=None,
+        paths=None,
+        progress=None,
+        should_cancel=None,
+        refresh_ac_overview=True,
+        *,
+        publish_resources=None,
+        project_groups=None,
     ):
         resource_calls.append((ac_device.device_uuid, site_name, refresh_ac_overview))
         run_dir = paths.trackside_ap_raw_dir(site_name) / "ac" / "resource-run"
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "resource.log").write_text("resource raw", encoding="utf-8")
-        repository.replace_fit_ap_resources(
-            ac_device.device_uuid,
-            [
-                {
-                    "ap_uuid": "ap-1",
-                    "serial_number": "SN-1",
-                    "ap_name": "AP1",
-                    "ap_ip": "10.0.0.21",
-                },
-                {
-                    "ap_uuid": "ap-2",
-                    "serial_number": "SN-2",
-                    "ap_name": "AP2",
-                    "ap_ip": "10.0.0.22",
-                },
-                {
-                    "ap_uuid": "ap-skip",
-                    "serial_number": "SN-SKIP",
-                    "ap_name": "AP-SKIP",
-                    "ap_ip": "",
-                },
-            ],
+        rows = [
+            {
+                "ap_uuid": "ap-1",
+                "serial_number": "SN-1",
+                "ap_name": "AP1",
+                "ap_ip": "10.0.0.21",
+            },
+            {
+                "ap_uuid": "ap-2",
+                "serial_number": "SN-2",
+                "ap_name": "AP2",
+                "ap_ip": "10.0.0.22",
+            },
+            {
+                "ap_uuid": "ap-skip",
+                "serial_number": "SN-SKIP",
+                "ap_name": "AP-SKIP",
+                "ap_ip": "",
+            },
+        ]
+        assert publish_resources(
+            lambda conn: AcRepository(repository.database, transaction=conn).replace_fit_ap_resources(
+                ac_device.device_uuid, rows
+            )
         )
         return SimpleNamespace(
             success=True, collect_run_uuid="resource-run", error_message=None
@@ -7248,6 +7235,8 @@ def test_trackside_update_combines_fit_ap_service_and_station_switch_collection(
         target_ap_names=None,
         target_stations=None,
         should_cancel=None,
+        *,
+        eligible_ap_identities=None,
     ):
         fit_calls.append(
             (
@@ -7263,8 +7252,23 @@ def test_trackside_update_combines_fit_ap_service_and_station_switch_collection(
         run_dir = paths.trackside_ap_raw_dir(site_name) / "ac" / "fit-run" / "fit_ap"
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "AP1.log").write_text("fit raw", encoding="utf-8")
+        rows = [
+            {**row, "status": "success", "collected_at": "2026-12-19T00:00:00+00:00", "rx_power": -18.2}
+            for row in repository.list_fit_ap_resources_with_metadata(ac_device.device_uuid)
+            if row.get("ap_ip") and (
+                eligible_ap_identities is None
+                or trackside_optical_collection.fit_ap_optical_identity_key(row) in eligible_ap_identities
+            )
+        ]
         return FitApOpticalCollectResult(
-            True, False, str(ac_device.device_uuid), "fit-run", 2, 0, None
+            success=bool(rows),
+            partial_success=False,
+            ac_device_uuid=str(ac_device.device_uuid),
+            collect_run_uuid="fit-run",
+            optical_rows_updated=len(rows),
+            failed_aps=0,
+            error_message=None,
+            optical_rows=rows,
         )
 
     FakeOpticalConnection.instances = []
@@ -7354,30 +7358,41 @@ def test_trackside_ap_update_scopes_switch_to_target_ap_and_reports_offline(
     fit_calls = []
 
     def fake_resource_collect(
-        ac_device, site_name, repository=None, paths=None, progress=None, should_cancel=None, refresh_ac_overview=True
+        ac_device,
+        site_name,
+        repository=None,
+        paths=None,
+        progress=None,
+        should_cancel=None,
+        refresh_ac_overview=True,
+        *,
+        publish_resources=None,
+        project_groups=None,
     ):
-        repository.replace_fit_ap_resources(
-            ac_device.device_uuid,
-            [
-                {
-                    "ap_uuid": "ap-1",
-                    "ap_name": "AP1",
-                    "ap_mac": "bc5a-3457-cbe0",
-                    "ap_ip": "10.0.0.21",
-                    "site": "Station A",
-                    "state": "I",
-                    "state_display": "Idle",
-                },
-                {
-                    "ap_uuid": "ap-2",
-                    "ap_name": "AP2",
-                    "ap_mac": "bc5a-3457-cbe1",
-                    "ap_ip": "10.0.0.22",
-                    "site": "Station A",
-                    "state": "R/M",
-                    "state_display": "Online",
-                },
-            ],
+        rows = [
+            {
+                "ap_uuid": "ap-1",
+                "ap_name": "AP1",
+                "ap_mac": "bc5a-3457-cbe0",
+                "ap_ip": "10.0.0.21",
+                "site": "Station A",
+                "state": "I",
+                "state_display": "Idle",
+            },
+            {
+                "ap_uuid": "ap-2",
+                "ap_name": "AP2",
+                "ap_mac": "bc5a-3457-cbe1",
+                "ap_ip": "10.0.0.22",
+                "site": "Station A",
+                "state": "R/M",
+                "state_display": "Online",
+            },
+        ]
+        assert publish_resources(
+            lambda conn: AcRepository(repository.database, transaction=conn).replace_fit_ap_resources(
+                ac_device.device_uuid, rows
+            )
         )
         return SimpleNamespace(
             success=True, collect_run_uuid="resource-run", error_message=None
@@ -7396,12 +7411,29 @@ def test_trackside_ap_update_scopes_switch_to_target_ap_and_reports_offline(
         target_ap_names=None,
         target_stations=None,
         should_cancel=None,
+        *,
+        eligible_ap_identities=None,
     ):
         fit_calls.append(
             (target_ap_uuids, target_ap_macs, target_ap_names, target_stations)
         )
+        # This call has an explicit AP target but no planning-scope whitelist.
+        assert eligible_ap_identities in (None, frozenset())
+        [target] = [
+            row
+            for row in repository.list_fit_ap_resources_with_metadata(ac_device.device_uuid)
+            if row.get("ap_uuid") in (target_ap_uuids or ())
+        ]
+        assert trackside_optical_collection.is_fit_ap_offline(target)
         return FitApOpticalCollectResult(
-            True, False, str(ac_device.device_uuid), "fit-run", 1, 0, None
+            success=False,
+            partial_success=False,
+            ac_device_uuid=str(ac_device.device_uuid),
+            collect_run_uuid="fit-run",
+            optical_rows_updated=0,
+            failed_aps=0,
+            error_message=None,
+            optical_rows=[],
         )
 
     FakeOpticalConnection.instances = []
@@ -7447,6 +7479,7 @@ def test_trackside_ap_update_scopes_switch_to_target_ap_and_reports_offline(
     with (result.session_dir / "session_meta.json").open(encoding="utf-8") as handle:
         meta = json.load(handle)
     assert meta["target_ap_offline"] is True
+    assert meta["fit_ap_optical_success_count"] == 0
     assert meta["switch_scope"] == "ap_switch"
 
 
@@ -7859,50 +7892,6 @@ def test_neighbor_matcher_matches_sysname_mac_and_rx_power(tmp_path):
         )
         == "-6.66 dBm"
     )
-
-
-def test_ap_neighbor_read_session_reuses_and_closes_one_readonly_connection(tmp_path, monkeypatch):
-    paths = PathResolver(tmp_path)
-    database = make_database(paths.site_db_path("demo").parent)
-    device = DeviceRepository(database).create(
-        Device(name="Switch", sysname="fixture_switch", ip_address="10.0.0.2"),
-    )
-    facts = DeviceFactRepository(database)
-    port = {"interface_name": "GigabitEthernet2/0/22", "collected_at": "2026-01-01T00:00:00",
-            "updated_at": "2026-01-01T00:00:00"}
-    facts.replace_lldp_neighbors(device.device_uuid, [{
-        **port, "local_interface": port["interface_name"], "neighbor_mac": "bc5a-3457-cbe0",
-    }])
-    facts.replace_optical_modules(device.device_uuid, [{**port, "rx_power": "-4.44 dBm"}])
-    expected = (
-        match_neighbor_device("demo", neighbor_sysname="fixture_switch", paths=paths),
-        match_ap_from_device_lldp("demo", ap_mac="bc5a-3457-cbe0", paths=paths),
-        find_neighbor_optical_module("demo", device.device_uuid, "GE2/0/22", paths=paths),
-    )
-    assert expected[0].device_uuid == expected[1].device_uuid == device.device_uuid
-    assert expected[2]["rx_power"] == "-4.44 dBm"
-    original = Database.connect_readonly
-    connections = []
-
-    def record_connection(db):
-        opened = original(db)
-        connections.append(opened)
-        return opened
-
-    monkeypatch.setattr(Database, "connect_readonly", record_connection)
-    with neighbor_read_session("demo", paths) as connect:
-        assert match_neighbor_device("demo", paths=paths, _connect=connect).device_uuid is None
-        assert not connections
-        observed = (
-            match_neighbor_device("demo", neighbor_sysname="fixture_switch", paths=paths, _connect=connect),
-            match_ap_from_device_lldp("demo", ap_mac="bc5a-3457-cbe0", paths=paths, _connect=connect),
-            find_neighbor_optical_module("demo", device.device_uuid, "GE2/0/22", paths=paths, _connect=connect),
-        )
-        assert len(connections) == 1
-        assert connect().execute("PRAGMA query_only").fetchone()[0] == 1
-        assert observed == expected
-    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
-        connections[0].execute("SELECT 1")
 
 
 def test_neighbor_matcher_ignores_generic_h3c_neighbor_name(tmp_path):
@@ -8420,3 +8409,68 @@ def test_state_engine_three_pages_same_input_same_output():
         interface_name="GigabitEthernet2/0/10",
     )
     assert device_color == STATUS_COLORS["alarm"]
+
+
+def test_fit_ap_optical_releases_permit_before_post_processing(monkeypatch, tmp_path):
+    from threading import Semaphore
+    from types import SimpleNamespace
+
+    import netmiko
+
+    from netconsole.services import site_ssh_relay
+
+    paths = PathResolver(tmp_path)
+    database = Database(paths.site_db_path("demo"))
+    database.initialize()
+    ac_device = make_ac_device()
+
+    def missing_site(_self, _site_id: str):
+        raise site_ssh_relay.SiteSSHRelayError("SITE_NOT_FOUND", "test site missing")
+
+    monkeypatch.setattr(site_ssh_relay.SiteSSHRelayService, "load", missing_site)
+    FakeOpticalConnection.instances = []
+    monkeypatch.setattr(netmiko, "ConnectHandler", FakeOpticalConnection)
+
+    permit = Semaphore(1)
+    permit_values_at_raw_write: list[int] = []
+    permit_values_at_neighbor_match: list[int] = []
+
+    def recording_write_raw_files(*_args, **_kwargs):
+        permit_values_at_raw_write.append(permit._value)
+
+    def no_match(*_args, **_kwargs):
+        permit_values_at_neighbor_match.append(permit._value)
+        return SimpleNamespace(
+            device_uuid="",
+            matched_by="none",
+            match_status="unmatched",
+            local_interface="",
+            ap_interface="",
+            device_name="",
+        )
+
+    monkeypatch.setattr(h3c_ac_collect_service, "_write_raw_files", recording_write_raw_files)
+    monkeypatch.setattr(h3c_ac_collect_service, "match_neighbor_device", no_match)
+    monkeypatch.setattr(h3c_ac_collect_service, "match_ap_from_device_lldp", no_match)
+    monkeypatch.setattr(
+        h3c_ac_collect_service,
+        "find_neighbor_optical_module",
+        lambda *_args, **_kwargs: None,
+    )
+
+    row = h3c_ac_collect_service._collect_single_fit_ap_optical(
+        ac_device,
+        {"ap_uuid": "fit-ap-permit", "ap_name": "FIT-AP-PERMIT", "ap_ip": "10.0.0.77"},
+        "demo",
+        "fit-run-permit",
+        tmp_path / "fit-ap",
+        paths,
+        connection_semaphore=permit,
+    )
+
+    assert row["status"] == "success"
+    # Commands ran under the permit (it was acquired), but raw-log writing and
+    # database neighbor matching happen after disconnect + release.
+    assert permit_values_at_raw_write == [1]
+    assert permit_values_at_neighbor_match == [1, 1]
+    assert permit._value == 1

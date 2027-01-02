@@ -128,6 +128,28 @@ def clean_config_for_diff(text: str) -> str:
     return extract_h3c_configuration_body(text)
 
 
+def extract_config_center_body(raw_text: str) -> str:
+    """Extract the configuration-center body without changing shared consumers.
+
+    Configuration-center comparisons use the command's ``display version``
+    boundary and the final standalone ``#``. AC and rail snapshot consumers
+    keep using ``extract_h3c_configuration_body`` with its legacy ``#`` to
+    ``return`` semantics.
+    """
+    lines = clean_h3c_device_text(raw_text).splitlines()
+    start_index = next(
+        (index for index, line in enumerate(lines) if line.strip().casefold() == "display version"),
+        None,
+    )
+    end_index = next(
+        (index for index in range(len(lines) - 1, -1, -1) if lines[index].strip() == "#"),
+        None,
+    )
+    if start_index is not None and end_index is not None and start_index <= end_index:
+        return "\n".join(line.rstrip() for line in lines[start_index : end_index + 1])
+    return _fallback_clean_config_output(lines)
+
+
 def has_complete_config_body(raw_text: str) -> bool:
     lines = clean_h3c_device_text(raw_text).splitlines()
     has_start = False
@@ -138,6 +160,20 @@ def has_complete_config_body(raw_text: str) -> bool:
         if has_start and stripped.casefold() == "return":
             return True
     return False
+
+
+def has_confirmed_h3c_config_response(raw_text: str, extracted_body: str) -> bool:
+    """Publication check only: legacy comparison/read-back still accepts fragments."""
+    if has_complete_config_body(raw_text):
+        return True
+    # Older decoded replies can omit the initial '#'. Require a recognized
+    # body opening AND its actual terminator, not just a non-empty response.
+    lines = extracted_body.strip().splitlines()
+    return bool(
+        len(lines) >= 2
+        and _CONFIG_BODY_START_PATTERN.match(lines[0].strip())
+        and lines[-1].strip().casefold() == "return"
+    )
 
 
 def structure_diff(config_a: str, config_b: str) -> dict[str, list[str]]:

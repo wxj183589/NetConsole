@@ -242,6 +242,20 @@ describe('Ground Ping chart lifecycle', () => {
     wrapper.unmount()
   })
 
+  it('keeps out-of-order samples chronologically sorted without mutating the input', async () => {
+    const points = [
+      { ...series.points[0], sample_id: 'late', ts: '2026-07-28T08:00:02+08:00', rtt_ms: 3 },
+      { ...series.points[0], sample_id: 'early', ts: '2026-07-28T08:00:01+08:00', rtt_ms: 1 },
+    ]
+    const wrapper = mount(GroundPingChart, { props: { series: { ...series, points } as GroundPingSeries } })
+    await flushPromises()
+
+    const option = mocks.setOption.mock.calls[0]?.[0]
+    expect(option.series[0].data.map((point: { value: [string, number | null] }) => point.value[1])).toEqual([1, 3])
+    expect(points.map(point => point.sample_id)).toEqual(['late', 'early'])
+    wrapper.unmount()
+  })
+
   it('keeps one packet loss distinct from sustained unreachability markers', async () => {
     const points = [
       { ...series.points[0], sample_id: 'loss', status: 'TIMEOUT', rtt_ms: null, warmup_ignored: false },
@@ -334,6 +348,25 @@ describe('Ground Ping chart lifecycle', () => {
     expect(content).toContain('象山贤庠-AP01 → 大徐站-AP02')
     expect(content).toContain('bc:5a:34:57:5c:f0')
     expect(content).toContain('象山贤庠-大徐站')
+    wrapper.unmount()
+  })
+
+  it('draws actual bounded bucket means and loss percentages without inventing missing samples', async () => {
+    const start=1_800_000_000_000
+    const buckets=[
+      {start_ms:start,observed:3,lost:1,mean_rtt_ms:4.5,loss_percent:33.333},
+      {start_ms:start+5000,observed:0,lost:0,mean_rtt_ms:null,loss_percent:null},
+      {start_ms:start+10000,observed:2,lost:2,mean_rtt_ms:null,loss_percent:100},
+    ]
+    const wrapper=mount(GroundPingChart,{props:{series:null,summary:{buckets,start_ms:start,end_ms:start+15000}}})
+    await flushPromises()
+    const rtt=mocks.setOption.mock.calls[0]?.[0],loss=mocks.setOption.mock.calls[1]?.[0]
+    expect(rtt.series).toHaveLength(1);expect(loss.series).toHaveLength(1)
+    expect(rtt.series[0].data.map((point:{value:[number,number|null]})=>point.value[1])).toEqual([4.5,null,null])
+    expect(loss.series[0].data.map((point:{value:[number,number|null]})=>point.value[1])).toEqual([33.333,null,100])
+    expect(loss.series[0].connectNulls).toBe(false)
+    expect(loss.tooltip.formatter({data:loss.series[0].data[1]})).toContain('未观察')
+    expect(wrapper.text()).toContain('已观测丢包率（5 秒桶）')
     wrapper.unmount()
   })
 

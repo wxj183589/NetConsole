@@ -47,14 +47,19 @@ describe('History V2 business sources', () => {
 
   it('uses the Fleet Ping query identity and keeps probe state separate from RTT and device role', async () => {
     vi.mocked(listGroundPingSamples).mockResolvedValue({ items: [
-      { sample_id: 'p1', mr_id: 'mr-cw', train_id: 'train-b', train_no: '102', mr_position_code: 'CW', target_ip: '192.0.2.21', ts: start, ok: false, rtt_display_ms: null, loss_percent: 100, connection_state: 'OFFLINE', state_effective_at: start },
+      { sample_id: 'p1', mr_id: 'mr-cw', train_id: 'train-b', train_no: '102', mr_position_code: 'CW', target_ip: '192.0.2.21', ts: start, ok: false, rtt_display_ms: null, loss_percent: 100, connection_state: 'OFFLINE', state_effective_at: '2026-12-10T00:00:05.000Z' },
     ], total: 1, total_exact: true, page: 1, page_size: 200 } as unknown as Awaited<ReturnType<typeof listGroundPingSamples>>)
     const result = await fleetPingHistoryAdapter.query({
       ...query, session_id: 'fleet-run', mr_id: 'mr-cw', target_ip: '192.0.2.21', query_identity: 'source-key', metric: ['ping_rtt', 'ping_loss'],
     })
     expect(listGroundPingSamples).toHaveBeenCalledWith(expect.objectContaining({ expected_site_id: 'site-a', mr_id: 'mr-cw', query_identity: 'source-key' }), expect.anything())
     expect(result.points.map((entry) => entry.value)).toEqual([null, 100])
-    expect(result.events[0]?.event_type).toBe('OFFLINE')
+    expect(result.events[0]).toMatchObject({
+      event_type: 'OFFLINE',
+      timestamp: '2026-12-10T00:00:05.000Z',
+      time_semantic: 'event_time',
+      raw_ref: 'p1',
+    })
     expect(result.business_context?.device_role).toBe('CW')
   })
 
@@ -82,6 +87,29 @@ describe('History V2 business sources', () => {
     expect(listMeshSwitchEvents).toHaveBeenCalledWith('mesh-a', expect.objectContaining(window), signal)
   })
 
+  it('returns the selected MESH local negotiated rate as a numeric history point', async () => {
+    const localStart = new Date(2026, 11, 10, 8).toISOString()
+    const localEnd = new Date(2026, 11, 10, 8, 1).toISOString()
+    vi.mocked(getMeshAnalysisSession).mockResolvedValue({
+      session: { site_id: 'site-a', session_id: 'mesh-a', mr_name: 'MR-B', mr_role: 'CW', train_name: '102', parsed_status: 'ready' },
+    } as Awaited<ReturnType<typeof getMeshAnalysisSession>>)
+    vi.mocked(listMeshLinks).mockResolvedValue({ items: [
+      { record_id: 43, timestamp: '2026-12-10 08:00:30.000', local_rate_raw: '120', source_file_id: 3 },
+      { record_id: 44, timestamp: '2026-12-10 08:00:45.000', local_rate_raw: 'unknown', source_file_id: 3 },
+    ], page: 1, total: 2, page_size: 200 } as Awaited<ReturnType<typeof listMeshLinks>>)
+    vi.mocked(listMeshSwitchEvents).mockResolvedValue({ items: [], total: 0, page: 1, page_size: 200 })
+
+    const result = await meshSessionHistoryAdapter.query({
+      ...query, start_time: localStart, end_time: localEnd, session_id: 'mesh-a',
+      peer_ap_mac: '00:01:02:03:04:05', metric: ['rate'],
+    })
+
+    expect(result.points.map(({ metric, value, unit }) => [metric, value, unit])).toEqual([
+      ['rate', 120, 'Mbps'], ['rate', null, 'Mbps'],
+    ])
+    expect(result.points[0]?.raw_ref).toContain('["mesh-a",3,43,')
+  })
+
   it('distinguishes missing Syslog Raw from cancellation and passes the expected site to the service', async () => {
     const controller = new AbortController()
     const page = { items: [], page: 1, page_size: 200, total: 0, diagnostics: { no_data_reason: 'RAW_FILE_MISSING' } } as unknown as Awaited<ReturnType<typeof listGroundSyslogRecords>>
@@ -106,5 +134,20 @@ describe('History V2 business sources', () => {
     expect(result.page_info).toEqual({ count: 1, total: 400 })
     expect(result.next_cursor).toBe('2')
     expect(result.events[0]?.raw_ref).toContain('raw-1')
+  })
+
+  it('reports unread Syslog records when the final supported page is reached', async () => {
+    vi.mocked(listGroundSyslogRecords).mockResolvedValue({
+      items: Array.from({ length: 200 }, (_, index) => ({
+        receive_time: end, severity: 'info', raw_text: `page-200-${index}`, event_type: 'message',
+      })),
+      page: 200, page_size: 200, total: 40_001, total_exact: true,
+    } as unknown as Awaited<ReturnType<typeof listGroundSyslogRecords>>)
+
+    const result = await syslogHistoryAdapter.query({ ...query, cursor: '200' })
+
+    expect(result.truncated).toBe(true)
+    expect(result.next_cursor).toBeNull()
+    expect(result.source_status).toContain('已达到 Syslog 分页读取上限')
   })
 })

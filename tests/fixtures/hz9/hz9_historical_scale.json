@@ -1,0 +1,25 @@
+{
+  "line": "HZ9",
+  "source_label": "20261221-1.5.25-hzdt-09",
+  "read_only_comparison": true,
+  "counts": {
+    "devices": 117,
+    "ac_devices": 3,
+    "switch_devices": 32,
+    "cloud_ap_devices": 82,
+    "fit_ap_resources": 683,
+    "fit_ap_online": 675,
+    "fit_ap_idle": 8,
+    "switch_ports": 1076,
+    "lldp_neighbors": 251,
+    "optical_modules": 625,
+    "trackside_plan_rows": 7,
+    "trackside_planned_aps": 190
+  },
+  "identity_checks": {
+    "fit_ap_uuid_unique": true,
+    "fit_ap_mac_unique": true,
+    "fit_ap_serial_unique": true,
+    "fit_ap_state_reconciles": true
+  }
+}

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 
 APP_NAME = "NetConsole"
-APP_VERSION = "v1.5.30"
+APP_VERSION = "v1.5.29"
+# Independent version identity for NetConsole V2.
+V2_PRODUCT_VERSION = "1.6.0-dev.0"
 APP_VERSION_DISPLAY = APP_VERSION
 APP_BYLINE = "by WXJ"
 APP_TITLE_DISPLAY = f"{APP_NAME} {APP_VERSION_DISPLAY} {APP_BYLINE}"

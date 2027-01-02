@@ -5,6 +5,8 @@ from netconsole.core.settings import site_database_optical_rx_threshold
 
 import json
 import re
+import sqlite3
+from contextlib import closing, contextmanager
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -52,6 +54,7 @@ from netconsole.core.storage.lldp_retention import (
     upsert_lldp_current_and_history,
 )
 from netconsole.core.storage.optical_retention import (
+    OPTICAL_RETENTION_AUTHORITY,
     optical_observation_is_older,
     update_ap_optical_treatment,
     upsert_optical_current_and_history,
@@ -261,6 +264,24 @@ FIT_AP_RESOURCE_HISTORY_FIELDS = (
     "collected_at",
     "collect_run_uuid",
     "raw_log_path",
+    "created_at",
+)
+
+FIT_AP_CONNECTION_HISTORY_FIELDS = (
+    "site_id",
+    "site_key",
+    "ac_device_uuid",
+    "ap_uuid",
+    "ap_name",
+    "ap_mac",
+    "connection_ip",
+    "connection_state",
+    "connection_time",
+    "raw_time",
+    "resolved_time",
+    "raw_line",
+    "collected_at",
+    "source",
     "created_at",
 )
 
@@ -711,8 +732,21 @@ AP_OPTICAL_ENTITY_HISTORY_FIELDS = (
 
 
 class AcRepository:
-    def __init__(self, database: Database) -> None:
+    def __init__(self, database: Database, *, transaction: sqlite3.Connection | None = None) -> None:
         self.database = database
+        self._transaction = transaction
+
+    @contextmanager
+    def _owned_or_borrowed_connection(self, transaction: sqlite3.Connection | None):
+        if transaction is not None:
+            # The caller decides commit, rollback and close for a borrowed connection.
+            yield transaction
+        else:
+            with closing(self.database.connect()) as conn, conn:
+                yield conn
+
+    def _publication_connection(self):
+        return self._owned_or_borrowed_connection(self._transaction)
 
     @property
     def site_id(self) -> str:
@@ -746,7 +780,7 @@ class AcRepository:
         columns = ", ".join(fields)
         placeholders = ", ".join("?" for _ in fields)
         updates = ", ".join(f"{field} = excluded.{field}" for field in AC_AP_DYNAMIC_SUMMARY_FIELDS)
-        with self.database.connect() as conn:
+        with self._publication_connection() as conn:
             conn.execute(
                 f"""
                 INSERT INTO ac_ap_summary ({columns})
@@ -755,7 +789,8 @@ class AcRepository:
                 """,
                 [payload[field] for field in fields],
             )
-            conn.commit()
+            if self._transaction is None:
+                conn.commit()
         return self.get_ac_ap_summary(ac_device_uuid) or payload
 
     def upsert_ac_ap_static_summary(self, ac_device_uuid: str, data: dict[str, object | None]) -> dict[str, object | None]:
@@ -781,7 +816,7 @@ class AcRepository:
         return self.get_ac_ap_summary(ac_device_uuid) or payload
 
     def get_ac_ap_summary(self, ac_device_uuid: str) -> dict[str, object | None] | None:
-        with self.database.connect() as conn:
+        with self._publication_connection() as conn:
             row = conn.execute("SELECT * FROM ac_ap_summary WHERE ac_device_uuid = ?", (ac_device_uuid,)).fetchone()
         return dict(row) if row is not None else None
 
@@ -798,7 +833,7 @@ class AcRepository:
         now = self._now()
         rows, batch_metrics = self._prepare_fit_ap_resource_rows(rows)
         self._warn_duplicate_apid_identities(ac_device_uuid, rows)
-        with self.database.connect() as conn:
+        with self._publication_connection() as conn:
             continuity_resources = [
                 dict(item)
                 for item in conn.execute(
@@ -855,7 +890,8 @@ class AcRepository:
                 conn.execute(f"DELETE FROM ac_fit_ap_resources WHERE ac_device_uuid = ? AND ap_uuid NOT IN ({placeholders})", [ac_device_uuid, *current_uuids])
             else:
                 conn.execute("DELETE FROM ac_fit_ap_resources WHERE ac_device_uuid = ?", (ac_device_uuid,))
-            conn.commit()
+            if self._transaction is None:
+                conn.commit()
         result = FitApResourcePersistenceResult(**batch_metrics)
         app_logger.log_info(
             "FIT_AP_BATCH_IDENTITY_RECONCILED",
@@ -999,7 +1035,7 @@ class AcRepository:
         return self._enrich_resources_with_unauthenticated_status(rows, ac_device_uuid)
 
     def list_all_fit_ap_resources_with_metadata(self) -> list[dict[str, object | None]]:
-        with self.database.connect() as conn:
+        with closing(self.database.connect()) as conn, conn:
             rows = conn.execute(
                 f"""
                 SELECT r.*,
@@ -1089,7 +1125,7 @@ class AcRepository:
         rows: list[dict[str, object | None]],
     ) -> None:
         now = self._now()
-        with self.database.connect() as conn:
+        with self._publication_connection() as conn:
             summary_payload = self._payload(
                 FIT_AP_UNAUTHENTICATED_SUMMARY_FIELDS,
                 {
@@ -1148,7 +1184,8 @@ class AcRepository:
                     identity_key=identity_key,
                     now=now,
                 )
-            conn.commit()
+            if self._transaction is None:
+                conn.commit()
 
     def list_fit_ap_unauthenticated(self, ac_device_uuid: str) -> list[dict[str, object | None]]:
         with self.database.connect() as conn:
@@ -1164,7 +1201,7 @@ class AcRepository:
         return result
 
     def list_all_fit_ap_unauthenticated(self) -> list[dict[str, object | None]]:
-        with self.database.connect() as conn:
+        with closing(self.database.connect()) as conn, conn:
             rows = conn.execute("SELECT * FROM ac_fit_ap_unauthenticated ORDER BY ac_device_uuid, ap_name, id").fetchall()
         result = [dict(row) for row in rows]
         for row in result:
@@ -1173,7 +1210,7 @@ class AcRepository:
         return result
 
     def list_fit_ap_unauthenticated_history(self, ac_device_uuid: str | None = None, limit: int = 100000) -> list[dict[str, object | None]]:
-        with self.database.connect_readonly() as conn:
+        with closing(self.database.connect_readonly()) as conn, conn:
             result = list_fit_ap_unauthenticated_recent(
                 conn, ac_device_uuid, limit=min(max(int(limit), 1), 100_000)
             )
@@ -1190,7 +1227,7 @@ class AcRepository:
         return dict(row) if row is not None else None
 
     def list_fit_ap_unauthenticated_summaries(self) -> dict[str, dict[str, object | None]]:
-        with self.database.connect() as conn:
+        with closing(self.database.connect()) as conn, conn:
             rows = conn.execute("SELECT * FROM ac_fit_ap_unauthenticated_summary").fetchall()
         return {str(row["ac_device_uuid"]): dict(row) for row in rows}
 
@@ -1311,7 +1348,7 @@ class AcRepository:
                 clauses.append(f"{field} = ?")
                 params.append(value)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self.database.connect() as conn:
+        with closing(self.database.connect()) as conn, conn:
             rows = conn.execute(
                 f"""
                 SELECT *
@@ -1390,16 +1427,15 @@ class AcRepository:
 
         if not rows:
             return 0
-        with self.database.connect() as conn:
+        with self._publication_connection() as conn:
             resources = [
                 dict(row)
                 for row in conn.execute(
                     """
                     SELECT * FROM ac_fit_ap_resources
                     WHERE ac_device_uuid = ?
-                      AND (site_key = ? OR site_key IS NULL OR site_key = '')
                     """,
-                    (ac_device_uuid, self.site_id),
+                    (ac_device_uuid,),
                 ).fetchall()
             ]
             entities = [
@@ -1415,9 +1451,12 @@ class AcRepository:
             updated = 0
             for source in rows:
                 target = _find_connection_identity_target(source, resources, entities)
-                ap_uuid = str((target or {}).get("ap_uuid") or uuid4())
+                if not target or not str(target.get("ap_uuid") or "").strip():
+                    continue
+                ap_uuid = str(target["ap_uuid"])
+                resolved_time = self._clean_identity_value(source.get("resolved_time")) or None
                 payload = {
-                    **(target or {}),
+                    **target,
                     **source,
                     "ac_device_uuid": ac_device_uuid,
                     "ap_uuid": ap_uuid,
@@ -1426,11 +1465,11 @@ class AcRepository:
                     "connection_state": source.get("connection_state") or source.get("state"),
                     "connection_time": source.get("connection_time") or source.get("raw_time"),
                     "connection_record_raw_time": source.get("raw_time") or source.get("connection_time"),
-                    "connection_record_resolved_time": source.get("resolved_time"),
+                    "connection_record_resolved_time": resolved_time,
                     "connection_record_collected_at": source.get("collected_at"),
                     "connection_record_observed": True,
                 }
-                if target and any(
+                if any(
                     str(item.get("ap_uuid") or "") == ap_uuid for item in resources
                 ):
                     conn.execute(
@@ -1438,7 +1477,7 @@ class AcRepository:
                         UPDATE ac_fit_ap_resources
                         SET connection_ip = ?, connection_state = ?, connection_time = ?,
                             site_key = ?, connection_record_raw_time = ?,
-                            connection_record_resolved_time = ?,
+                            connection_record_resolved_time = COALESCE(?, connection_record_resolved_time),
                             connection_record_collected_at = ?, updated_at = ?
                         WHERE ac_device_uuid = ? AND ap_uuid = ?
                         """,
@@ -1448,16 +1487,40 @@ class AcRepository:
                             source.get("connection_time") or source.get("raw_time"),
                             payload["site_key"],
                             source.get("raw_time") or source.get("connection_time"),
-                            source.get("resolved_time"),
+                            resolved_time,
                             source.get("collected_at"),
                             self._now(),
                             ac_device_uuid,
                             ap_uuid,
                         ),
                     )
+                now = self._now()
+                self._insert(
+                    conn,
+                    "ac_fit_ap_connection_history",
+                    FIT_AP_CONNECTION_HISTORY_FIELDS,
+                    {
+                        "site_id": self.site_id,
+                        "site_key": str(payload.get("site_key") or ""),
+                        "ac_device_uuid": ac_device_uuid,
+                        "ap_uuid": ap_uuid,
+                        "ap_name": str(payload.get("ap_name") or ""),
+                        "ap_mac": str(payload.get("ap_mac") or ""),
+                        "connection_ip": str(payload.get("connection_ip") or ""),
+                        "connection_state": str(payload.get("connection_state") or ""),
+                        "connection_time": str(payload.get("connection_time") or ""),
+                        "raw_time": str(payload.get("connection_record_raw_time") or ""),
+                        "resolved_time": payload.get("connection_record_resolved_time"),
+                        "raw_line": str(source.get("raw_line") or ""),
+                        "collected_at": str(payload.get("connection_record_collected_at") or ""),
+                        "source": "ac_connection_record",
+                        "created_at": now,
+                    },
+                )
                 self._upsert_ap_entity(conn, payload)
                 updated += 1
-            conn.commit()
+            if self._transaction is None:
+                conn.commit()
         return updated
 
     def list_trackside_switch_identity_rows(
@@ -1466,7 +1529,7 @@ class AcRepository:
     ) -> list[dict[str, object | None]]:
         """Return current-site switch identities for deterministic LLDP matching."""
 
-        with self.database.connect_readonly() as conn:
+        with closing(self.database.connect_readonly()) as conn, conn:
             rows = conn.execute(
                 f"""
                 SELECT d.device_uuid,
@@ -1505,7 +1568,7 @@ class AcRepository:
         self,
         station_affiliations: dict[str, object] | None = None,
     ) -> list[dict[str, object | None]]:
-        with self.database.connect_readonly() as conn:
+        with closing(self.database.connect_readonly()) as conn, conn:
             rows = conn.execute(
                 f"""
                 WITH normalized_lldp AS (
@@ -1613,7 +1676,7 @@ class AcRepository:
     def trackside_online_status_revision(
         self,
     ) -> dict[str, object]:
-        with self.database.connect_readonly() as conn:
+        with closing(self.database.connect_readonly()) as conn, conn:
             plan = conn.execute(
                 """
                 SELECT COUNT(*) AS row_count, COALESCE(MAX(updated_at), '') AS updated_at
@@ -1829,7 +1892,7 @@ class AcRepository:
         now = self._now()
         import_batch_id = str(uuid4())
         stats = {"total_rows": len(rows), "success_rows": 0, "updated_rows": 0, "skipped_rows": 0, "error_rows": 0}
-        with self.database.connect() as conn:
+        with closing(self.database.connect()) as conn, conn:
             for row in rows:
                 payload = self._payload(AP_EXTENSION_POINT_FIELDS, {**row, "import_batch_id": import_batch_id})
                 payload["station_id"] = str(payload.get("station_id") or "").strip()
@@ -1905,10 +1968,13 @@ class AcRepository:
         self.upsert_fit_ap_metadata({"ap_uuid": matches[0][0], **{aliases.get(key, key): value for key, value in values.items()}})
         return 1
 
-    def replace_fit_ap_optical(self, ac_device_uuid: str, rows: list[dict[str, object | None]]) -> None:
+    def replace_fit_ap_optical(
+        self, ac_device_uuid: str, rows: list[dict[str, object | None]],
+        *, transaction: sqlite3.Connection | None = None,
+    ) -> None:
         threshold_dbm = site_database_optical_rx_threshold(self.database.path)
         now = self._now()
-        with self.database.connect() as conn:
+        with self._owned_or_borrowed_connection(transaction) as conn:
             current_rows = [
                 dict(row)
                 for row in conn.execute(
@@ -2023,7 +2089,8 @@ class AcRepository:
                     and _fit_ap_lldp_changed(previous, payload)
                 ):
                     self._append_resource_lldp_history(conn, payload)
-            conn.commit()
+            if transaction is None:
+                conn.commit()
 
     def list_fit_ap_optical(self, ac_device_uuid: str) -> list[dict[str, object | None]]:
         with self.database.connect_readonly() as conn:
@@ -2134,7 +2201,7 @@ class AcRepository:
             return result
 
     def list_all_fit_ap_optical(self) -> list[dict[str, object | None]]:
-        with self.database.connect_readonly() as conn:
+        with closing(self.database.connect_readonly()) as conn, conn:
             rows = conn.execute(
                 "SELECT * FROM ac_fit_ap_optical ORDER BY ac_device_uuid, ap_name, id"
             ).fetchall()
@@ -2232,6 +2299,31 @@ class AcRepository:
                 conn, self.database.path, ("ap_endpoints", self.site_id, ap_uuid),
                 "trackside_ap_history_revision", load,
             )
+
+    def list_ap_optical_endpoints_for_page(
+        self, ap_uuids: list[str],
+    ) -> list[dict[str, object | None]]:
+        """Read exact AP endpoints from the bounded authority, never the history."""
+        if len(ap_uuids) > 200:
+            raise ValueError("AP optical endpoint page is limited to 200 identities")
+        uuids = sorted({value for value in ap_uuids if value})
+        if not uuids:
+            return []
+        placeholders = ", ".join("?" for _ in uuids)
+        with self.database.connect_readonly() as conn:
+            try:
+                rows = conn.execute(
+                    "SELECT ap_uuid, ap_mac_normalized, rx_dbm, status, collected_at, payload_json "
+                    "FROM optical_current WHERE site_id=? AND side='AP' "
+                    f"AND ap_identity IN ({placeholders}) AND ap_identity = ap_uuid "
+                    "AND EXISTS (SELECT 1 FROM optical_retention_meta WHERE key='authority' AND value=?)",
+                    [self.site_id, *uuids, OPTICAL_RETENTION_AUTHORITY],
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if str(exc) in {"no such table: optical_current", "no such table: optical_retention_meta"}:
+                    return []
+                raise
+        return [dict(row) for row in rows]
 
     def list_ap_optical_treatments(self) -> list[dict[str, object | None]]:
         with self.database.connect_readonly() as conn:
@@ -2405,7 +2497,7 @@ class AcRepository:
     ) -> list[dict[str, object | None]]:
         """Read the bounded LLDP current authority without touching history."""
 
-        with self.database.connect_readonly() as conn:
+        with closing(self.database.connect_readonly()) as conn, conn:
             if ap_uuids:
                 keys = sorted({str(value).strip() for value in ap_uuids if str(value).strip()})
                 if not keys:
@@ -2544,6 +2636,7 @@ class AcRepository:
             "radio": ("fit_ap_radio_history", "ap_identity"),
             "lldp": ("fit_ap_lldp_history", "resource_key"),
             "optical": ("optical_history", "ap_identity"),
+            "connection": ("ac_fit_ap_connection_history", "ap_uuid"),
         }.get(normalized_kind, ("", ""))
         if not table:
             _fit_ap_history_table(history_kind)
@@ -2551,7 +2644,10 @@ class AcRepository:
         if (start_time is None) != (end_time is None):
             raise ValueError("历史时间范围必须同时提供开始和结束时间")
         with self.database.connect_readonly() as conn:
-            if normalized_kind == "lldp":
+            if normalized_kind == "connection":
+                identity_sql = "site_id=? AND ap_uuid=? AND ac_device_uuid=?"
+                identity_params = (self.site_id, str(ap_uuid), str(ac_device_uuid or ""))
+            elif normalized_kind == "lldp":
                 scope_sql = " AND ac_device_uuid=?" if str(ac_device_uuid or "").strip() else ""
                 scope_params = (str(ac_device_uuid),) if scope_sql else ()
                 identity_sql = f"{identity_column}=?{scope_sql}"
@@ -2559,21 +2655,23 @@ class AcRepository:
             else:
                 identity_sql = f"site_id=? AND {identity_column}=?"
                 identity_params = (self.site_id, str(ap_uuid))
+            order_column = "collected_at" if normalized_kind == "connection" else "changed_at"
+            fallback_column = "created_at" if normalized_kind == "connection" else "changed_at"
             if start_time is None:
                 rows = conn.execute(
                     f"SELECT * FROM {table} WHERE {identity_sql} "
-                    "ORDER BY changed_at DESC, id DESC LIMIT ? OFFSET ?",
+                    f"ORDER BY {order_column} DESC, id DESC LIMIT ? OFFSET ?",
                     (*identity_params, max(1, int(limit)), max(0, int(offset))),
                 ).fetchall()
             else:
                 recent_limit = "LIMIT 10" if normalized_kind in {"radio", "lldp"} else ""
                 rows = conn.execute(
                     f"WITH recent AS (SELECT * FROM {table} WHERE {identity_sql} "
-                    f"ORDER BY changed_at DESC, id DESC {recent_limit}) "
+                    f"ORDER BY {order_column} DESC, id DESC {recent_limit}) "
                     "SELECT * FROM recent "
-                    "WHERE julianday(COALESCE(NULLIF(collected_at, ''), changed_at)) >= julianday(?) "
-                    "AND julianday(COALESCE(NULLIF(collected_at, ''), changed_at)) <= julianday(?) "
-                    "ORDER BY julianday(COALESCE(NULLIF(collected_at, ''), changed_at)) DESC, id DESC "
+                    f"WHERE julianday(COALESCE(NULLIF(collected_at, ''), {fallback_column})) >= julianday(?) "
+                    f"AND julianday(COALESCE(NULLIF(collected_at, ''), {fallback_column})) <= julianday(?) "
+                    f"ORDER BY julianday(COALESCE(NULLIF(collected_at, ''), {fallback_column})) DESC, id DESC "
                     "LIMIT ? OFFSET ?",
                     (*identity_params, start_time, end_time, max(1, int(limit)), max(0, int(offset))),
                 ).fetchall()
@@ -2598,6 +2696,7 @@ class AcRepository:
             "radio": ("fit_ap_radio_history", "ap_identity"),
             "lldp": ("fit_ap_lldp_history", "resource_key"),
             "optical": ("optical_history", "ap_identity"),
+            "connection": ("ac_fit_ap_connection_history", "ap_uuid"),
         }.get(normalized_kind, ("", ""))
         if not table:
             _fit_ap_history_table(history_kind)
@@ -2605,7 +2704,10 @@ class AcRepository:
         if (start_time is None) != (end_time is None):
             raise ValueError("历史时间范围必须同时提供开始和结束时间")
         with self.database.connect_readonly() as conn:
-            if normalized_kind == "lldp":
+            if normalized_kind == "connection":
+                identity_sql = "site_id=? AND ap_uuid=? AND ac_device_uuid=?"
+                identity_params = (self.site_id, str(ap_uuid), str(ac_device_uuid or ""))
+            elif normalized_kind == "lldp":
                 scope_sql = " AND ac_device_uuid=?" if str(ac_device_uuid or "").strip() else ""
                 scope_params = (str(ac_device_uuid),) if scope_sql else ()
                 identity_sql = f"{identity_column}=?{scope_sql}"
@@ -2620,19 +2722,21 @@ class AcRepository:
                 ).fetchone()
             else:
                 recent_limit = "LIMIT 10" if normalized_kind in {"radio", "lldp"} else ""
+                order_column = "collected_at" if normalized_kind == "connection" else "changed_at"
+                fallback_column = "created_at" if normalized_kind == "connection" else "changed_at"
                 row = conn.execute(
                     f"WITH recent AS (SELECT * FROM {table} WHERE {identity_sql} "
-                    f"ORDER BY changed_at DESC, id DESC {recent_limit}) "
+                    f"ORDER BY {order_column} DESC, id DESC {recent_limit}) "
                     "SELECT COUNT(*) AS total FROM recent "
-                    "WHERE julianday(COALESCE(NULLIF(collected_at, ''), changed_at)) >= julianday(?) "
-                    "AND julianday(COALESCE(NULLIF(collected_at, ''), changed_at)) <= julianday(?)",
+                    f"WHERE julianday(COALESCE(NULLIF(collected_at, ''), {fallback_column})) >= julianday(?) "
+                    f"AND julianday(COALESCE(NULLIF(collected_at, ''), {fallback_column})) <= julianday(?)",
                     (*identity_params, start_time, end_time),
                 ).fetchone()
         total = int(row["total"] if row is not None else 0)
-        return total if normalized_kind == "optical" else min(10, total)
+        return total if normalized_kind == "optical" or start_time is not None else min(10, total)
 
     def get_fit_ap_recent_change_counts(self, ap_uuid: str) -> dict[str, int]:
-        counts = {"radio": 0, "lldp": 0, "optical": 0}
+        counts = {"radio": 0, "lldp": 0, "optical": 0, "connection": 0}
         if not str(ap_uuid or "").strip():
             return counts
         queries = {
@@ -2649,6 +2753,11 @@ class AcRepository:
             "optical": (
                 "SELECT COUNT(*) AS total FROM optical_history "
                 "WHERE site_id=? AND ap_identity=?",
+                (self.site_id, str(ap_uuid)),
+            ),
+            "connection": (
+                "SELECT COUNT(*) AS total FROM ac_fit_ap_connection_history "
+                "WHERE site_id=? AND ap_uuid=?",
                 (self.site_id, str(ap_uuid)),
             ),
         }
@@ -3152,7 +3261,7 @@ class AcRepository:
             if mode == TRACKSIDE_AP_PLAN_MODE
             else rows
         )
-        with self.database.connect() as conn:
+        with closing(self.database.connect()) as conn, conn:
             conn.execute("DELETE FROM ac_trackside_ap_plan WHERE mode = ?", (mode,))
             for index, row in enumerate(rows_to_save):
                 payload = self._trackside_plan_payload(mode, row, index, now)
@@ -4103,7 +4212,7 @@ class AcRepository:
                 "last_resource_update_at": payload.get("collected_at") or now,
                 "connection_state": connection_state or existing_data.get("connection_state"),
                 "connection_record_raw_time": (
-                    self._clean_identity_value(payload.get("connection_record_raw_time"))
+                    str(payload.get("connection_record_raw_time") or "").strip() or None
                     if connection_observed
                     else existing_data.get("connection_record_raw_time")
                 ),
@@ -4724,7 +4833,7 @@ class AcRepository:
 
     def _list_trackside_ap_plan_by_mode(self, mode: str) -> list[dict[str, object | None]]:
         mode = self._normalize_trackside_plan_mode(mode)
-        with self.database.connect_readonly() as conn:
+        with closing(self.database.connect_readonly()) as conn, conn:
             rows = conn.execute(
                 """
                 SELECT * FROM ac_trackside_ap_plan
@@ -4739,7 +4848,7 @@ class AcRepository:
         )
 
     def _trackside_ap_plan_station_rows(self) -> list[dict[str, object | None]]:
-        with self.database.connect_readonly() as conn:
+        with closing(self.database.connect_readonly()) as conn, conn:
             rows = conn.execute(
                 """
                 SELECT station_id, station_name, raw_payload_json

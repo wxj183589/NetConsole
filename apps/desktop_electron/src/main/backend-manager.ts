@@ -1,8 +1,8 @@
 import { spawn as spawnChild } from 'node:child_process'
 import type { SpawnOptionsWithoutStdio } from 'node:child_process'
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { delimiter, isAbsolute } from 'node:path'
+import { delimiter, dirname, isAbsolute, resolve } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 
 import {
@@ -127,6 +127,72 @@ export interface PythonBackendManagerOptions {
   onShutdownComponent?: (trace: BackendShutdownComponentTrace) => void
 }
 
+interface GroundTerminalPin {
+  authority_site: string
+  site: string
+  mode: 'COLLECT_ONLY' | 'OFFLINE_REPLAY'
+  run_id: string
+  ledger_sha256: string
+  directory_identity: readonly [number, number]
+  lock_identity: readonly [number, number]
+  ledger_identity: readonly [number, number]
+}
+
+interface IsolatedSidecarScope {
+  activeDataRoot: string
+  authoritySite: string
+}
+
+interface SyntheticSyslogScope extends IsolatedSidecarScope {
+  bindFixtureSite?: true
+}
+
+interface TerminalReplayDescriptor extends IsolatedSidecarScope {
+  terminalPin: GroundTerminalPin
+  /** Trusted launcher resolves only after its writer has exited successfully. */
+  writerClosed: Promise<void>
+}
+
+interface IsolatedSidecarHost {
+  isPackaged: boolean
+  runtimeMode: PythonBackendManagerOptions['runtimeMode']
+  executable: string
+  projectRoot: string
+}
+
+type IsolatedSidecarHarness = Pick<PythonBackendManagerOptions, 'spawnProcess' | 'fetchImpl' | 'delay'>
+type IsolatedSidecar =
+  | { kind: 'terminal-replay'; pin: GroundTerminalPin }
+  | { kind: 'synthetic-syslog'; fixtureAlias?: string }
+type SidecarControl = { start: () => Promise<BackendRuntimeInfo>; stop: () => Promise<void> }
+
+function copyGroundTerminalPin(pin: GroundTerminalPin): GroundTerminalPin {
+  const identityKeys = ['directory_identity', 'lock_identity', 'ledger_identity'] as const
+  const scopeKeys = ['authority_site', 'site', 'mode', 'run_id', 'ledger_sha256'] as const
+  const keys = [...scopeKeys, ...identityKeys]
+  if (
+    !pin || Object.keys(pin).sort().join(',') !== keys.sort().join(',')
+    || scopeKeys.some((key) => typeof pin[key] !== 'string')
+    || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(pin.authority_site)
+    || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/.test(pin.site)
+    || (pin.mode !== 'COLLECT_ONLY' && pin.mode !== 'OFFLINE_REPLAY')
+    || !/^v2run_[a-f0-9]{32}$/.test(pin.run_id)
+    || !/^[a-f0-9]{64}$/.test(pin.ledger_sha256)
+    || identityKeys.some((key) => {
+      const id = pin[key]
+      return !Array.isArray(id) || id.length !== 2
+        || ![id[0], id[1]].every((n) => Number.isSafeInteger(n) && n >= 0) || id[1] === 0
+    })
+  ) throw new Error('Invalid writer terminal pin')
+  return {
+    authority_site: pin.authority_site, site: pin.site, mode: pin.mode,
+    run_id: pin.run_id, ledger_sha256: pin.ledger_sha256,
+    directory_identity: [...pin.directory_identity],
+    lock_identity: [...pin.lock_identity],
+    ledger_identity: [...pin.ledger_identity],
+  }
+}
+
 export class PythonBackendManager {
   private state: BackendStatus['state'] = 'stopped'
   private runtime?: BackendRuntimeInfo
@@ -144,6 +210,11 @@ export class PythonBackendManager {
   private readonly expectedExit = new WeakSet<ManagedChildProcess>()
   private readonly shutdownReceived = new WeakSet<ManagedChildProcess>()
   private readonly shutdownComplete = new WeakSet<ManagedChildProcess>()
+  private readonly shutdownFailed = new WeakSet<ManagedChildProcess>()
+  private readonly childExits = new WeakMap<ManagedChildProcess, { code: number | null; signal: NodeJS.Signals | null }>()
+  private ordinaryShutdownFailure?: string
+  private ordinaryFailedStopChild?: ManagedChildProcess
+  private readonly forcedShutdownChildren = new WeakSet<ManagedChildProcess>()
   private readonly restartDrainComplete = new WeakSet<ManagedChildProcess>()
   private readonly restartShutdownChildren = new WeakSet<ManagedChildProcess>()
   private restartProbe?: {
@@ -154,6 +225,7 @@ export class PythonBackendManager {
   private readonly listeners = new Set<(status: BackendStatus) => void>()
   private readonly shutdownReceivedListeners = new Set<(child: ManagedChildProcess) => void>()
   private readonly shutdownCompleteListeners = new Set<(child: ManagedChildProcess) => void>()
+  private readonly shutdownFailedListeners = new Set<(child: ManagedChildProcess) => void>()
   private readonly options: Required<Pick<
     PythonBackendManagerOptions,
     'startupTimeoutMs' | 'startupHardTimeoutMs' | 'shutdownAckTimeoutMs' | 'shutdownGracefulTimeoutMs' | 'processExitTimeoutMs' | 'stopTimeoutMs' | 'pollIntervalMs' | 'spawnProcess' | 'fetchImpl' | 'createToken' | 'delay' | 'forceTerminateProcessTree' | 'logger'
@@ -180,6 +252,103 @@ export class PythonBackendManager {
     }
   }
 
+  private isolatedSidecar?: IsolatedSidecar
+
+  /** Explicit source-dev sidecar for a trusted in-memory writer handoff only. */
+  static terminalReplaySidecar(
+    host: IsolatedSidecarHost,
+    descriptor: TerminalReplayDescriptor,
+    harness: IsolatedSidecarHarness = {},
+  ): SidecarControl {
+    const { authoritySite, terminalPin, writerClosed } = descriptor
+    if (!writerClosed || typeof writerClosed.then !== 'function') {
+      throw new Error('Terminal replay sidecar requires a writer exit')
+    }
+    const pin = copyGroundTerminalPin(terminalPin)
+    if (authoritySite !== pin.authority_site) throw new Error('Terminal pin differs from the enrolled repository')
+    const manager = this.createIsolatedSidecar(host, descriptor, { kind: 'terminal-replay', pin }, harness)
+    const writerExit = Promise.resolve(writerClosed).then(() => true, () => false)
+    return this.sidecarControl(manager, async () => {
+      if (!await writerExit) throw new Error('Terminal replay writer exit was not confirmed')
+    })
+  }
+
+  /** Explicit source-dev launch for a fixed synthetic Syslog fixture. */
+  static syntheticSyslogSidecar(
+    host: IsolatedSidecarHost,
+    scope: SyntheticSyslogScope,
+    harness: IsolatedSidecarHarness = {},
+  ): SidecarControl & { readonly siteAlias: string } {
+    const keys = Object.keys(scope).sort().join(',')
+    if (keys !== 'activeDataRoot,authoritySite'
+        && !(keys === 'activeDataRoot,authoritySite,bindFixtureSite' && scope.bindFixtureSite === true)) {
+      throw new Error('Synthetic Syslog sidecar accepts only an enrolled isolated scope')
+    }
+    // A fixture alias is derived, not caller-selectable. The child verifies
+    // this against its approved canonical data root and the repository authority.
+    const fixtureAlias = scope.bindFixtureSite
+      ? 'fixture-' + createHash('sha256')
+        .update(`netconsole-syslog-fixture-v1\0${scope.activeDataRoot}\0${scope.authoritySite}`)
+        .digest('hex').slice(0, 24)
+      : undefined
+    const manager = this.createIsolatedSidecar(host, scope, { kind: 'synthetic-syslog', fixtureAlias }, harness)
+    return Object.freeze({ ...this.sidecarControl(manager), siteAlias: fixtureAlias ?? 'demo' })
+  }
+
+  private static createIsolatedSidecar(
+    host: IsolatedSidecarHost,
+    { activeDataRoot, authoritySite }: IsolatedSidecarScope,
+    sidecar: IsolatedSidecar,
+    harness: IsolatedSidecarHarness,
+  ): PythonBackendManager {
+    if (host.isPackaged !== false || host.runtimeMode !== 'desktop-development'
+        || !['linux', 'darwin'].includes(process.platform)) {
+      throw new Error('Isolated sidecar requires a POSIX development host')
+    }
+    if (![host.executable, host.projectRoot, activeDataRoot].every((path) => isAbsolute(path) && resolve(path) === path)
+        || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(authoritySite)) {
+      throw new Error('Isolated sidecar requires trusted absolute development roots and an authority')
+    }
+    const flag = sidecar.kind === 'terminal-replay' ? '--v2-repository-replay' : '--v2-synthetic-syslog'
+    const manager = new PythonBackendManager({
+      executable: host.executable,
+      argumentsPrefix: ['-m', 'netconsole.backend.electron_runtime', flag],
+      projectRoot: host.projectRoot,
+      dataRoot: activeDataRoot,
+      pythonPath: resolve(host.projectRoot, 'src'),
+      runtimeMode: 'desktop-development',
+      storageMode: 'isolated_test',
+      environment: {
+        PATH: process.env.PATH,
+        LANG: process.env.LANG,
+        NETCONSOLE_COLLECTION_MODE: 'disabled',
+        NETCONSOLE_ALLOW_PRODUCTION_WRITE: '0',
+        NETCONSOLE_V2_REPOSITORY_ROOT: resolve(dirname(activeDataRoot), 'v2-shadow'),
+        NETCONSOLE_V2_SITE_UUID: authoritySite,
+      },
+      spawnProcess: harness.spawnProcess,
+      fetchImpl: harness.fetchImpl,
+      delay: harness.delay,
+    })
+    manager.isolatedSidecar = sidecar
+    return manager
+  }
+
+  private static sidecarControl(manager: PythonBackendManager, beforeStart?: () => Promise<void>): SidecarControl {
+    let closed = false
+    return {
+      start: async () => {
+        await beforeStart?.()
+        if (closed) throw new Error('Isolated sidecar has been stopped')
+        return manager.start()
+      },
+      stop: async () => {
+        closed = true
+        await manager.stop()
+      },
+    }
+  }
+
   start(): Promise<BackendRuntimeInfo> {
     if (this.state === 'ready' && this.runtime) return Promise.resolve({ ...this.runtime })
     if (this.startPromise) return this.startPromise
@@ -187,6 +356,9 @@ export class PythonBackendManager {
     if (this.child?.exitCode === null) {
       return Promise.reject(new Error('Python backend process is still running after a failed stop'))
     }
+    // A previous child's graceful stop cannot carry over to a new startup.
+    // Retrying stop on the same child still retains its graceful drain requirement.
+    this.gracefulShutdownRequested = false
     this.stopRequested = false
     this.startPromise = this.startInternal()
       .catch((cause) => {
@@ -289,6 +461,13 @@ export class PythonBackendManager {
     return this.child?.exitCode === null
   }
 
+  /** A failed drain remains failed even after an observed natural process exit. */
+  hasExitedAfterUnconfirmedDrain(): boolean {
+    const child = this.ordinaryFailedStopChild
+    const exit = child && this.childExits.get(child)
+    return Boolean(child && exit && exit.code !== null && exit.signal === null && !this.forcedShutdownChildren.has(child))
+  }
+
   configureStorage(dataRoot: string, activeSiteId: string): void {
     if (this.child?.exitCode === null || this.state !== 'stopped') {
       throw new Error('Python backend must be stopped before storage reconfiguration')
@@ -307,11 +486,14 @@ export class PythonBackendManager {
     this.startupStartedAt = undefined
     this.startupLastProgressAt = undefined
     this.error = undefined
+    this.ordinaryShutdownFailure = undefined
+    this.ordinaryFailedStopChild = undefined
     this.transition('starting')
     if (this.stopRequested) throw new Error('Python backend startup was cancelled')
+    const isolated = this.isolatedSidecar
     const developmentMode = this.options.runtimeMode === 'desktop-development'
-      && (this.options.environment?.NETCONSOLE_DEV_MODE ?? process.env.NETCONSOLE_DEV_MODE) === '1'
-    const configuredToken = developmentMode
+      && (Boolean(isolated) || (this.options.environment?.NETCONSOLE_DEV_MODE ?? process.env.NETCONSOLE_DEV_MODE) === '1')
+    const configuredToken = developmentMode && !isolated
       ? (this.options.environment?.NETCONSOLE_DEV_SESSION_TOKEN ?? process.env.NETCONSOLE_DEV_SESSION_TOKEN)
       : undefined
     const apiToken = configuredToken || this.options.createToken()
@@ -321,7 +503,7 @@ export class PythonBackendManager {
     if (this.options.warmHandoffOwnerId && !/^[a-f0-9]{32}$/.test(this.options.warmHandoffOwnerId)) {
       throw new Error('Python backend warm handoff owner is invalid')
     }
-    const requestedPort = developmentMode
+    const requestedPort = developmentMode && !isolated
       ? parseDevelopmentPort(
         this.options.environment?.NETCONSOLE_DEV_BACKEND_PORT ?? process.env.NETCONSOLE_DEV_BACKEND_PORT,
       )
@@ -336,7 +518,7 @@ export class PythonBackendManager {
       ...(developmentMode ? ['--dev-mode'] : []),
     ]
     const environment: NodeJS.ProcessEnv = {
-      ...process.env,
+      ...(isolated ? {} : process.env),
       ...this.options.environment,
       PYTHONUNBUFFERED: '1',
       PYTHONUTF8: '1',
@@ -350,7 +532,7 @@ export class PythonBackendManager {
       NETCONSOLE_RUNTIME_MODE: this.options.storageMode === 'isolated_test' ? 'test' : this.options.runtimeMode,
     }
     if (this.options.pythonPath) {
-      const existingPythonPath = this.options.environment?.PYTHONPATH ?? process.env.PYTHONPATH
+      const existingPythonPath = isolated ? undefined : this.options.environment?.PYTHONPATH ?? process.env.PYTHONPATH
       environment.PYTHONPATH = existingPythonPath
         ? `${this.options.pythonPath}${delimiter}${existingPythonPath}`
         : this.options.pythonPath
@@ -379,6 +561,9 @@ export class PythonBackendManager {
       const runtimeAnnouncement = this.waitForRuntimeAnnouncement(child, apiToken, requestedPort, spawnedAt)
       child.stdin.write(`${JSON.stringify({
         session_token: apiToken,
+        ...(isolated?.kind === 'terminal-replay' ? { ground_terminal_pin: isolated.pin } : {}),
+        ...(isolated?.kind === 'synthetic-syslog' && isolated.fixtureAlias
+          ? { synthetic_syslog_alias: isolated.fixtureAlias } : {}),
         ...(this.options.warmHandoffOwnerId
           ? { warm_handoff_owner_id: this.options.warmHandoffOwnerId }
           : {}),
@@ -387,8 +572,11 @@ export class PythonBackendManager {
       this.options.onStartupMilestone?.('backend.handshake_received')
       this.runtime = runtime
       const buildIdentity = await this.pollUntilReady(child, runtime)
+      // A buffered health response may arrive after the child already exited
+      // or reported a startup failure. Publish only for the still-owned child.
+      this.requireActiveStartupChild(child)
       this.options.onStartupMilestone?.('backend.health_ready')
-      if (this.stopRequested) throw new Error('Python backend startup was cancelled')
+      this.requireActiveStartupChild(child)
       this.error = undefined
       this.transition('ready')
       this.options.logger('ELECTRON_BACKEND_READY', `base_url=${runtime.baseUrl}`)
@@ -411,7 +599,9 @@ export class PythonBackendManager {
         this.transition('failed')
         this.options.logger('ELECTRON_BACKEND_START_FAILED', message)
       }
-      if (child && !this.stopRequested) {
+      // stop() may win the race before spawnProcess returns. In that case the
+      // stop path had no child to own, so the startup failure must close it.
+      if (child && this.child === child && child.exitCode === null && !this.stopPromise) {
         try {
           await this.terminateOwnedChild(child, false)
         } catch (cleanupCause) {
@@ -496,7 +686,7 @@ export class PythonBackendManager {
           return
         }
         if (event === 'netconsole.electron_backend.startup_stage') {
-          if (isStartupStage(payload)) {
+          if (this.child === child && isStartupStage(payload)) {
             this.startupStage = payload.stage
             this.startupStageElapsedMs = payload.elapsed_ms
             this.startupLastProgressAt = Date.now()
@@ -509,6 +699,8 @@ export class PythonBackendManager {
           return
         }
         if (isStartupFailure(payload)) {
+          // Node can report exit before a retired child's pipes finish delivering data.
+          if (this.child !== child) return
           const recovery = payload.active_site_recovery
           const failure = Array.isArray(recovery)
             ? new BackendActiveSiteStartupError(payload.message, recovery.flatMap(parseRecoverySite))
@@ -520,6 +712,11 @@ export class PythonBackendManager {
         if (event === 'netconsole.electron_backend.shutdown_received') {
           this.shutdownReceived.add(child)
           for (const listener of this.shutdownReceivedListeners) listener(child)
+          return
+        }
+        if (event === 'netconsole.electron_backend.shutdown_failed') {
+          this.shutdownFailed.add(child)
+          for (const listener of this.shutdownFailedListeners) listener(child)
           return
         }
         if (event === 'netconsole.electron_backend.shutdown_complete') {
@@ -591,18 +788,22 @@ export class PythonBackendManager {
     })
   }
 
+  private requireActiveStartupChild(child: ManagedChildProcess): void {
+    if (this.stopRequested) throw new Error('Python backend startup was cancelled')
+    if (this.startupFailure) throw this.startupFailure
+    const timeoutError = this.currentStartupTimeoutError()
+    if (timeoutError) throw timeoutError
+    if (this.child !== child || child.exitCode !== null || this.childExits.has(child)) {
+      throw new Error('Python backend exited before becoming ready')
+    }
+  }
+
   private async pollUntilReady(
     child: ManagedChildProcess,
     runtime: BackendRuntimeInfo,
   ): Promise<BackendBuildIdentity> {
     while (true) {
-      if (this.stopRequested) throw new Error('Python backend startup was cancelled')
-      if (this.startupFailure) throw this.startupFailure
-      const timeoutError = this.currentStartupTimeoutError()
-      if (timeoutError) throw timeoutError
-      if (this.child !== child || child.exitCode !== null) {
-        throw new Error('Python backend exited before becoming ready')
-      }
+      this.requireActiveStartupChild(child)
       const controller = new AbortController()
       this.startupAbortControllers.add(controller)
       const remainingHardDeadline = this.options.startupHardTimeoutMs - (
@@ -636,7 +837,7 @@ export class PythonBackendManager {
   private attachProcessHandlers(child: ManagedChildProcess, apiToken: string): void {
     attachLineLogger(child.stderr, 'stderr', apiToken, this.options.logger)
     child.stdin.once('error', (cause: Error) => {
-      if (this.expectedExit.has(child)) return
+      if (this.child !== child || this.expectedExit.has(child)) return
       const message = this.safeError(cause, apiToken)
       this.startupFailure = new Error(message)
       if (this.state === 'ready') {
@@ -646,7 +847,7 @@ export class PythonBackendManager {
       }
     })
     child.once('error', (cause: Error) => {
-      if (this.expectedExit.has(child)) return
+      if (this.child !== child || this.expectedExit.has(child)) return
       const message = this.safeError(cause, apiToken)
       this.startupFailure = new Error(message)
       if (this.state === 'ready') {
@@ -656,15 +857,19 @@ export class PythonBackendManager {
       }
     })
     child.once('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+      this.childExits.set(child, { code, signal })
       this.options.logger(
         'ELECTRON_BACKEND_PROCESS_EXITED',
         `pid=${child.pid ?? 'none'} code=${code ?? 'none'} signal=${signal ?? 'none'}`,
       )
-      if (this.child === child) this.child = undefined
+      if (this.child !== child) return
+      this.child = undefined
       if (this.expectedExit.has(child)) return
       const detail = `Python backend exited unexpectedly (code=${code ?? 'none'}, signal=${signal ?? 'none'})`
       this.startupFailure ??= new Error(detail)
       if (this.state === 'ready') {
+        this.ordinaryShutdownFailure = detail
+        this.ordinaryFailedStopChild = child
         this.error = detail
         this.runtime = undefined
         this.transition('failed')
@@ -676,6 +881,7 @@ export class PythonBackendManager {
   private async stopInternal(restart?: BackendRestartShutdown): Promise<void> {
     const child = this.child
     if (restart && (!child || child.exitCode !== null)) throw new Error('Backend restart drain was not confirmed')
+    if (!restart && !child && this.ordinaryShutdownFailure) throw new Error(this.ordinaryShutdownFailure)
     if (child) {
       this.options.logger('ELECTRON_BACKEND_STOPPING')
       try {
@@ -687,12 +893,18 @@ export class PythonBackendManager {
         this.error = message
         this.transition('failed')
         this.options.logger('ELECTRON_BACKEND_STOP_FAILED', message)
+        if (!restart && this.gracefulShutdownRequested) {
+          this.ordinaryShutdownFailure = message
+          this.ordinaryFailedStopChild = child
+        }
         throw new Error(message)
       }
     }
     this.child = undefined
     this.runtime = undefined
     this.error = undefined
+    this.ordinaryShutdownFailure = undefined
+    this.ordinaryFailedStopChild = undefined
     this.transition('stopped')
     this.options.logger('ELECTRON_BACKEND_STOPPED')
   }
@@ -704,7 +916,8 @@ export class PythonBackendManager {
   ): Promise<boolean> {
     if (restart) this.restartShutdownChildren.add(child)
     this.expectedExit.add(child)
-    if (child.exitCode !== null) {
+    if (child.exitCode !== null || this.childExits.has(child)) {
+      if (!restart && graceful) this.throwOrdinaryShutdownFailure(child, true)
       child.stdin.end()
       return true
     }
@@ -712,67 +925,101 @@ export class PythonBackendManager {
       await this.escalateTermination(child)
       return true
     }
-    let receivedListener!: (value: ManagedChildProcess) => void
-    const received = new Promise<boolean>((resolvePromise) => {
-      if (this.shutdownReceived.has(child)) {
-        resolvePromise(true)
-        return
-      }
-      receivedListener = (value) => {
-        if (value === child) resolvePromise(true)
-      }
-      this.shutdownReceivedListeners.add(receivedListener)
-    })
+    if (!restart) this.throwOrdinaryShutdownFailure(child, true)
+    let endUnconfirmed!: () => void
+    const failure = new Promise<false>((resolvePromise) => { endUnconfirmed = () => resolvePromise(false) })
+    const onFailure = (value: ManagedChildProcess) => { if (value === child) endUnconfirmed() }
+    if (!restart) {
+      this.shutdownFailedListeners.add(onFailure)
+      child.once('exit', endUnconfirmed)
+      if (this.shutdownFailed.has(child) || this.childExits.has(child)) endUnconfirmed()
+    }
+    const checkpoint = (signal: Promise<boolean>) => restart ? signal : Promise.race([signal, failure])
     try {
-      this.sendRestartControl(child, { command: 'shutdown', ...restart })
-      this.options.logger('ELECTRON_BACKEND_SHUTDOWN_SENT')
-    } catch {
+      let receivedListener!: (value: ManagedChildProcess) => void
+      const received = new Promise<boolean>((resolvePromise) => {
+        if (this.shutdownReceived.has(child)) {
+          resolvePromise(true)
+          return
+        }
+        receivedListener = (value) => {
+          if (value === child) resolvePromise(true)
+        }
+        this.shutdownReceivedListeners.add(receivedListener)
+      })
+      try {
+        this.sendRestartControl(child, { command: 'shutdown', ...restart })
+        this.options.logger('ELECTRON_BACKEND_SHUTDOWN_SENT')
+      } catch {
+        this.shutdownReceivedListeners.delete(receivedListener)
+        this.options.logger('ELECTRON_BACKEND_SHUTDOWN_SEND_FAILED')
+        return false
+      }
+      const acknowledged = await this.waitForSignal(checkpoint(received), this.options.shutdownAckTimeoutMs)
       this.shutdownReceivedListeners.delete(receivedListener)
-      this.options.logger('ELECTRON_BACKEND_SHUTDOWN_SEND_FAILED')
-      return false
-    }
-    const acknowledged = await this.waitForSignal(received, this.options.shutdownAckTimeoutMs)
-    this.shutdownReceivedListeners.delete(receivedListener)
-    if (!acknowledged) {
-      this.options.logger('ELECTRON_BACKEND_SHUTDOWN_RECEIVED_TIMEOUT')
-      return false
-    }
-    this.options.logger('ELECTRON_BACKEND_SHUTDOWN_ACKNOWLEDGED')
-    let completeListener!: (value: ManagedChildProcess) => void
-    const complete = new Promise<boolean>((resolvePromise) => {
-      if (this.shutdownComplete.has(child)) {
-        resolvePromise(true)
-        return
+      if (!acknowledged) {
+        if (!restart) this.throwOrdinaryShutdownFailure(child, true)
+        this.options.logger('ELECTRON_BACKEND_SHUTDOWN_RECEIVED_TIMEOUT')
+        return false
       }
-      completeListener = (value) => {
-        if (value === child) resolvePromise(true)
+      this.options.logger('ELECTRON_BACKEND_SHUTDOWN_ACKNOWLEDGED')
+      let completeListener!: (value: ManagedChildProcess) => void
+      const complete = new Promise<boolean>((resolvePromise) => {
+        if (this.shutdownComplete.has(child)) {
+          resolvePromise(true)
+          return
+        }
+        completeListener = (value) => {
+          if (value === child) resolvePromise(true)
+        }
+        this.shutdownCompleteListeners.add(completeListener)
+      })
+      const shutdownComplete = await this.waitForSignal(checkpoint(complete), this.options.shutdownGracefulTimeoutMs)
+      this.shutdownCompleteListeners.delete(completeListener)
+      if (!shutdownComplete) {
+        if (!restart) this.throwOrdinaryShutdownFailure(child, true)
+        this.options.logger('ELECTRON_BACKEND_SHUTDOWN_COMPLETE_TIMEOUT')
+        return false
       }
-      this.shutdownCompleteListeners.add(completeListener)
-    })
-    const shutdownComplete = await this.waitForSignal(complete, this.options.shutdownGracefulTimeoutMs)
-    this.shutdownCompleteListeners.delete(completeListener)
-    if (!shutdownComplete) {
-      this.options.logger('ELECTRON_BACKEND_SHUTDOWN_COMPLETE_TIMEOUT')
-      return false
+      if (!restart) this.throwOrdinaryShutdownFailure(child, false)
+      this.options.logger('ELECTRON_BACKEND_SHUTDOWN_COMPLETE', 'backend marker received; waiting for process exit')
+      if (child.exitCode === null && !this.childExits.has(child)) {
+        try {
+          child.stdin.write(`${JSON.stringify({ command: 'exit' })}\n`, 'utf8')
+        } catch {
+          // stdin may already be closed after the runtime completed its shutdown.
+        }
+        child.stdin.end()
+      }
+      this.options.logger('ELECTRON_BACKEND_CONTROL_CLOSED')
+      const exitTimeoutMs = restart && this.restartDrainComplete.has(child)
+        ? Math.max(this.options.processExitTimeoutMs, this.options.restartProcessExitTimeoutMs ?? 15_000)
+        : this.options.processExitTimeoutMs
+      if (!(await this.waitForProcessExitWithin(child, exitTimeoutMs))) {
+        if (this.restartShutdownChildren.has(child)) return false
+        if (!this.childExits.has(child) && child.exitCode === null) {
+          if (!restart) this.throwOrdinaryShutdownFailure(child, false)
+          await this.escalateTermination(child)
+          throw new Error('Python backend required forced termination after the graceful shutdown marker')
+        }
+      }
+      if (!restart) this.throwOrdinaryShutdownFailure(child, false, true)
+      if (restart && (!this.restartDrainComplete.has(child) || child.exitCode !== 0)) return false
+      this.options.logger('ELECTRON_BACKEND_PROCESS_RELEASED')
+      return true
+    } finally {
+      this.shutdownFailedListeners.delete(onFailure)
+      child.removeListener('exit', endUnconfirmed)
     }
-    this.options.logger('ELECTRON_BACKEND_SHUTDOWN_COMPLETE')
-    try {
-      child.stdin.write(`${JSON.stringify({ command: 'exit' })}\n`, 'utf8')
-    } catch {
-      // stdin may already be closed after the runtime completed its shutdown.
+  }
+
+  private throwOrdinaryShutdownFailure(child: ManagedChildProcess, incomplete: boolean, requireExit = false): void {
+    if (this.shutdownFailed.has(child)) throw new Error('Python backend reported unconfirmed shutdown drain')
+    const exit = this.childExits.get(child)
+    const code = exit ? exit.code : child.exitCode
+    if ((requireExit || exit || code !== null) && (incomplete || code !== 0 || exit?.signal)) {
+      throw new Error(`Python backend exited without confirmed graceful shutdown (code=${code ?? 'none'} signal=${exit?.signal ?? 'none'})`)
     }
-    child.stdin.end()
-    this.options.logger('ELECTRON_BACKEND_CONTROL_CLOSED')
-    const exitTimeoutMs = restart && this.restartDrainComplete.has(child)
-      ? Math.max(this.options.processExitTimeoutMs, this.options.restartProcessExitTimeoutMs ?? 15_000)
-      : this.options.processExitTimeoutMs
-    if (!(await this.waitForProcessExitWithin(child, exitTimeoutMs))) {
-      if (this.restartShutdownChildren.has(child)) return false
-      await this.escalateTermination(child)
-    }
-    if (restart && (!this.restartDrainComplete.has(child) || child.exitCode !== 0)) return false
-    this.options.logger('ELECTRON_BACKEND_PROCESS_RELEASED')
-    return true
   }
 
   private async waitForSignal(signal: Promise<boolean>, timeoutMs: number): Promise<boolean> {
@@ -788,48 +1035,37 @@ export class PythonBackendManager {
   }
 
   private async waitForProcessExitWithin(child: ManagedChildProcess, timeoutMs: number): Promise<boolean> {
-    if (child.exitCode !== null) return true
-    const exited = this.waitForProcessExit(child).then(() => true)
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const timeout = new Promise<boolean>((resolvePromise) => {
-      timer = setTimeout(() => resolvePromise(false), timeoutMs)
+    if (child.exitCode !== null || this.childExits.has(child)) return true
+    return new Promise((resolvePromise) => {
+      const finish = (exited: boolean): void => {
+        clearTimeout(timer)
+        child.removeListener('exit', onExit)
+        child.removeListener('close', onExit)
+        resolvePromise(exited)
+      }
+      const onExit = (): void => finish(true)
+      const timer = setTimeout(() => finish(false), timeoutMs)
+      child.once('exit', onExit)
+      child.once('close', onExit)
     })
-    try {
-      return await Promise.race([exited, timeout])
-    } finally {
-      if (timer) clearTimeout(timer)
-    }
   }
 
   private async escalateTermination(child: ManagedChildProcess): Promise<void> {
+    const hasExited = () => child.exitCode !== null || this.childExits.has(child)
+    if (hasExited()) return
     child.stdin.end()
+    this.forcedShutdownChildren.add(child)
     this.options.logger('ELECTRON_BACKEND_TERMINATE_REQUESTED')
     child.kill('SIGTERM')
-    if (await this.waitForProcessExitWithin(child, this.options.processExitTimeoutMs)) return
+    if (await this.waitForProcessExitWithin(child, this.options.processExitTimeoutMs) || hasExited()) return
     child.kill('SIGKILL')
-    if (await this.waitForProcessExitWithin(child, this.options.processExitTimeoutMs)) return
+    if (await this.waitForProcessExitWithin(child, this.options.processExitTimeoutMs) || hasExited()) return
     const pid = child.pid
     if (process.platform === 'win32' && typeof pid === 'number' && Number.isInteger(pid) && pid > 0) {
       const terminated = await this.options.forceTerminateProcessTree(pid)
       if (terminated && await this.waitForProcessExitWithin(child, this.options.processExitTimeoutMs)) return
     }
     throw new Error('Python backend did not exit after termination escalation')
-  }
-
-  private waitForProcessExit(child: ManagedChildProcess): Promise<void> {
-    if (child.exitCode !== null) return Promise.resolve()
-    return new Promise((resolvePromise) => {
-      let settled = false
-      const finish = (): void => {
-        if (settled) return
-        settled = true
-        child.removeListener('exit', finish)
-        child.removeListener('close', finish)
-        resolvePromise()
-      }
-      child.once('exit', finish)
-      child.once('close', finish)
-    })
   }
 
   private transition(state: BackendStatus['state']): void {
@@ -926,6 +1162,12 @@ function attachLineLogger(
     if (pending) onLine?.(pending)
     logBackendOutput(source, pending, secret, logger)
   })
+  stream.on('error', (cause: Error) => {
+    // Windows can close an owned child pipe before the exit event is delivered.
+    // Keep that expected teardown observable without turning it into an uncaught Electron error.
+    const message = redactSensitiveText(cause instanceof Error ? cause.message : String(cause), [secret])
+    logger('ELECTRON_BACKEND_PIPE_ERROR', `source=${source} reason=${message || 'unknown'}`)
+  })
 }
 
 function logBackendOutput(
@@ -966,6 +1208,7 @@ function logBackendOutput(
       'netconsole.electron_backend.shutdown_progress',
       'netconsole.electron_backend.shutdown_component',
       'netconsole.electron_backend.shutdown_complete',
+      'netconsole.electron_backend.shutdown_failed',
     ])
     logger(
       event === 'netconsole.electron_backend.startup_sql_profile' ? 'ELECTRON_BACKEND_STARTUP_SQL_PROFILE' : 'ELECTRON_BACKEND_STDOUT',

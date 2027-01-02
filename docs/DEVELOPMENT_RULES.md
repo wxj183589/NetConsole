@@ -1,5 +1,7 @@
 # NetConsole 开发规则
 
+NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。 新业务关系遵循 `src/netconsole/core/v2_integer_identity.py` 的正整数契约。旧 UUID 仅用于理解既有接口或历史证据，不得作为新主键或永久映射。 下文旧字段与 Job 接口仅约束仍使用这些接口的模块。
+
 本文是新增功能和维护存量代码的强制检查表。
 
 ## 先判断任务类型
@@ -15,7 +17,7 @@
 
 ## 共享层稳定窗口与风险分级
 
-Electron-only 架构收口后的下一至两个开发周期是共享基础设施稳定窗口。业务 Bug 和必要兼容修复可以继续；`api/client`、`NcDataTable`、Task/Job、Export、AP Identity、Feature Registry、Path/DataRoot、Electron runtime 和构建发布原则上不做并行的大范围重构。稳定窗口结束必须以新的 `main` 基线通过为证据，不能只按日期宣布结束。
+Electron-only 架构收口后的下一至两个开发周期是共享基础设施稳定窗口。业务 Bug 和必要兼容修复可以继续；`api/client`、`NcDataTable`、Task/Job、Export、AP Identity、Feature Registry、Path/DataRoot、Electron runtime 和构建发布原则上不做并行的大范围重构。稳定窗口结束必须以新的 `nc-v2` 基线通过为证据，不能只按日期宣布结束。
 
 同一时间最多进行一个 L3/L4 共享基础设施重构。业务功能可以并行，但不得借业务需求顺手重写共享层；确需触碰共享层时将它计入当前唯一基础设施改动，并由集成负责人确认消费者和合并顺序。
 
@@ -26,14 +28,14 @@ Electron-only 架构收口后的下一至两个开发周期是共享基础设施
 - `L3`：共享组件、Renderer API 基础、Task/Job、Export、AP Identity；
 - `L4`：Feature Registry、DataRoot、数据库迁移、Electron runtime、CI、构建发布。
 
-机器可读范围与消费者套件以 [`config/architecture/change_impact_matrix.json`](../config/architecture/change_impact_matrix.json) 为准，执行入口为 `python -m scripts.quality.check_change_impact`。路径审计只能上调最低风险，不能替代语义审阅；跨领域、兼容协议或持久化行为变化必须人工上调。L3/L4 必须执行 [Consumer Matrix](./development/CHANGE_IMPACT_FRAMEWORK.md#consumer-matrix)，并在合并到 `main` 后对最终提交复验。
+机器可读范围与消费者套件以 [`config/architecture/change_impact_matrix.json`](../config/architecture/change_impact_matrix.json) 为准，执行入口为 `python -m scripts.quality.check_change_impact`。路径审计只能上调最低风险，不能替代语义审阅；跨领域、兼容协议或持久化行为变化必须人工上调。L3/L4 必须执行 [Consumer Matrix](./development/CHANGE_IMPACT_FRAMEWORK.md#consumer-matrix)，并在合并到 `nc-v2` 后对最终提交复验。
 
 ## 分支与 Worktree 生命周期
 
-- 普通分支目标寿命为当天，最长原则上 1～2 天；超过期限或基线明显漂移时，从最新 `main` 创建新 worktree/分支并只迁移本任务提交。
-- 不反复 merge `main` 到业务分支，不在业务分支解决与本任务无关的冲突，也不把其他线程的工作树改动带入本任务提交。
+- 普通分支目标寿命为当天，最长原则上 1～2 天；超过期限或基线明显漂移时，从最新 `nc-v2` 创建新 worktree/分支并只迁移本任务提交。
+- 不反复 merge `nc-v2` 到业务分支，不在业务分支解决与本任务无关的冲突，也不把其他线程的工作树改动带入本任务提交。
 - 开始 L3/L4 前检查高风险文件的并行所有权；有并行修改时由集成负责人决定串行、拆分或停止，无法确认时明确标记 `UNKNOWN`。
-- 合并顺序由依赖关系和风险决定，不以“谁先完成”替代集成审计。分支绿不等于 `main` 绿；合并后回归失败必须用独立修复任务恢复基线。
+- 合并顺序由依赖关系和风险决定，不以“谁先完成”替代集成审计。分支绿不等于 `nc-v2` 绿；合并后回归失败必须用独立修复任务恢复基线。
 
 ## 下一阶段 UI 与分层边界
 
@@ -166,7 +168,7 @@ SNMP 仅作为设备管理的只读连接测试与基础识别适配器存在，
 
 所有新增文件先分类，再落到唯一职责目录；不得因为启动方式、IDE 工作目录或临时排障而创建第二套运行目录。
 
-- 生产、源码开发和打包运行统一使用安装器登记的 `HKLM\Software\NetConsole\DataRoot`，由 `PathResolver` 派生 `sites/`、`runtime/`、`migrations/` 和 `staging/`。历史 `agents/` 目录只作为旧数据迁移/兼容来源，不再由运行时创建或写入。未配置数据根必须停止启动，禁止回退到 `LocalAppData`、用户目录、仓库、安装目录、当前工作目录或系统临时目录。
+- V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。 以下迁移条款仅用于已有维护工具，不能据此启动 V1 批量导入。
 - `LocalAppData\NetConsole`、`LocalAppData\NetConsole\Development`、仓库根 `data/` 和 `.local/` 只能作为受控迁移的只读来源；活动进程不得写入这些路径。发现它们在迁移完成后仍有新文件或 SQLite WAL/SHM，先停止旧进程并执行增量迁移，不能直接删除。
 - 已退役 Agent 的历史 `config.json`、`targets.json`、任务、日志和采集包只允许作为用户明确保留的旧迁移来源读取；当前运行时不得创建、更新或打包这些数据。配置中的 Token、密码、community 和私钥不得进入仓库、普通日志或迁移报告。
 - 源码树只保存源码、版本化配置、资源、测试样本、文档和维护脚本；数据库、原始回显、抓包、采集会话、报告、缓存、安装包和构建产物不得写回源码目录。测试必须使用显式 `RuntimeMode.TEST`，并将唯一测试根放在 `<repository-parent>\test-data\NetConsole\<run-id>`。
@@ -177,7 +179,7 @@ SNMP 仅作为设备管理的只读连接测试与基础识别适配器存在，
 
 ## 历史残留与 WIP 审计
 
-审计 stash、WIP 标签、snapshot refs 或 unmatched patch 时，目标是判断当前价值，不是把历史内容恢复到 `main`。每一项历史改动必须根据当前主线、现行架构和可重复验收条件归类为：
+审计 stash、WIP 标签、snapshot refs 或 unmatched patch 时，目标是判断当前价值，不是把历史内容恢复到 `nc-v2`。每一项历史改动必须根据当前主线、现行架构和可重复验收条件归类为：
 
 - `建议移植`：当前需求仍存在，主线确实缺少能力，旧实现无安全风险、符合现行分层和数据目录规则，且移植收益高于重新实现。
 - `已被主线替代`：主线已有等价或更完善实现；记录替代代码路径和依据，不重复合入。

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -119,6 +120,7 @@ def test_site_package_staging_recovers_interrupted_internal_and_publish_work(
         "completed_site_imports": 0,
         "restored_sync_imports": 0,
         "completed_sync_imports": 0,
+        "pending_sync_imports": 0,
         "rolled_back_lightweight_assets": 0,
         "completed_lightweight_assets": 0,
         "failures": [],
@@ -160,9 +162,13 @@ def test_site_package_staging_recovery_rejects_unbound_external_path(
     assert journal.is_file()
 
 
-def test_site_sync_import_startup_recovery_restores_applying_operation(
-    tmp_path: Path,
+@pytest.mark.parametrize("mode", ["structured", "raw", "legacy-raw", "missing-mode", "invalid-mode", "assets-phase", "database-intent"])
+def test_site_sync_import_startup_recovery_only_removes_verified_assets(
+    tmp_path: Path, mode: str,
 ) -> None:
+    staged_asset_phase = mode in {"assets-phase", "database-intent"}
+    if staged_asset_phase and os.name != "posix":
+        pytest.skip("differentiated file-phase journal is POSIX-only")
     paths = _paths(tmp_path)
     lifecycle = SitePackageStagingLifecycle(paths)
     operation_id = "1" * 32
@@ -186,34 +192,130 @@ def test_site_sync_import_startup_recovery_restores_applying_operation(
         package_id="package-1",
         package_sha256="a" * 64,
         base_revision=1,
-        raw_only=False,
+        raw_only=mode not in {"structured", "assets-phase", "database-intent"},
+        staged_asset_phase=staged_asset_phase,
         devices_existed=True,
         tasks_existed=True,
         metadata_existed=True,
         audit_path=audit,
     )
     lifecycle.mark_sync_import(journal, "PREPARED")
-    lifecycle.mark_sync_import(journal, "APPLYING")
+    if staged_asset_phase:
+        lifecycle.mark_sync_import(journal, "ASSETS_APPLYING")
+    if mode != "assets-phase":
+        lifecycle.mark_sync_import(journal, "APPLYING")
+    if mode in {"raw", "assets-phase"}:
+        for reserved in (target / "db/devices.db", target / "DB/devices.db-wal", target / "db/extra/../tasks.db-shm"):
+            with pytest.raises(ValueError, match="cannot register a database path"):
+                lifecycle.record_sync_import_created_path(journal, reserved)
     created = target / "files" / "sync-imports" / "new.log"
     lifecycle.record_sync_import_created_path(journal, created)
     created.parent.mkdir(parents=True)
     created.write_text("new", encoding="utf-8")
-    audit.parent.mkdir(parents=True)
-    audit.write_text("{}", encoding="utf-8")
+    if mode != "assets-phase":
+        audit.parent.mkdir(parents=True)
+        audit.write_text("{}", encoding="utf-8")
+
+    if mode in {"legacy-raw", "missing-mode", "invalid-mode"}:
+        journal_payload = json.loads(journal.read_text(encoding="utf-8"))
+        if mode == "legacy-raw":
+            journal_payload["schema_version"] = 1
+        elif mode == "missing-mode":
+            journal_payload.pop("raw_only")
+        else:
+            journal_payload["raw_only"] = "true"
+        journal.write_text(json.dumps(journal_payload), encoding="utf-8")
 
     result = lifecycle.recover_orphans()
+    untrusted_mode = mode in {"missing-mode", "invalid-mode"}
+    if untrusted_mode:
+        assert result.failures and journal.is_file() and recovery.is_dir()
+        assert created.read_text(encoding="utf-8") == "new"
+        assert json.loads(metadata.read_text(encoding="utf-8"))["revision"] == 2
+    else:
+        assert result.failures == []
 
-    assert result.failures == []
+    expected = ("after",)
     with sqlite3.connect(devices) as connection:
-        assert connection.execute("SELECT value FROM samples").fetchone() == ("before",)
+        assert connection.execute("SELECT value FROM samples").fetchone() == expected
     with sqlite3.connect(tasks) as connection:
-        assert connection.execute("SELECT value FROM samples").fetchone() == ("before",)
-    assert json.loads(metadata.read_text(encoding="utf-8"))["revision"] == 1
+        assert connection.execute("SELECT value FROM samples").fetchone() == expected
+    if untrusted_mode:
+        return
+    if mode in {"structured", "legacy-raw", "database-intent"}:
+        assert result.status == "PARTIAL"
+        assert result.pending_sync_imports == 1 and result.restored_sync_imports == 0
+        assert lifecycle.has_pending_structured_sync_import(target)
+        assert not lifecycle.has_pending_structured_sync_import(paths.sites_dir / "another-site")
+        assert created.read_text(encoding="utf-8") == "new"
+        assert json.loads(metadata.read_text(encoding="utf-8"))["revision"] == 2
+        assert audit.is_file() and journal.is_file() and recovery.is_dir()
+        assert lifecycle.recover_orphans().pending_sync_imports == 1
+        return
+    assert result.pending_sync_imports == 0
+    assert json.loads(metadata.read_text(encoding="utf-8"))["revision"] == (2 if mode == "assets-phase" else 1)
     assert not created.exists()
     assert not audit.exists()
     assert not recovery.exists()
     assert not journal.exists()
     assert result.restored_sync_imports == 1
+
+
+@pytest.mark.parametrize("task_sha_matches", [True, False])
+def test_sync_import_with_task_receipt_without_device_receipt_stays_pending(
+    tmp_path: Path, task_sha_matches: bool,
+) -> None:
+    from contextlib import closing
+
+    from netconsole.services.site_package_staging import write_local_sync_receipt
+    from netconsole.services.site_sync import _pending_database_recovery
+    from netconsole.services.site_storage import SiteStorageError
+
+    paths = _paths(tmp_path)
+    lifecycle = SitePackageStagingLifecycle(paths)
+    import_uuid = "22222222-2222-2222-2222-222222222222"
+    operation_id = import_uuid.replace("-", "")
+    site_uuid = "site-33333333-3333-3333-3333-333333333333"
+    target = paths.sites_dir / "line-two"
+    recovery = target / "files" / "backups" / f"sync-import-{import_uuid}"
+    audit = target / "sync" / "imports" / f"{import_uuid}.json"
+    devices = target / "db" / "devices.db"
+    tasks = target / "db" / "tasks.db"
+    _create_auxiliary_sqlite(devices, "subsequent-edit")
+    _create_auxiliary_sqlite(tasks, "committed-tasks")
+    _create_auxiliary_sqlite(recovery / "db" / "devices.db", "old-snapshot")
+    with closing(sqlite3.connect(tasks)) as db, db:
+        digest = "b" * 64 if task_sha_matches else "c" * 64
+        write_local_sync_receipt(db, (operation_id, digest, site_uuid), "tasks")
+    journal = lifecycle.begin_sync_import(
+        operation_id=operation_id, target=target, recovery=recovery,
+        audit_path=audit, package_id="package-2", package_sha256="b" * 64,
+        base_revision=4, raw_only=False, devices_existed=True,
+        tasks_existed=True, metadata_existed=True, receipt_site_uuid=site_uuid,
+    )
+    lifecycle.mark_sync_import(journal, "PREPARED")
+    lifecycle.mark_sync_import(journal, "APPLYING")
+
+    for _ in range(2):
+        cold = SitePackageStagingLifecycle(paths)
+        result = cold.recover_orphans()
+        assert result.status == "PARTIAL"
+        assert result.pending_sync_imports == 1 and result.completed_sync_imports == 0
+        stage = cold.pending_structured_sync_stage(target)
+        with pytest.raises(SiteStorageError) as blocked:
+            _pending_database_recovery(stage)
+        assert blocked.value.code == "SITE_IMPORT_RECOVERY_REQUIRED"
+        expected = (
+            "任务库提交已确认，但缺少设备库提交证据，与正常提交顺序不符"
+            if task_sha_matches else "尚未取得可核对的提交证据"
+        )
+        assert expected in str(blocked.value)
+        assert journal.is_file() and recovery.is_dir()
+        with closing(sqlite3.connect(devices)) as db:
+            assert db.execute("SELECT value FROM samples").fetchone() == ("subsequent-edit",)
+        with closing(sqlite3.connect(tasks)) as db:
+            assert db.execute("SELECT value FROM samples").fetchone() == ("committed-tasks",)
+            assert db.execute("SELECT role FROM netconsole_sync_commit_receipt").fetchall() == [("tasks",)]
 
 
 def test_site_sync_import_startup_recovery_keeps_applied_operation(
@@ -896,6 +998,47 @@ def test_site_trash_catalog_failure_rolls_directory_back(
     assert failed.value.code == "SITE_TRASH_FAILED"
     assert source.is_dir()
     assert sites.get_site("line-1")["display_name"] == "一号线"
+
+
+@pytest.mark.parametrize("publish_newer", [False, True])
+def test_site_trash_metadata_failure_only_rolls_back_own_pointer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, publish_newer: bool
+) -> None:
+    from netconsole.services import site_lifecycle
+
+    paths = _paths(tmp_path)
+    sites = SiteApplicationService(paths)
+    sites.create_site("demo", "演示局点")
+    sites.create_site("line-1", "一号线")
+    sites.create_site("line-2", "二号线")
+    sites.manager.set_current_site_reference("demo", site_id="demo")
+    app_path = paths.app_config_path
+    config = json.loads(app_path.read_bytes())
+    config["recent_sites"] = ["demo", "line-1"]
+    app_path.write_text(json.dumps(config), encoding="utf-8")
+    expected = app_path.read_bytes()
+    real_atomic_json = site_lifecycle._atomic_json
+
+    def fail_trash_metadata(path: Path, payload: object) -> None:
+        nonlocal expected
+        if path.name == ".netconsole-trash.json":
+            if publish_newer:
+                sites.manager.set_current_site_reference("line-2", site_id="line-2")
+                expected = app_path.read_bytes()
+                assert json.loads(expected)["current_site"] == "line-2"
+            raise OSError("synthetic trash metadata failure")
+        real_atomic_json(path, payload)
+
+    monkeypatch.setattr(site_lifecycle, "_atomic_json", fail_trash_metadata)
+    with pytest.raises(SiteStorageError) as failed:
+        SiteCleanupApplicationService(paths, sites).trash_site(
+            "line-1", confirm_display_name="一号线"
+        )
+
+    assert failed.value.code == "SITE_TRASH_FAILED"
+    assert sites.get_site("line-1")["display_name"] == "一号线"
+    assert paths.site_dir("line-1").is_dir()
+    assert app_path.read_bytes() == expected
 
 
 def test_site_trash_rejects_out_of_root_and_locked_directory(
@@ -3717,9 +3860,12 @@ def test_field_package_baseline_failure_rolls_back_files_and_registry(
     assert not target_paths.site_dir("line-one").exists()
 
 
+@pytest.mark.parametrize("mode", ["structured-merge", "raw-failure", "assets-failure", "intent-sync-failure"])
 def test_field_return_package_previews_and_applies_three_way_merge(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch, mode: str,
 ) -> None:
+    if mode in {"assets-failure", "intent-sync-failure"} and os.name != "posix":
+        pytest.skip("differentiated file-phase journal is POSIX-only")
     source_paths = _paths(tmp_path / "source")
     source_sites = SiteApplicationService(source_paths)
     source_sites.create_site("line-one", "一号线")
@@ -3829,6 +3975,75 @@ def test_field_return_package_previews_and_applies_three_way_merge(
     assert station_conflict["local_value"] == "江厦桥东站"
     assert station_conflict["returned_value"] == "东门口站至江厦桥东区间"
 
+    if mode != "structured-merge":
+        from netconsole.services import site_sync
+        from netconsole.services.site_sync import SiteSyncService
+
+        host = source_paths.site_dir("line-one")
+        imported = host / raw_file.relative_to(field_paths.site_dir("line-one"))
+        devices, tasks = host / "db/devices.db", host / "db/tasks.db"
+        metadata = host / "site_meta.json"
+        metadata_before = metadata.read_bytes()
+        external_metadata = json.loads(metadata_before)
+        external_metadata["external_update"] = "retain"
+        merge_files = SiteSyncService._merge_return_files
+
+        external_connections = []
+
+        def external_commit_then_fail(self, *args, **kwargs):
+            merge_files(self, *args, **kwargs)
+            assert imported.read_bytes() == raw_file.read_bytes()
+            for path in (devices, tasks):
+                connection = sqlite3.connect(path)
+                external_connections.append(connection)
+                assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+                connection.execute("PRAGMA wal_autocheckpoint=0")
+                connection.execute("CREATE TABLE sync_test_external_commit (value TEXT)")
+                connection.execute("INSERT INTO sync_test_external_commit VALUES ('retained')")
+                connection.commit()
+            if mode != "raw-failure":
+                metadata.write_text(json.dumps(external_metadata), encoding="utf-8")
+            if mode != "intent-sync-failure":
+                raise RuntimeError("synthetic failure after raw publication")
+
+        monkeypatch.setattr(SiteSyncService, "_merge_return_files", external_commit_then_fail)
+        if mode == "intent-sync-failure":
+            fsync = os.fsync
+            journal_dir = source_packages.staging_lifecycle.sync_import_journal_dir
+
+            def fail_after_intent_replace(fd):
+                if stat.S_ISDIR(os.fstat(fd).st_mode) and any(
+                    json.loads(journal.read_bytes())["state"] == "APPLYING"
+                    for journal in journal_dir.glob("*.json")
+                ):
+                    raise OSError("synthetic directory sync failure after intent replacement")
+                return fsync(fd)
+
+            monkeypatch.setattr(os, "fsync", fail_after_intent_replace)
+            monkeypatch.setattr(site_sync, "_apply_database_plan", lambda *args: pytest.fail("database entered without durable intent"))
+        try:
+            with pytest.raises((RuntimeError, OSError), match="synthetic (failure|directory sync failure)"):
+                source_packages.import_site(
+                    return_package, site_id="line-one", raw_only=mode == "raw-failure",
+                    conflict_resolutions=[{"conflict_id": item["conflict_id"], "choice": "returned"} for item in preview["conflicts"]],
+                )
+            for path in (devices, tasks):
+                assert path.with_name(path.name + "-wal").exists()
+                assert path.with_name(path.name + "-shm").exists()
+                with sqlite3.connect(path) as connection:
+                    assert connection.execute("SELECT value FROM sync_test_external_commit").fetchone() == ("retained",)
+        finally:
+            for connection in external_connections:
+                connection.close()
+        assert not imported.exists()
+        if mode == "raw-failure":
+            assert metadata.read_bytes() == metadata_before
+        else:
+            assert json.loads(metadata.read_bytes()) == external_metadata
+        assert not list(source_paths.site_backups_dir("line-one").glob("sync-import-*"))
+        assert not list((host / "sync/imports").glob("*.json"))
+        return
+
     with pytest.raises(SiteStorageError) as unresolved:
         source_packages.import_site(return_package, site_id="line-one")
     assert unresolved.value.code == "SITE_IMPORT_CONFLICT"
@@ -3912,3 +4127,65 @@ def test_legacy_site_requires_audit_before_exporting_field_collection_package(
         )
 
     assert error.value.code == "SITE_SYNC_AUDIT_REQUIRED"
+
+
+def test_first_run_rollback_preserves_later_cooperating_pointer_writer(tmp_path, monkeypatch):
+    import time
+    from netconsole.services import site_storage
+
+    paths = _paths(tmp_path)
+    service = SiteApplicationService(paths)
+    ready = tmp_path / "pointer-child-ready"
+    acquired = tmp_path / "pointer-child-acquired"
+    child_code = """
+import sys
+from pathlib import Path
+from netconsole.core.paths import PathResolver
+from netconsole.services.site_manager import SiteManager
+from netconsole.core.interprocess_lock import interprocess_file_lock
+paths = PathResolver(app_root=Path(sys.argv[1]), data_root=Path(sys.argv[2]))
+Path(sys.argv[3]).touch()
+with interprocess_file_lock(paths.runtime_dir / "locks" / "site-pointer.lock"):
+    Path(sys.argv[4]).touch()
+    paths.site_dir("later").mkdir(parents=True)
+    SiteManager(paths).set_current_site_reference("later", site_id="later")
+"""
+    original_log = site_storage.app_logger.log_info
+    child = None
+    observed_wait = False
+
+    def fail_after_publication(code, *args, **kwargs):
+        nonlocal child, observed_wait
+        if code != "FIRST_RUN_INITIALIZED":
+            return original_log(code, *args, **kwargs)
+        assert service.manager.trackside_publication_scope()[:2] == ("demo", "demo")
+        child = subprocess.Popen([
+            sys.executable, "-c", child_code, str(paths.app_root), str(paths.data_root), str(ready), str(acquired),
+        ])
+        deadline = time.monotonic() + 15
+        while not ready.exists():
+            assert child.poll() is None
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        deadline = time.monotonic() + 2
+        while not acquired.exists() and time.monotonic() < deadline:
+            assert child.poll() is None
+            time.sleep(0.02)
+        observed_wait = not acquired.exists()
+        raise OSError("synthetic failure after first-run publication")
+
+    monkeypatch.setattr(site_storage.app_logger, "log_info", fail_after_publication)
+    try:
+        with pytest.raises(SiteStorageError) as failed:
+            service.initialize_first_run_site(site_id="demo")
+        assert failed.value.code == "FIRST_RUN_INITIALIZATION_FAILED"
+        assert child is not None and child.wait(timeout=15) == 0
+        assert acquired.is_file()
+        assert observed_wait, "a competing pointer writer entered before first-run rollback"
+        assert service.manager.trackside_publication_scope()[:2] == ("later", "later")
+        assert not paths.site_dir("demo").exists()
+        assert not service.registry.path.exists()
+    finally:
+        if child is not None and child.poll() is None:
+            child.terminate()
+            child.wait(timeout=10)

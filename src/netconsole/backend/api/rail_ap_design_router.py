@@ -200,10 +200,13 @@ def publish_version(request: Request, project_id: str, version_id: str, payload:
 async def workbook_preview(
     request: Request, project_id: str, site_id: SiteId, file: UploadFile = File(...),
     engineering_plan: UploadFile | None = File(default=None),
+    version_id: Annotated[str | None, Query(min_length=1, max_length=160)] = None,
 ):
     from netconsole.services.rail_transit.ap_design_workbook import read_design_workbook
 
-    target = await run_in_threadpool(_call, lambda: _service(request).workspace(site_id, project_id))
+    target = await run_in_threadpool(_call, lambda: _service(request).workspace(site_id, project_id, version_id or ""))
+    if version_id is not None and target.version.status != "draft":
+        raise HTTPException(409, detail="请在设计草稿中预览导入工作簿")
     limit = 16 * 1024 * 1024
     content = await file.read(limit + 1)
     if len(content) > limit:
@@ -227,6 +230,13 @@ async def workbook_preview(
     except ValueError as error:
         raise HTTPException(422, detail=str(error)) from error
     result["data"]["rules"]["workbook_source"] = result["layout"]
+    if version_id is not None:
+        result["target"] = {
+            "site_id": site_id,
+            "project_id": target.project.id,
+            "version_id": target.version.id,
+            "revision": target.version.revision,
+        }
     return result
 
 

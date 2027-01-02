@@ -82,9 +82,19 @@ class SiteBatchLightweightExportRequest(ApiModel):
     table_preferences: dict[str, object] = Field(default_factory=dict)
 
 
+class SiteCollectionReturnAuthority(ApiModel):
+    """Pin obtained outside the return ZIP from the issuer and the collecting party."""
+
+    package_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    site_uuid: str = Field(min_length=1, max_length=64)
+    baseline_id: str = Field(min_length=36, max_length=36)
+    source_package_id: str = Field(min_length=36, max_length=36)
+
+
 class SiteImportInspectRequest(ApiModel):
     package_path: str = Field(min_length=1, max_length=32_767)
     target_site_id: str = Field(default="", max_length=63)
+    return_authority: SiteCollectionReturnAuthority | None = None
 
 
 class SiteConflictResolution(ApiModel):
@@ -94,6 +104,7 @@ class SiteConflictResolution(ApiModel):
 
 
 class SiteImportRequest(ApiModel):
+    return_authority: SiteCollectionReturnAuthority | None = None
     engineering_preview_token: str = Field(default="", max_length=64)
     package_path: str = Field(min_length=1, max_length=32_767)
     site_id: str = Field(default="", max_length=63)

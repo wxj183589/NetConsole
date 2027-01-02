@@ -1,6 +1,17 @@
 # AC 管理
 
+V2 原生 AC/FIT-AP 资源采集在同一个受控连接中尝试读取 `display wlan ap all radio verbose filter bbssid`。已获准的切换记录先采集，连接记录的 FIT-AP 整数身份附件优先占用 Raw 容量。BBSSID 读取超时或完整回显超出剩余 Raw 容量时，该次 Raw 省略此命令。回显已落盘但增强后的 Facts 超出容量时，保留完整 Raw，Current 和 History 省略整批 BBSSID 结构化证据。缺少 BBSSID 证据表示该次无法核证相应观测。
+
+快照中的 `bbssid_observations` 按 AP 与 Radio 保留当次报告值。同一 Radio 有多个值或同一值出现在多个 Radio 时标为冲突。没有唯一 AC 原生 APID 时无法核证归属。BBSSID 证据仅适用于该次快照，车辆位置回放仍需要带有效期的 FIT-AP 整数身份及事件字段类型证据。
+BBSSID 表仅解析 RID `1`、`2`、`3`。其他 RID 行保留在已封存的命令原文中，同批合法 Radio 观测和核心资源仍可查询。
+
 轨旁端口 PVID 候选发现只使用当前逐站规划的 VLAN 集合；最终核验在 AP 身份解析后，将实际端口 PVID 与该 AP 归属站点的规划 VLAN 比较，不通过交换机所属站点或 VLAN 反推 AP 身份。相同 VLAN 跨站点是合法情况。旧 VLAN 分组数据不参与当前候选或核验。规划和核验细节见 [轨旁 AP 逐站规划](./base-data/TRACKSIDE_AP_PLANNING.md)。
+
+FIT-AP 更换所属 AC 后，单台设备详情只显示与本次归属代次相符的本机观测。采集前后均须核对整数身份和经确认的序列号。证据不足时详情显示未知。AC 资源列表、导出和历史仍可查看原采集回显。
+
+V2 设备档案的“AC 归属历史”按 FIT-AP 整数 ID 显示首次登记和改派时刻、前后 AC 及归属代次。首次记录发生在旧站的改派操作时，旧 AC 只作为改派前归属显示，其起始时刻未知。当前归属与改派记录在同一个 Static 事务写入，既有采集按原代次回放。完整 Static 快照可保留这段归属历史。
+
+轨旁 AP 的最近采集状态也核对已换属设备的整数 ID 和归属代次。只有 AC 原始采集中的唯一序列号证据匹配当前归属，在线或离线才计入汇总。证据不足时计为未知。
 
 ## 当前状态
 
@@ -95,7 +106,23 @@ AC 总览、轨旁 AP 业务和 AP 扩展的本地重建终态也只保留行数
 
 Radio State/Usage/Clients 来自真实 `display wlan ap all radio` fixture；Mode/Band 只从 H3C `display wlan ap all radio type` 原文提取，缺失时显示“--”，不按 RID 或信道推断。connection-record 与 radio type 已用 H3C 官方样例做契约测试，仍需真实 AC 验收。普通批量更新在固定命令序列中执行 `display wlan ap all radio verbose filter bbssid`，该命令使用独立 120 秒读取超时并属于可选增强证据：成功时合并 Radio BBSSID，空结果或失败时记录 `bbssid_collect_status/bbssid_error` 并保留原始命令回显，不得丢弃已经由必需命令采集到的 FIT-AP 资源。已有 BSSID 会被保留。单 AP 深度更新使用同一受控命令并只 upsert 所选 AP，不删除同 AC 的其他 AP，也不猜测尚无事实源的 name 作用域 verbose 命令。Web DTO 不返回 AP/设备序列号，不显示 Radio 3。
 
+## V2 FIT-AP 点位资料
+
+AC 管理的已登记 FIT-AP 详情可维护里程、点位说明、当前线路方向与车站覆盖。线路方向可以设为上行、下行或未设置，由当前 AP 单独保存。选择当前局点中有效的正式车站，保存时校验启动实例、AP 与 AC 归属及点位版本。清除覆盖后显示仍有效的直属车站，没有符合条件的直属车站时留空。覆盖只用于当前点位；正式区间、设备组织和历史观测使用各自的登记资料。
+
+首次保存覆盖前备份 Static。完整快照 schema 19 含车站覆盖字段，导入确认显示覆盖数量。首次保存线路方向前备份 Static，完整快照 schema 20 同时保存车站覆盖与线路方向。恢复 schema 17 至 19 的快照后，点位线路方向初始为未设置。
+
 ## AP 详细采集、LLDP 与站点边界
+
+V2 connection-record 冷读按原证据验证局点、AC、地址和采集任务。同一采集批次的 AP 名称、APID、物理 MAC 和报告序列号均可唯一核对，且该序列号在采集前后的局点 Static 档案中都唯一对应采集 AC 下的在役 FIT-AP 时，接口附带采集时的整数 FIT-AP ID。历史证据缺少确认档案或存在冲突时，保留设备记录并省略 FIT-AP ID。设备显示的月日时分秒继续按原文展示。
+
+设备档案的 AC 归属历史可直接查看各归属期的接入记录。查询涵盖该 AC 当时已登记的管理地址。AC 换址或 FIT-AP 改派后，记录继续显示采集时的 AC 整数 ID、地址 ID、地址、角色和原始采集时间。已见证改派但缺少上一个归属期起点时，只使用改派前可核证的原始记录。
+
+时间轴可使用 `GET /api/v2/integer/catalog/ac-fit-ap-resources/assignment-connection-history`，提供局点与启动标识、AC 和 FIT-AP 整数 ID、归属期以及最多 31 天的采集时间窗。按 `observed_at_ns` 和 `task_id` 翻页，游标基于扫描快照，本页没有已核实记录时也应读取后续游标。响应中的 `observed_at_ns` 是主机提交的已核实观测时间，上界 `before_ns` 不包含。每条记录带原任务、会话、来源、代次、Raw 摘要及回执摘要，可按原任务和会话读取完整 Raw。只有地址或 MAC 的记录无法证明该 FIT-AP 归属，缺少精确原始身份或出现多个匹配时不纳入该归属期。
+
+`record.device_time` 保留设备原文。接入或离线状态变化的时间范围来自历史事件中同端点、同身份和归属期的前后两次已核实观测（`previous_observed_at_ns`、`observed_at_ns`）。具体发生时点在缺少设备时钟证据时保持未知。单次连接记录中的状态不据以补齐未观测时间段。
+
+FIT-AP 上下线历史保留前后两次采集时间、任务和 Raw 回执。两次 Raw 均证实相同 FIT-AP ID 及 AC 归属期时，事件显示原整数 ID 和已记录的归属期。AC 换址或 AP 改派后，仍可从原 AC 的地址历史按原管理地址回放。回放同时核对任务、会话、采集时间、Raw 回执、APID 以及事件中已核实的档案身份和归属期。早期事件缺少档案身份时仍可查看其原始证据。
 
 - AP 详细信息使用固定 `display wlan ap name <AP 名称> verbose` 命令，支持当前 AC 全量或页面选中 AP；只写入 `ac_fit_ap_details`、Radio 详细表和相应 raw/命令记录，不覆盖其他 FIT-AP 资源。目标 AP 必须属于当前 AC，名称只由后端从已持久化资源生成，Renderer 不提交任意命令文本。
 - FIT-AP 直连 LLDP 支持两种动态表头：`Local Interface / Chassis ID / Port ID / System Name` 和 `System Name / Local Interface / Chassis ID / Port ID`。解析先按表头字段位置切片，位置错位时再按 MAC、接口语义回退；缺少合法邻居 MAC 或邻居端口时不生成精确关系。通用邻居名 `H3C`、`Comware`、`Switch` 等只作为原始展示证据，不参与设备匹配；匹配优先级为邻居 MAC 精确匹配，其次反向设备 LLDP，名称/IP 不作为唯一设备证据，多候选返回 `ambiguous`。
@@ -105,9 +132,33 @@ Radio State/Usage/Clients 来自真实 `display wlan ap all radio` fixture；Mod
 
 Electron 的“打开 AC Web”使用固定 HTTPS URL 规则：优先使用已采集端口，缺失或无效时回退 443；Python DTO 生成受控 URL，Vue 只通过现有 Electron 外部 URL Bridge 打开。
 
+V2 的“打开 AC Web”位于无线管理的 AC 详情。产品功能配置允许时，页面仅为当前选择的已登记主管理或备用地址提供入口。V2 目录尚无 Web 端口字段，因此固定使用 HTTPS 443。点击后重新核对当前局点、会话、控制器和地址，再通过已有桌面桥接打开系统浏览器。未授权、已退役或无法确认的地址不提供入口。此操作不采集设备数据，不改写目录记录。
+
 FIT-AP 详情已提供站点、里程、点位说明和方向保存入口；保存通过受控后台任务写入现有元数据表。归属站点缺失时，Query Service 只在 LLDP 已匹配/部分匹配且邻居唯一对应有站点的交换机时返回建议；页面明确标记“保存后才写入”，不自动修改元数据。Radio、LLDP、光衰历史按 AP UUID 分页读取，仅返回展示白名单字段，不向 Web 暴露 `raw_log_path`，并继续遵守 Web 既有序列号脱敏边界。受控现场采集已覆盖一台 WA6522、一台 WA6624X 和同一 H3C AC 的 974 台 FIT-AP 资源刷新；该证据不替代 Electron 全量人工验收。
 
+## V2 AP 主备切换报表
+
+V2 在 H3C WX3820X 的 Comware 9 R1210P01 管理端点采集 AP 主备切换报表。先用该端点同一来源、generation 和主备角色的已封存设备诊断核对型号及软件版本，再在 AC/FIT-AP 原有命令序列末尾尝试可选的 `display wlan ap statistics switch-over-record`。命令回显随本次 AC 任务的 Raw 保存。超时、拒绝或无法读取报表时，AC/FIT-AP 仍按其必需证据结算。[H3C WX3800X R1210P01 命令参考](https://www.h3c.com/en/d_202403/2062532_294551_0.htm)
+
+任务中心历史可查看设备报出的切换时间、原因、结果、隧道断开原因和原始回显。AP MAC 由同一次 Raw 中可唯一核实的 AP 名称、APID 和 MAC 关联得出。设备时间保留原格式，管理端点列只表示报告来源。完整回显通过原有 Raw 保存操作获取。
+
 ## FIT-AP 离线身份连续性
+
+V2 FIT-AP 详情可按登记的主用或备用管理地址查看光衰历史，已退役的 AP 或 AC 也可读取。AP 更换所属 AC 后，本机历史继续按原 AP 和管理地址标识查询，采集时 AC ID 以该次 Raw 收据为准。
+
+无线管理、设备管理和轨旁 AP 详情中的普通光衰单采以页面所选的 AP、AC、归属期、管理地址及主备角色为准。后端在接单和派发前核对当前档案。归属或地址已变更时，请刷新详情后重新选择，原有有效光衰记录仍可查询。
+
+V2 普通 FIT-AP 单次和批量光衰采集支持局点 SSH 中继。退出 NetConsole V2 后，用同一 Windows 操作员账号在本机打开控制台，从安装目录运行以下命令。先为各个需要采集的 FIT-AP 管理地址批准已核实的 SSH 主机指纹，再启用该局点的跳板。
+
+```powershell
+$siteId = Read-Host '局点 ID'
+.\resources\backend\NetConsoleBackend.exe --v2-site-ssh-relay-prepare --approve-target $siteId
+.\resources\backend\NetConsoleBackend.exe --v2-site-ssh-relay-prepare --enable $siteId
+```
+
+配置绑定已登记局点、FIT-AP 管理地址和 SSH 端口。跳板与 FIT-AP 分别验证已批准的 SHA-256 主机指纹，然后各自发送登录凭据。启用后，缺少目标指纹、指纹不匹配或中继失败均会终止本次采集。跳板口令由当前 Windows 用户的 DPAPI 保护。轮换已保存的密钥或凭据时，在确认提示输入 `REPLACE`。
+
+需要恢复直连时，运行 `.\resources\backend\NetConsoleBackend.exe --v2-site-ssh-relay-prepare --disable $siteId` 并确认当前局点。
 
 FIT-AP 刷新将 `ap_uuid`、合法完整的 `ap_mac`、`serial_number`、`ap_name` 和 `model` 视为稳定身份字段。本次采集明确返回的有效值优先；本次值为空时，Repository 按当前 FIT-AP 资源、相同 `ap_uuid` 的 `ap_entities`、资源历史和资源快照顺序恢复最后有效值。恢复会记录 `FIT_AP_STATIC_IDENTITY_PRESERVED`，但不会把历史值伪装成本次 AC 命令的新观测，也不会从外观像 MAC 的 AP 名称推导物理 MAC。
 

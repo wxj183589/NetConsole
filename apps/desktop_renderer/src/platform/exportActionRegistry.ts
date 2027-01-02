@@ -13,6 +13,7 @@ const TEXT_MEDIA_TYPES = ['text/plain', 'text/markdown']
 
 export const userSelectedExportDefinitions = {
   'devices.csv': csvDefinition('devices', '设备清单'),
+  'devices.archive_xlsx': xlsxDefinition('devices', '设备档案'),
   'devices.task_results': xlsxDefinition('devices', '设备任务结果'),
   'devices.task_results_csv': csvDefinition('devices', '设备任务结果'),
   'devices.task_results_json': {
@@ -23,8 +24,10 @@ export const userSelectedExportDefinitions = {
     artifactMediaTypes: ['application/json'],
   },
   'devices.maintenance_results': csvDefinition('devices', '设备档案维护结果'),
+  'devices.batch_import_receipt': csvDefinition('devices', '设备批量导入回执'),
   'devices.generated_config': textDefinition('devices', '待审阅配置', 'txt'),
   'devices.template': csvDefinition('devices', '设备导入模板'),
+  'devices.template_xlsx': xlsxDefinition('devices', 'V2 设备导入模板'),
   'devices.securecrt': zipDefinition('devices', 'SecureCRT 会话'),
   'devices.diagnostics': zipDefinition('devices', '设备诊断信息'),
   'ac.fit_ap_resources': xlsxDefinition('ac', 'FIT-AP 资源'),
@@ -46,7 +49,20 @@ export const userSelectedExportDefinitions = {
   'rail.trackside_rename_commands': textDefinition('rail', '轨旁 AP 重命名命令', 'txt'),
   'rail.online_mr_report': xlsxDefinition('rail', 'Online MR 分析报告'),
   'rail.ground_history': csvDefinition('rail', '地面无人值守历史'),
+  'rail.history_v2_facts': csvDefinition('rail', '历史事实明细'),
+  'rail.vehicle_quality_history': csvDefinition('rail', '车辆质量历史事实'),
+  'rail.native_vehicle_quality_xlsx': xlsxDefinition('rail', '车辆探测质量报告'),
+  'rail.history_v2_facts_json': {
+    module: 'rail', label: '历史事实明细',
+    filters: [{ name: 'JSON 文件', extensions: ['json'] }],
+    artifactExtensions: ['json'], artifactMediaTypes: ['application/json'],
+  },
   'rail.ground_archive_syslog': zipDefinition('rail', '原始 Syslog'),
+  'rail.heartbeat_history_raw': {
+    module: 'rail', label: 'Heartbeat 历史 Raw',
+    filters: [{ name: 'Raw 文件', extensions: ['raw'] }],
+    artifactExtensions: ['raw'], artifactMediaTypes: ['application/octet-stream'],
+  },
   'rail.ground_history_json': {
     module: 'rail', label: '地面无人值守历史',
     filters: [{ name: 'JSON 文件', extensions: ['json'] }],

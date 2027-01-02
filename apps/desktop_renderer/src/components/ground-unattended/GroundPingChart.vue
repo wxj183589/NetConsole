@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { EChartsType } from 'echarts/core'
+import type { IntegerLiveBucket } from '../../api/v2IntegerUnattended'
 
 import type { GroundApTransition, GroundPingSample, GroundPingSeries } from '../../types/groundUnattended'
 import { readNetConsoleChartTokens, subscribeNetConsoleChartTheme } from '../../theme/echarts'
@@ -9,6 +10,7 @@ import { PING_CHART_COLORS, isPingFailureStatus, isPingUncertainStatus, pingStat
 
 const props = withDefaults(defineProps<{
   series: GroundPingSeries | null
+  summary?: {buckets:IntegerLiveBucket[];start_ms:number;end_ms:number}
   followLatest?: boolean
 }>(), {
   followLatest: true,
@@ -68,6 +70,7 @@ onBeforeUnmount(() => {
 })
 
 watch(() => props.series, scheduleRender, { deep: true })
+watch(() => props.summary, scheduleRender)
 watch(() => props.followLatest, (follow) => {
   if (follow) scheduleRender()
 })
@@ -120,11 +123,42 @@ function followLatestWindow(pointCount: number): void {
 function render(): void {
   if (!rttChart || !resultChart) return
   const theme = readNetConsoleChartTokens()
+  if (props.summary) {
+    const summary=props.summary
+    const tooltip=(raw:unknown)=>{
+      const point=(raw as {data?:{bucket?:IntegerLiveBucket}})?.data?.bucket
+      if (!point) return '暂无已提交观察'
+      return [new Date(point.start_ms).toLocaleString(),`已观测：${point.observed}`,`未收到回复：${point.lost}`,
+        `平均 RTT：${point.mean_rtt_ms===null?'—':point.mean_rtt_ms+' ms'}`,
+        `丢包率：${point.loss_percent===null?'未观察':point.loss_percent+'%'}`].join('<br/>')
+    }
+    const common={animation:false,grid:{left:54,right:24,top:32,bottom:54},tooltip:{trigger:'item',formatter:tooltip},
+      ...(!optionsInitialized?{dataZoom:[{type:'inside'},{type:'slider',height:18,bottom:8}]}:{}),
+      xAxis:{type:'time',min:summary.start_ms,max:summary.end_ms,axisLabel:{color:theme.textSecondary}}}
+    const points=(metric:'mean_rtt_ms'|'loss_percent')=>summary.buckets.map(bucket=>({value:[bucket.start_ms,bucket[metric]],bucket}))
+    rttChart.setOption({...common,yAxis:{type:'value',name:'平均 RTT (ms)',min:0,axisLabel:{color:theme.textSecondary},
+      splitLine:{lineStyle:{color:theme.border}}},series:[{name:'平均 RTT',type:'line',showSymbol:false,connectNulls:false,
+      data:points('mean_rtt_ms'),lineStyle:{color:PING_CHART_COLORS.rtt}}]}, {replaceMerge:['series','yAxis'],lazyUpdate:true})
+    resultChart.setOption({...common,yAxis:{type:'value',name:'已观测丢包率 (%)',min:0,max:100,axisLabel:{color:theme.textSecondary},
+      splitLine:{lineStyle:{color:theme.border}}},series:[{name:'桶内丢包率',type:'line',showSymbol:false,connectNulls:false,
+      data:points('loss_percent'),lineStyle:{color:PING_CHART_COLORS.failure}}]}, {replaceMerge:['series','yAxis'],lazyUpdate:true})
+    optionsInitialized=true
+    followLatestWindow(summary.buckets.length)
+    return
+  }
   const points = props.series?.points || []
-  const successes = points.filter((point) => point.status === 'SUCCESS' && !point.warmup_ignored)
-  const losses = points.filter((point) => isPingFailureStatus(point.status) && !point.warmup_ignored)
-  const warmup = points.filter((point) => point.warmup_ignored)
-  const uncertain = points.filter((point) => isPingUncertainStatus(point.status) && !point.warmup_ignored)
+  const successes: GroundPingSample[] = []
+  const losses: GroundPingSample[] = []
+  const warmup: GroundPingSample[] = []
+  const uncertain: GroundPingSample[] = []
+  const unknownPosition: GroundPingSample[] = []
+  for (const point of points) {
+    if (point.warmup_ignored) warmup.push(point)
+    else if (point.status === 'SUCCESS') successes.push(point)
+    else if (isPingFailureStatus(point.status)) losses.push(point)
+    else if (isPingUncertainStatus(point.status)) uncertain.push(point)
+    if (point.position_quality === 'UNKNOWN') unknownPosition.push(point)
+  }
   const transitions = props.series?.ap_transitions || []
   const transitionGroups = groupTransitions(transitions)
   const positionSegments = props.series?.position_segments || []
@@ -200,7 +234,7 @@ function render(): void {
       packetSeries('成功', successes, 4, PING_CHART_COLORS.success),
       packetSeries('丢包/超时', losses, 3, PING_CHART_COLORS.failure),
       packetSeries('预热忽略', warmup, 2, theme.textSecondary),
-      packetSeries('位置未知', points.filter((point) => point.position_quality === 'UNKNOWN'), 1, theme.warning),
+      packetSeries('位置未知', unknownPosition, 1, theme.warning),
       packetSeries('状态未知', uncertain, 0, theme.warning),
     ],
   }, { replaceMerge: ['series'], lazyUpdate: true })
@@ -209,7 +243,7 @@ function render(): void {
 }
 
 function rttSeriesData(points: GroundPingSample[]): Array<{ value: [string, number | null]; sample?: GroundPingSample }> {
-  const ordered = [...points].sort((left, right) => Date.parse(left.ts) - Date.parse(right.ts))
+  const ordered = orderedPingPoints(points)
   const data: Array<{ value: [string, number | null]; sample?: GroundPingSample }> = []
   let previousTime: number | null = null
 
@@ -225,6 +259,18 @@ function rttSeriesData(points: GroundPingSample[]): Array<{ value: [string, numb
   }
 
   return data
+}
+
+function orderedPingPoints(points: GroundPingSample[]): GroundPingSample[] {
+  let previous = Number.NEGATIVE_INFINITY
+  for (const point of points) {
+    const timestamp = Date.parse(point.ts)
+    if (!Number.isFinite(timestamp) || timestamp < previous) {
+      return [...points].sort((left, right) => Date.parse(left.ts) - Date.parse(right.ts))
+    }
+    previous = timestamp
+  }
+  return points
 }
 
 function packetSeries(name: string, points: GroundPingSample[], y: number, color: string) {
@@ -320,13 +366,13 @@ function escapeHtml(value: unknown): string {
 </script>
 
 <template>
-  <section class="ping-charts" aria-label="长 Ping 逐包图表">
+  <section class="ping-charts" :aria-label="summary ? '已提交采集分桶趋势' : '长 Ping 逐包图表'">
     <div>
-      <h3>RTT 与丢包时间曲线</h3>
+      <h3>{{ summary ? '已观测 RTT 均值（5 秒桶）' : 'RTT 与丢包时间曲线' }}</h3>
       <div ref="rttContainer" class="chart"></div>
     </div>
     <div>
-      <h3>Ping 包结果时间轴</h3>
+      <h3>{{ summary ? '已观测丢包率（5 秒桶）' : 'Ping 包结果时间轴' }}</h3>
       <div ref="resultContainer" class="chart result-chart"></div>
     </div>
   </section>

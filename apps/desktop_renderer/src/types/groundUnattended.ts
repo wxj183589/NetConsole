@@ -53,11 +53,18 @@ export interface GroundStatus {
   active_operation_id: string; active_operation_state: string; latest_operation_id: string; latest_operation_state: string
   message: string; updated_at: string
 }
+export interface GroundArchiveOutcome {
+  kind: 'READY' | 'OWNERSHIP_CONFLICT' | 'ZIP_FAILED' | 'PROJECTION_DEFERRED' | 'RAW_INCOMPLETE'
+  conflicting_run_ids?: string[]
+  more_conflicting_runs?: boolean
+}
+
 export interface GroundRun {
   run_id: string; site_id: string; run_date: string; state: GroundRunState; paused: boolean
   scheduled_start_at: string; scheduled_end_at: string; actual_started_at: string; actual_ended_at: string
   ping_sample_count: number; archive_id: string; archive_status: string; data_availability: GroundDataAvailability
   message: string; created_at: string; updated_at: string
+  archive_outcome?: GroundArchiveOutcome
 }
 export interface GroundEndpoint {
   engineering_context?: DeviceEngineeringContext
@@ -212,7 +219,15 @@ export interface GroundArchiveDetail {
     archive_sha256: string; manifest_sha256: string; file_count: number; legacy_manifest: boolean; message: string
   }
 }
-export interface GroundActionResponse { accepted: boolean; state: GroundRunState; run_id: string; operation_id: string; task_id?: string; message: string }
+export interface GroundActionResponse {
+  accepted: boolean
+  state: GroundRunState
+  run_id: string
+  operation_id: string
+  task_id?: string
+  message: string
+  existing_stop_mode?: 'STOP' | 'STOP_AND_ARCHIVE'
+}
 export type GroundQuickPingState = 'RUNNING' | 'STOPPING' | 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'TIME_LIMIT' | 'INTERRUPTED'
 export type GroundDataMode = 'LIVE_COLLECTION' | 'HISTORICAL_PLAYBACK'
 export interface GroundQuickPingTarget {
@@ -250,7 +265,11 @@ export interface GroundHistoryPage {
   items: GroundHistoryRecord[]; total: number; page: number; page_size: number; sources: Record<string, string>; has_more: boolean; next_cursor: string
   total_exact?: boolean
 }
+export interface GroundPinnedSyslogHistoryQuery {
+  projection: 'v2_syslog'; data_type: 'syslog_parsed'; expected_site_id: string; page: 1; page_size: 1
+}
 export interface GroundHistoryFilters {
+  projection?: 'legacy' | 'v2_syslog' | 'v2_quick_ping' | 'v2_heartbeat'; expected_site_id?: string
   sort_order?: 'asc' | 'desc'
   data_type?: string; run_id?: string; train_id?: string; mr_id?: string; mr_role?: string
   event_type?: string; start_at?: string; end_at?: string; cursor?: string
@@ -262,6 +281,7 @@ export interface GroundOperation {
   stop_trigger: 'USER_NORMAL_STOP' | 'USER_STOP_AND_ARCHIVE' | 'SCHEDULE_END' | 'PROFILE_DISABLED' | 'BACKEND_SHUTDOWN' | 'SITE_SWITCH' | 'RECOVERY' | 'FATAL_ERROR' | 'UNKNOWN'
   stop_reason: string; requested_by: string; request_id: string; previous_state: string; next_state: string; triggered_at: string
   result_summary: Record<string, unknown>
+  archive_outcome?: GroundArchiveOutcome
 }
 export interface GroundPingSample {
   error_reason?: string
@@ -381,6 +401,8 @@ export interface GroundHealth {
   udp_unidentified_count: number; udp_identity_conflict_count: number; udp_last_received_at: string
   udp_queue_length: number; udp_queue_capacity: number; udp_dropped_count: number; udp_socket_error_count: number; raw_records_written: number; raw_bytes_written: number
   raw_last_write_duration_ms: number; database_pending_count: number; database_last_batch_duration_ms: number; open_file_count: number
+  projection_backpressured?: boolean; projection_index_state?: 'UNKNOWN' | 'RAW_REGISTRATION_PENDING' | 'WRITE_BLOCKED' | 'CORRUPT' | 'READY'; projection_input_bytes?: number; projection_deferred_count?: number; projection_defer_reason?: string
+  oldest_unprocessed_log_wait_partial?: boolean
   raw_write_failed_count: number; raw_write_rate_bytes_per_second: number
   ping_target_count: number; ping_process_count: number; deep_queue_length: number; archive_pending_count: number; ac_pollers: GroundAcPollerHealth[]
   ping_sample_rate_per_second: number | null; ping_last_sample_at: string; ping_sample_write_duration_ms: number | null; ping_worker_warnings: string[]
@@ -389,6 +411,9 @@ export interface GroundHealth {
   receiver_alive: boolean; writer_alive: boolean; parser_alive: boolean
   received: number; written: number; parsed: number; parse_success_count: number; parse_error_count: number; parse_ignored_count: number; parser_rate_per_second: number; db_saved: number; dropped: number
   memory_queue_size: number; memory_queue_capacity: number; disk_queue_count: number
+  ingress_spool_limit_bytes?: number; ingress_spool_bytes?: number; ingress_spool_pending_count?: number; ingress_spool_rejected_count?: number
+  ingress_spool_state?: string; ingress_spool_reason?: string; ingress_gap_recorded?: boolean; ingress_gap_witness_failed?: boolean
+  ingress_spool_rejected_by_reason?: Record<string, number>
   parser_queue_size: number; parser_queue_capacity: number; raw_writer_queue_length: number; oldest_unprocessed_log_wait_seconds: number; parser_spool_failed_count: number
   position_update_count: number; position_updates_per_second: number; position_duplicate_count: number; position_out_of_order_count: number
   position_latency_p50_ms: number | null; position_latency_p95_ms: number | null; position_latency_p99_ms: number | null
@@ -531,3 +556,81 @@ export interface GroundMrMonitoring {
   identity_relations?: Array<Record<string, unknown>>; arp_observations?: Array<Record<string, unknown>>; identity_conflicts?: Array<Record<string, unknown>>
 }
 import type { DeviceEngineeringContext } from './deviceManagement'
+
+export type GroundReplaySource = 'quick_ping' | 'syslog'
+export interface GroundReplayPreflight {
+  site_id: string
+  source: GroundReplaySource
+  source_run_id: string
+  state: 'NEEDS_REPLAY' | 'PUBLISHED' | 'BLOCKED'
+  expected_observations: number
+  verified_observations: number
+  verified_facts: number
+  issue?: 'RAW_UNVERIFIED' | 'PARSER_REJECTED' | 'HISTORY_UNVERIFIED'
+}
+export type GroundExecutionMode = 'STANDARD' | 'COLLECT_ONLY' | 'OFFLINE_REPLAY'
+export type GroundManagedMode = Exclude<GroundExecutionMode, 'STANDARD'>
+export interface GroundExecutionModes {
+  site_id: string
+  can_resources?: boolean
+  isolated_standard_available?: boolean
+  v2_quick_ping_history_available?: boolean
+  v2_heartbeat_history_available?: boolean
+  v2_quick_ping_history_batch?: boolean
+  v2_replay_sources?: GroundReplaySource[]
+  v2_replay_preflight_available?: boolean
+  v2_syslog_history_available?: boolean
+  modes: { mode: GroundExecutionMode; available: boolean; reason: string; can_status?: boolean; can_stop?: boolean; can_read_terminal?: boolean }[]
+}
+
+export interface GroundModeProgress {
+  received: number
+  persisted: number
+  parsed: number
+  projected: number
+  failed: number
+  duplicate_raw_receipts: number
+  raw_segment_state?: 'SEALED' | 'SEALED_PARTIAL' | 'NOT_SEALED' | 'SEAL_FAILED' | null
+  raw_transfer_state?: 'EXPORTED' | 'NOT_EXPORTED' | 'EXPORT_UNCONFIRMED' | null
+  source_counts?: Array<{
+    name: string; received: number; persisted: number; failed: number; last_issue: string | null
+    raw_segment_state: 'SEALED' | 'SEALED_PARTIAL' | 'NOT_SEALED' | 'SEAL_FAILED' | null
+  }>
+  last_issue: string | null
+}
+
+export type GroundModeActionResponse = GroundActionResponse & {
+  mode?: GroundExecutionMode
+  progress?: GroundModeProgress
+}
+
+export interface GroundManagedRunKey {
+  site_id: string
+  mode: GroundManagedMode
+  run_id: string
+}
+
+export type GroundManagedRunState = 'QUEUED' | 'RUNNING' | 'STOP_REQUESTED' | 'COMPLETED' | 'FAILED' | 'CANCELLED'
+export interface GroundManagedRunStatus extends GroundManagedRunKey {
+  state: GroundManagedRunState
+  message: string
+  progress: GroundModeProgress | null
+}
+
+
+export type GroundResourceAction = 'NORMAL' | 'DEFER_ANALYSIS' | 'HOLD_NEW_CAPTURE' | 'STOP_CAPTURE'
+export interface GroundModeResources {
+  site_id: string
+  sampled_at: string
+  cpu_percent: number | null
+  rss_bytes: number | null
+  disk_free_bytes: number | null
+  queue_depth: number | null
+  raw_write_bytes_per_second: number | null
+  raw_write_latency_ms: number | null
+  network_connections: number | null
+  sqlite_lock_wait_ms: number | null
+  collection_delay_ms: number | null
+  pressure_action: GroundResourceAction | null
+  pressure_reasons: string[]
+}

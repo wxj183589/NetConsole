@@ -39,6 +39,8 @@ from netconsole.services.job_center.local_process_adapter import (
 from netconsole.services.job_center.task_application_service import (
     TaskApplicationService,
 )
+from netconsole.core.test_storage import safe_path
+from netconsole.services.ac.mesh_link_v2 import AcMeshPollHandoff, MeshLinkV2Capture
 from netconsole.services.online_mr_collector import NetmikoShellConnection
 
 
@@ -163,6 +165,21 @@ class AcMeshLinkResidentPollingApplicationService:
                 previous_status.get("task_id")
                 or previous_control.get("task_id")
             )
+            previous_task_id = str(
+                previous_control.get("task_id")
+                or previous_status.get("task_id")
+                or ""
+            )
+            previous_task = self._adopt_active_task(key, previous_task_id)
+            if previous_task is not None:
+                self._update_control(
+                    key,
+                    poll_interval_seconds=self._interval(poll_interval_seconds),
+                    stop_requested=False,
+                )
+                return AcMeshLinkResidentPollerStart(
+                    previous_task, poll_session_id, already_running=True, recovered=True
+                )
             task_id = f"ac-mesh-resident-{uuid.uuid4().hex}"
             task_name = f"AC Mesh-Link 常驻轮询 · {display_name}"
             self._write_json_atomic(
@@ -297,7 +314,15 @@ class AcMeshLinkResidentPollingApplicationService:
         timeout_seconds: float = 25.0,
     ) -> AcMeshLinkResidentStopResult:
         site = SiteManager(self.paths).validate_site_name(site_name)
+        persisted_statuses = self.list_statuses(site_name=site, run_id=run_id)
         with self._lock:
+            for status in persisted_statuses:
+                controller_id = str(status.get("controller_id") or "")
+                task_id = str(status.get("task_id") or "")
+                if controller_id and task_id:
+                    self._adopt_active_task(
+                        (site, str(run_id), controller_id), task_id
+                    )
             keys = [
                 key
                 for key in self._active
@@ -404,6 +429,20 @@ class AcMeshLinkResidentPollingApplicationService:
         if callable(checker) and not checker(task_id):
             self._active.pop(key, None)
             return None
+        return snapshot
+
+    def _adopt_active_task(
+        self, key: tuple[str, str, str], task_id: str
+    ) -> TaskSnapshot | None:
+        if not task_id:
+            return None
+        snapshot = self.task_service.repository(key[0]).get(task_id)
+        if snapshot is None or snapshot.status in TERMINAL_TASK_STATES:
+            return None
+        checker = getattr(self.process_adapter, "is_running", None)
+        if callable(checker) and not checker(task_id):
+            return None
+        self._active[key] = task_id
         return snapshot
 
     def _update_control(
@@ -520,8 +559,10 @@ class AcMeshLinkResidentPollingWorkerService:
         backoff_seconds: tuple[float, ...] = _DEFAULT_BACKOFF_SECONDS,
         jitter_ratio: float = 0.1,
         wait_slice_seconds: float = 0.25,
+        v2_capture: MeshLinkV2Capture | None = None,
     ) -> None:
         self.paths = paths
+        self.v2_capture = v2_capture
         self.connection_factory = connection_factory
         self.monotonic_provider = monotonic_provider
         self.now_provider = now_provider
@@ -532,14 +573,21 @@ class AcMeshLinkResidentPollingWorkerService:
         self.jitter_ratio = max(0.0, min(float(jitter_ratio), 0.5))
         self.wait_slice_seconds = max(0.01, min(float(wait_slice_seconds), 0.5))
         self.collector = AcMeshLinkSnapshotCollector(
-            paths, now_provider=now_provider
+            paths, now_provider=now_provider, v2_capture=v2_capture
         )
+
+    def export_v2_poll_handoff(self, artifact_key: str, destination: Path) -> AcMeshPollHandoff:
+        return self.collector.export_v2_poll_handoff(artifact_key, destination)
 
     def execute(self, context: JobContext) -> dict[str, object]:
         params = dict(context.params)
         site = SiteManager(self.paths).validate_site_name(
             str(params.get("site_name") or "")
         )
+        if self.v2_capture is not None:
+            self.v2_capture.guard(self.paths, site)
+            if self.connection_factory is NetmikoShellConnection:
+                raise PermissionError("V2 Mesh-Link TEST requires an explicit simulated connection factory")
         run_id = str(params.get("run_id") or "")
         controller_id = str(params.get("controller_id") or "")
         controller_name = str(params.get("controller_name") or controller_id)
@@ -549,6 +597,9 @@ class AcMeshLinkResidentPollingWorkerService:
         )
         control_path = runtime_dir / "control.json"
         status_path = runtime_dir / "status.json"
+        if self.v2_capture is not None:
+            safe_path(control_path)
+            safe_path(status_path)
         state: dict[str, object] = {
             "schema_version": 1,
             "task_id": context.job_id,
@@ -598,6 +649,7 @@ class AcMeshLinkResidentPollingWorkerService:
         backoff_index = 0
         ever_connected = False
         stopped_normally = False
+        cancelled = False
         self._publish(context, status_path, state, "正在连接 AC")
         try:
             while True:
@@ -654,6 +706,14 @@ class AcMeshLinkResidentPollingWorkerService:
                             controller_id,
                             require_credentials=True,
                         )
+                        if self.v2_capture is not None:
+                            try:
+                                self.v2_capture.guard(self.paths, site, controller_key=str(controller.device_uuid or ""))
+                            except (ValueError, OSError):
+                                raise AcMeshLinkRefreshError(
+                                    AcMeshLinkRefreshErrorCode.PROFILE_INVALID,
+                                    "AC 与隔离原始响应存储的身份绑定不符。",
+                                ) from None
                         config = AcMeshLinkRefreshWorkerService._connection_config(
                             site,
                             controller,
@@ -919,6 +979,7 @@ class AcMeshLinkResidentPollingWorkerService:
                     stopped_normally = True
                     break
         except BackgroundTaskCancelled:
+            cancelled = True
             state["connection_state"] = "STOPPING"
             state["last_error_code"] = AcMeshLinkRefreshErrorCode.CANCELLED
             state["last_error_message"] = "用户取消常驻轮询。"
@@ -939,16 +1000,21 @@ class AcMeshLinkResidentPollingWorkerService:
             raise RuntimeError(str(exc)) from None
         finally:
             connection = self._close(connection)
-            if stopped_normally:
+            if stopped_normally or cancelled:
                 state["connection_state"] = "STOPPED"
                 state["next_poll_at"] = ""
-                state["last_error_code"] = ""
-                state["last_error_message"] = ""
+                if stopped_normally:
+                    state["last_error_code"] = ""
+                    state["last_error_message"] = ""
                 self._publish(
                     context,
                     status_path,
                     state,
-                    "无人值守运行结束，AC 常驻轮询已正常停止",
+                    (
+                        "用户已取消 AC 常驻轮询"
+                        if cancelled
+                        else "无人值守运行结束，AC 常驻轮询已正常停止"
+                    ),
                 )
         return {
             **state,

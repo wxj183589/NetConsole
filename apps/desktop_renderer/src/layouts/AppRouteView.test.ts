@@ -7,6 +7,9 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { useWorkspaceStore } from '../stores/workspace'
+import { setSiteContextMode } from '../stores/siteContext'
+
+vi.mock('../views/console/ConsoleEntry.vue', () => ({ __esModule: true, default: { template: '<div data-console-page />' } }))
 import AppRouteView from './AppRouteView.vue'
 
 beforeEach(() => {
@@ -16,6 +19,33 @@ beforeEach(() => {
 })
 
 describe('AppRouteView cache boundary', () => {
+  it('keeps the V2 console on navigation and unmounts it when its workspace tab closes', async () => {
+    const page = defineComponent({ setup: () => () => 'dashboard' })
+    const router = createRouter({ history: createMemoryHistory(), routes: [
+      { path: '/', name: 'dashboard', component: page },
+      { path: '/console', name: 'device-console', component: page, meta: { workspace: { cache: true } } },
+    ] })
+    await router.push('/')
+    const workspace = useWorkspaceStore()
+    await workspace.initialize(router)
+    setSiteContextMode('v2-product')
+    const wrapper = mount(AppRouteView, { global: { plugins: [router] } })
+    try {
+      const terminal = await workspace.openOrActivateRoute('/console')
+      await flushPromises()
+      expect(wrapper.find('[data-console-page]').exists()).toBe(true)
+      await workspace.openOrActivateRoute('/')
+      await flushPromises()
+      expect(wrapper.find('[data-console-page]').exists()).toBe(true)
+      await workspace.closeTab(terminal.id)
+      await flushPromises()
+      expect(wrapper.find('[data-console-page]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      setSiteContextMode('legacy')
+    }
+  })
+
   it('unmounts ordinary pages and retains only routes with workspace.cache enabled', async () => {
     const ordinary = { mounted: vi.fn(), unmounted: vi.fn() }
     const cached = { mounted: vi.fn(), unmounted: vi.fn() }

@@ -5,6 +5,8 @@ description: "NetConsole 设备管理、Device CRUD、主地址唯一性、分�
 
 # 目标
 
+新业务关系遵循 `src/netconsole/core/v2_integer_identity.py` 的正整数契约。旧 UUID 仅用于理解既有接口或历史证据，不得作为新主键或永久映射。
+
 维护设备资料、只读事实快照、连接与采集任务、导入导出和受控桌面动作的完整纵向链，保护设备身份、凭据和多厂商失败关闭语义。
 
 # 触发与反例
@@ -22,13 +24,13 @@ description: "NetConsole 设备管理、Device CRUD、主地址唯一性、分�
 
 # 输入与输出
 
-- 输入：设备 UUID、资料字段、厂商/角色/Profile、任务或文件操作、兼容格式和预期业务结果。
+- 输入：设备标识（按现有接口类型提交）、资料字段、厂商/角色/Profile、任务或文件操作、兼容格式和预期业务结果。
 - 输出：Device Application/Service/Repository/API/Vue 的最小修改、数据与凭据影响、任务/Artifact 行为和验证。
 - 允许修改生产代码：允许，限设备管理纵向链和测试；不得借机修改 AC、SFTP、配置采集或轨旁业务规则。
 
 # 开始前读取
 
-- `apps/desktop_renderer/src/views/devices/README.md`、`docs/DEVICE_VENDOR_IMPORT_AND_COLLECTION.md`、`docs/external-terminal/README.md`。
+- `apps/desktop_renderer/src/views/devices/README.md`、`docs/device-management/VENDOR_IMPORT_AND_COLLECTION.md`、`docs/external-terminal/README.md`。
 - `src/netconsole/backend/api/device_management_router.py`、`src/netconsole/models/api/device_management.py`。
 - `src/netconsole/services/device_management_web_service.py`、`src/netconsole/services/device_operation_service.py`、`src/netconsole/services/device_detail_query_service.py`。
 - `src/netconsole/repositories/device_repository.py`、`src/netconsole/repositories/device_detail_repository.py`、`resources/device_command_profiles.json`。
@@ -37,7 +39,7 @@ description: "NetConsole 设备管理、Device CRUD、主地址唯一性、分�
 # 当前架构事实
 
 - 正式链为 Vue -> FastAPI Router -> Application/Query Service -> Repository/Job；Renderer 不选择命令、判断设备版本或访问 SQLite/SSH。
-- `device_uuid` 是稳定身份；主地址唯一且变更必须保留事务完整性。IP 可参与受控导入匹配，但名称、站点文本和 IP 不能替代跨领域稳定关联键。
+- V2 使用局点内设备整数 ID；主地址唯一且变更必须保留事务完整性。IP 可参与受控导入匹配，但名称、站点文本和 IP 不能替代跨领域稳定关联键。
 - `device_vendor` 保留用户原文，`vendor_key` 只用于驱动解析；未适配采集使用 `SKIPPED`，不等于设备无效、离线或导入失败。
 - 设备详情先读已保存快照，显式刷新才提交稳定 Operation ID `device.inventory.collect`；大表由服务端排序、筛选和分页。
 - 普通 DTO 不返回密码、SNMP community 或 Token；显式凭据查看只允许受信 Electron 本机会话的单字段动作。
@@ -48,12 +50,12 @@ description: "NetConsole 设备管理、Device CRUD、主地址唯一性、分�
 
 1. 明确资料写入、查询快照、连接测试、采集、导入、导出或外部终端中的唯一目标，先追到现有 Service/Repository。
 2. 新增字段先更新 model/schema 兼容、Repository、DTO、Service、Router、TypeScript 类型和 Vue；保持旧库、旧 CSV 和缺失值语义。
-3. 新增/编辑/复制和批量更新使用稳定 UUID 与事务；空凭据保留旧值，只有明确清除标记才删除，秘密不进入任务参数、日志或普通响应。
+3. 新增/编辑/复制和批量更新使用稳定整数 ID 与事务；空凭据保留旧值，只有明确清除标记才删除，秘密不进入任务参数、日志或普通响应。
 4. 在任何 SSH/SNMP/CLI 前调用设备采集能力解析；未知厂商、角色或 Command Profile 失败关闭，不回退到 H3C/ZTE 最接近实现。
 5. 网络与批量采集进入 Job Center；`COMPLETED` 与设备可达/认证/部分成功分开表达，页面终态后重新读取事实快照。
 6. CSV 先预览编码、哈希、匹配依据和冲突，再在单事务重新预检并提交；不得用名称猜测地址变更，不得忽略错误行后部分写入。
 7. 正式导出按 selected/filtered_all 明确范围，走 Export Process、公共 Artifact 和用户预选保存路径；取消选择不得创建任务。
-8. 外部终端只提交设备 UUID 与语义终端类型，复用后端预检和白名单；Renderer 不提交程序、argv、路径或凭据。
+8. 外部终端只提交设备标识（按现有接口类型提交） 与语义终端类型，复用后端预检和白名单；Renderer 不提交程序、argv、路径或凭据。
 
 # 禁止模式与不变量
 

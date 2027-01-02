@@ -37,7 +37,7 @@ from netconsole.models.online_mr_models import (
     repeat_command_group,
 )
 from netconsole.core.ping.fping_v5_runner import build_fping_v5_args
-from netconsole.services.fping_legacy_parser import (
+from netconsole.core.mr_collect.parser.fping_parser import (
     aggregate_ping_for_active_segment,
     parse_fping_lines,
     parse_fping_summary,
@@ -1256,6 +1256,19 @@ def test_fping_success_and_failure_lines_parse_with_midnight_rollover() -> None:
     assert str(rows[1]["collected_at"]).startswith("2025-12-21")
 
 
+def test_fping_untimestamped_failure_stays_in_session_clock() -> None:
+    session_started_at = datetime(2025, 12, 20, 12, 34, 56, 789000)
+
+    rows = parse_fping_lines(
+        ["Request timed out"],
+        session_started_at,
+        default_target="10.62.90.252",
+    )
+
+    assert rows[0]["success"] is False
+    assert rows[0]["collected_at"] == "2025-12-20 12:34:56.789"
+
+
 def test_fping_summary_parse() -> None:
     summary = parse_fping_summary(
         "Packets: Sent = 97358, Received = 96573, Lost = 785 (0.806% loss)\n"
@@ -2188,6 +2201,33 @@ def test_online_mr_parse_metadata_cache_valid_and_invalidates_on_raw_change(tmp_
     raw_path.write_text(raw_path.read_text(encoding="utf-8") + "\n# changed", encoding="utf-8")
 
     assert OnlineMrDiagnosisParser(session.session_dir).cached_summary_if_valid() is None
+
+
+def test_compat_chart_data_xlsx_keeps_first_seen_axis_and_last_series_value(tmp_path: Path) -> None:
+    from contextlib import closing
+
+    from openpyxl import Workbook, load_workbook
+
+    from netconsole.services.online_mr_chart_builder import ChartData, ChartSeries
+
+    output = tmp_path / "synthetic-chart.xlsx"
+    workbook = Workbook()
+    chart = ChartData("合成数据", "指标", [
+        ChartSeries("A", [("第三", 30), (42, 7), ("第一", 10), (42, 8)]),
+        ChartSeries("B", [("第一", 11), ("第二", 20), ("第三", None), ("第二", 21)]),
+        ChartSeries("no-data", []),
+    ])
+    OnlineMrAnalysisReportExporter()._write_chart_data(workbook.active, chart)
+    workbook.save(output)
+    workbook.close()
+    with closing(load_workbook(output, read_only=True)) as exported:
+        assert list(exported.active.values) == [
+            ("时间/类别", "A", "B", "no-data"),
+            ("第三", 30, None, None),
+            (42, 8, None, None),
+            ("第一", 10, 11, None),
+            ("第二", None, 21, None),
+        ]
 
 
 def test_online_mr_chart_builder_active_rssi_switch_empty_link_and_export(tmp_path: Path) -> None:

@@ -5,6 +5,8 @@ description: "NetConsole Job Center、后台 Job、JobSpec、BackgroundJob、Job
 
 # 目标
 
+新业务关系遵循 `src/netconsole/core/v2_integer_identity.py` 的正整数契约。旧 UUID 仅用于理解既有接口或历史证据，不得作为新主键或永久映射。
+
 新增、迁移或修复普通后台任务，使 UI 只提交可序列化 Job 并处理标准事件，Worker Process 承载网络、磁盘、解析、批量和重计算。
 
 # 触发与反例
@@ -31,7 +33,7 @@ description: "NetConsole Job Center、后台 Job、JobSpec、BackgroundJob、Job
 - `docs/ARCHITECTURE.md`、`docs/job-center/README.md`、`docs/architecture/REFACTOR_MAP.md`、`docs/job-center/BACKGROUND_TASK_POLICY.md`。
 - `src/netconsole/background_worker.py`、`src/netconsole/services/background_job.py`、`src/netconsole/services/job_center/local_process_adapter.py`。
 - `src/netconsole/services/job_center/`、`src/netconsole/backend/api/job_center_router.py`、`apps/desktop_renderer/src/views/job-center/JobCenterView.vue`。
-- `src/netconsole/core/background_tasks.py`、`src/netconsole/core/shutdown_manager.py`、`tests/test_job_center.py`。
+- `src/netconsole/services/job_center/job_context.py`、`src/netconsole/core/shutdown_manager.py`、`tests/test_job_center.py`。
 
 # 工作流程
 
@@ -49,7 +51,7 @@ description: "NetConsole Job Center、后台 Job、JobSpec、BackgroundJob、Job
 - 不向 Worker 传 Renderer/DOM/Electron 对象、连接对象、Repository、SQLite connection 或未序列化 model。
 - Worker 不导入 Vue/Electron/FastAPI Router，不弹窗，不访问 UI。
 - 当前仍有 `handlers/legacy_tasks.py` 兼容实现；它是只迁出、不迁入区域，不得描述为已全部完成迁移。
-- 普通 Job Center 仍以本地 Worker Process 为主；Windows Go Agent 是独立执行端，通过 Controller/Traffic 适配接入，不等同于 Job Center 完全远程化。CentOS 离线部署和完整远程 Agent 管理仍未实现。
+- 普通 Job Center 使用本地 Worker Process。独立 Windows Go Agent 已退役，历史 Agent 任务仅按只读兼容记录处理。
 - 页面回调只绑定结构化结果，不做重查询、解析或导出。
 - 不新增 `partial`/`warning` 作为第八个 Task 状态；用业务结果字段表达 `PARTIAL_SUCCESS/WARNING`。如果列表 `has_warning` 与详情结果不一致，必须报告为代码缺口，不能只改文案掩盖。
 

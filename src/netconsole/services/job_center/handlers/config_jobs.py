@@ -266,6 +266,7 @@ def config_web_snapshot_fetch(context: JobContext) -> dict[str, object]:
     context.progress("config_collection", 1, 1, "配置采集完成")
     return {
         "action": "fetch",
+        "command_audit_id": result.command_audit_id,
         "device_uuid": result.device_uuid,
         "timestamp": result.timestamp,
         "snapshot_ids": [snapshot.id for snapshot in result.snapshots if snapshot.id is not None],

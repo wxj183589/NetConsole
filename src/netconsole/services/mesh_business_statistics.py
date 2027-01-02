@@ -102,11 +102,22 @@ def iter_business_links(conn: sqlite3.Connection, source_file_id: int | None = N
         yield dict(zip(fields, row))
 
 
+def canonical_ap_scope(value: str) -> str:
+    """An omitted scope preserves legacy results; invalid input never widens scope."""
+    if value == "":
+        return ""
+    mac = format_mac(value)
+    if not mac:
+        raise MeshBusinessParamsError("请输入完整的物理 AP MAC；名称、IP 和部分 MAC 不能作为精确范围")
+    return mac
+
+
 def statistics_page(
     rows: list[dict],
     *,
     page: int,
     page_size: int,
+    physical_ap_mac: str = "",
     query: str = "",
     station: str = "",
     grade: str = "",
@@ -127,6 +138,9 @@ def statistics_page(
     with closing(sqlite3.connect(":memory:")) as conn:
         conn.create_function("casefold", 1, lambda value: str(value or "").casefold())
         clauses, values = [], []
+        if physical_ap_mac:
+            clauses.append("json_extract(value, '$.match_status') = 'matched' AND json_extract(value, '$.peer_ap_mac') = ?")
+            values.append(physical_ap_mac)
         if query:
             clauses.append(
                 "instr(casefold(COALESCE(json_extract(value, '$.peer_ap_name'), '') || ' ' || "

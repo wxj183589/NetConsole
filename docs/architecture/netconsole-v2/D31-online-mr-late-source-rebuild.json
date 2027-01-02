@@ -1,0 +1,55 @@
+{
+  "task": "D31/T06",
+  "base": "3e2f6c8e88d5642829421996f97a8c228dfad6bd",
+  "code_checkpoint": "109cbb9223a074ea1a3579580595853b4ca00c7f",
+  "status": "LATE_REBUILD_FIXED_ISOLATED_CLOUD_T06_PARTIAL",
+  "task_type": "online_mr_parse",
+  "http_submit": "POST /api/online-mr/sessions/{id}/ensure-current",
+  "real_worker": "Linux CPython 3.13.5 netconsole.background_worker with real task protocol; no device or Windows execution",
+  "source_fingerprint_contract": "Published SQLite successful parse, session and parser scoped. Production fingerprint is relative path, size and mtime_ns; not cryptographic. Same-size same-mtime edit limitation reproduced in TEST.",
+  "input_sha256": {
+    "initial_mesh_prefix": "ac9173894fef06830ace17bf7d60b94ec1c68211e71f5b72c84fd94181d72528",
+    "late_mesh_segment": "8384d8e2432f64f4dccde7eaad8d38e4d4d9d2066ce8bb1c5d16efaacb0b674a",
+    "late_terminal_monitor": "488ec6b0e4859066e34017a7ca72012e1f0f8b2258d9221f8cdbb6a04bc53ff8"
+  },
+  "observations": {
+    "main_link_before": 1,
+    "main_link_after": 2,
+    "explicit_terminal_switch_before": 0,
+    "explicit_terminal_switch_after": 1,
+    "collector_prefix_first": "2026-11-01 10:00:04.000",
+    "reported_device_clock_first": "09:59:59 UTC Sun 11/01/2026",
+    "terminal_reported_event": "2026-11-01 09:59:58.496",
+    "file_mtime_fixture_utc": "2026-12-14T12:00:00Z",
+    "missing_device_clock_sql": null,
+    "missing_device_clock_sql_time_source": "collector_prefix",
+    "existing_missing_clock_dto_issue": "main_link device_time renders collector fallback without collector_time or time_source"
+  },
+  "verified": [
+    "same-schema actual late rebuild even with stale misleading CURRENT sidecar",
+    "old published DB byte-equal rollback, raw bytes and engineering relation rows preserved",
+    "wrong-site request 404 with no task or raw write",
+    "same input after app restart unchanged with no new ensure task",
+    "native worker fatal late timestamp preserved before DB with retry suppression",
+    "changed input after validation or while copying/checking prior DB rejected before publish",
+    "future compatible schema not auto-downgraded",
+    "historical session context uses recorded relationship ID/effective period, no current-only backfill"
+  ],
+  "not_claimed": [
+    "time DTO display correction",
+    "cryptographic source identity in the product",
+    "atomic fence versus arbitrary concurrent raw writers",
+    "general archive intake with independent source identity",
+    "observation-time AP/section epoch mapping",
+    "Windows or field acceptance"
+  ],
+  "validation": {
+    "targeted_d31_passed": 8,
+    "expanded_python_passed_including_targeted": 107,
+    "preexisting_platform_failures_confirmed_at_base": 3,
+    "renderer_passed": 60,
+    "architecture_gates_passed": 12,
+    "ruff": "PASS",
+    "production_physical_lines_delta": 43
+  }
+}

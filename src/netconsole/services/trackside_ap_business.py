@@ -16,6 +16,7 @@ from netconsole.core.ap_optical_capability import (
     is_ap_optical_applicable,
 )
 from netconsole.core.optical_severity_engine import (
+    classify_optical_freshness,
     classify_optical_health,
     compute_optical_severity,
     compute_zte_optical_severity,
@@ -236,19 +237,18 @@ TRACKSIDE_AP_BUSINESS_VISIBLE_COLUMNS = (
 TRACKSIDE_AP_BUSINESS_COLUMNS = TRACKSIDE_AP_BUSINESS_VISIBLE_COLUMNS
 
 TRACKSIDE_AP_BUSINESS_EXPORT_COLUMNS = (
-    ("ac.station", "site"),
-    ("ac.indoor_switch", "device_name"),
-    ("details.interface_name", "interface_name"),
-    ("details.link", "link_status"),
-    ("ac.indoor_switch_rx_power", "switch_rx_power"),
-    ("trackside.switch_optical_status", "switch_device_optical_status"),
-    ("ac.ap_mac", "ap_mac"),
-    ("ac.ap_name", "ap_name"),
-    ("ac.ap_side_rx_power", "ap_rx_power"),
-    ("trackside.ap_device_optical_status", "ap_device_optical_status"),
-    ("trackside.ap_optical_status", "ap_business_optical_status"),
-    ("trackside.switch_collected_at", "switch_interface_updated_at"),
-    ("trackside.ap_collected_at", "ap_optical_collected_at"),
+    ("trackside.site", "site"),
+    ("trackside.station_switch", "device_name"),
+    ("trackside.switch_vendor", "switch_vendor"),
+    ("trackside.interface", "interface_name"),
+    ("trackside.link", "link_status"),
+    ("trackside.ap_mac", "ap_mac"),
+    ("trackside.ap_name", "ap_name"),
+    ("trackside.export.switch_rx", "switch_rx_power"),
+    ("trackside.export.switch_status", "switch_optical_status"),
+    ("trackside.export.ap_rx", "ap_rx_power"),
+    ("trackside.export.ap_status", "ap_optical_status"),
+    ("trackside.business_updated_at", "updated_at"),
 )
 
 CURRENT_OPTICAL_ABNORMAL_COLUMNS = (
@@ -704,6 +704,8 @@ def normalize_trackside_ap_business_row(
     if switch_no_current_data or switch_collection_failed:
         if normalized.get("switch_last_known_rx_power") in (None, ""):
             normalized["switch_last_known_rx_power"] = normalized.get("switch_rx_power")
+            if normalized.get("switch_rx_power") not in (None, ""):
+                normalized["switch_last_known_optical_collected_at"] = normalized.get("switch_optical_collected_at") or ""
         if normalized.get("switch_last_known_tx_power") in (None, ""):
             normalized["switch_last_known_tx_power"] = normalized.get("switch_tx_power")
         if normalized.get("switch_last_known_optical_updated_at") in (None, ""):
@@ -720,6 +722,7 @@ def normalize_trackside_ap_business_row(
             "switch_tx_high_alarm",
         ):
             normalized[field] = None
+        normalized["switch_optical_collected_at"] = ""
         normalized["switch_optical_updated_at"] = ""
         normalized["switch_optical_status"] = "not_collected"
         normalized["switch_device_optical_status"] = "not_collected"
@@ -1092,6 +1095,33 @@ def build_device_optical_status_lookup(
     return build_switch_data_lookup(devices, optical_by_device)
 
 
+def _project_trackside_ap_optical_observation(
+    row: dict[str, object | None],
+) -> dict[str, object | None] | None:
+    projected = project_current_ap_optical_row(row)
+    if projected is None:
+        return None
+    sample_time = projected.get("collected_at")
+    if str(projected.get("status") or "").strip().casefold() == "success":
+        # A metadata write is not a new DOM sample. Date-only legacy
+        # values also cannot establish when an optical reading was taken.
+        measured_freshness = (
+            classify_optical_freshness(sample_time)
+            if re.search(r"[T ]\d{2}:\d{2}", str(sample_time or ""))
+            else "unknown"
+        )
+        if measured_freshness == "unknown":
+            sample_time = None
+            projected["rx_power"] = projected["tx_power"] = None
+        projected["data_freshness"] = (
+            "stale"
+            if measured_freshness == "fresh" and row.get("data_freshness") == "stale"
+            else measured_freshness
+        )
+    projected["_ap_dom_collected_at"] = sample_time
+    return projected
+
+
 def build_trackside_ap_business_rows(
     devices: list[Device],
     interfaces_by_device: dict[str, list[dict[str, object | None]]],
@@ -1110,25 +1140,21 @@ def build_trackside_ap_business_rows(
     business_projection: bool = True,
     switch_optical_history_rows: list[dict[str, object | None]] | None = None,
     threshold_dbm: float = AP_BUSINESS_RX_MIN_DBM,
+    switch_identity_inventory: Sequence[Device] | None = None,
 ) -> list[dict[str, object | None]]:
     optical_indexes = {device_uuid: _latest_rows_by_normalized_interface(rows, "interface_name") for device_uuid, rows in optical_by_device.items()}
     switch_optical_history_index = _latest_valid_switch_optical_history(
         switch_optical_history_rows or []
     )
     lldp_indexes = {
-        device_uuid: _latest_rows_by_normalized_interface(
-            deduplicate_lldp_snapshot_rows(
-                select_latest_lldp_snapshot_rows(rows)
-            ),
-            "local_interface",
-        )
+        device_uuid: _trackside_current_lldp_ports(rows)
         for device_uuid, rows in (lldp_by_device or {}).items()
     }
     fit_ap_optical_rows = merge_fit_ap_rows_by_identity(fit_ap_optical_rows)
     fit_ap_optical_rows = [
         projected
         for row in fit_ap_optical_rows
-        if (projected := project_current_ap_optical_row(row)) is not None
+        if (projected := _project_trackside_ap_optical_observation(row)) is not None
     ]
     fit_ap_resource_rows = coalesce_fit_ap_resource_rows(fit_ap_resource_rows or [])
     fit_ap_resource_rows = merge_fit_ap_rows_by_identity(fit_ap_resource_rows)
@@ -1187,6 +1213,20 @@ def build_trackside_ap_business_rows(
         if scoped_identity:
             fit_ap_resources_by_scoped_identity.setdefault(scoped_identity, []).append(row)
     historical_lldp_index = _build_historical_lldp_index(historical_lldp_rows or [])
+    switch_uuids_by_name: dict[str, set[str]] = {}
+    switch_uuids_by_mac: dict[str, set[str]] = {}
+    # AP-side observations are site-wide, even when a particular switch cannot
+    # appear in this operational view. Hidden inventory can only veto a guess.
+    identity_devices = devices if switch_identity_inventory is None else (
+        device for device in switch_identity_inventory if is_switch_device_type(device.device_type)
+    )
+    for device in identity_devices:
+        device_uuid = str(device.device_uuid or "")
+        names = {_normalize_name(device.name), _normalize_name(device.system_name)} - {""}
+        for name in names:
+            switch_uuids_by_name.setdefault(name, set()).add(device_uuid)
+        if switch_mac := normalize_mac_key(device.mac_address):
+            switch_uuids_by_mac.setdefault(switch_mac, set()).add(device_uuid)
 
     result: list[dict[str, object | None]] = []
     for device in devices:
@@ -1214,10 +1254,11 @@ def build_trackside_ap_business_rows(
         except ValueError:
             capability_statuses = {}
             bidirectional_attenuation_enabled = True
-        device_names = {_normalize_name(device.name), _normalize_name(device.system_name)}
-        device_names.discard("")
+        device_names = {_normalize_name(device.name), _normalize_name(device.system_name)} - {""}
+        device_mac = normalize_mac_key(device.mac_address)
+        unique_switch_mac = bool(device_mac and switch_uuids_by_mac.get(device_mac) == {device_uuid})
         optical_index = optical_indexes.get(device_uuid, {})
-        lldp_index = lldp_indexes.get(device_uuid, {})
+        lldp_index, lldp_conflicts, lldp_absences = lldp_indexes.get(device_uuid, ({}, set(), set()))
         for interface in interfaces_by_device.get(device_uuid, []):
             matched, match_source = is_trackside_ap_interface(device, interface, trackside_ap_plan)
             if not matched:
@@ -1249,29 +1290,70 @@ def build_trackside_ap_business_rows(
                 optical_data_status = "stale"
             optical = stored_optical if optical_data_status == "current" else {}
             lldp = lldp_index.get(normalized_interface, {})
-            historical_lldp = _find_historical_lldp_row(historical_lldp_index, device_names, interface_name)
+            lldp_conflict = normalized_interface in lldp_conflicts
+            lldp_absent = normalized_interface in lldp_absences
+            interface_resource = None
+            if lldp or lldp_absent:
+                # AP-side history remains diagnostic after either a positive
+                # observation or an explicit disappearance on the switch.
+                historical_lldp = next((
+                    max(bucket, key=_fact_prefer_score)
+                    for name in device_names
+                    if (bucket := historical_lldp_index.get((name, normalized_interface)))
+                ), {})
+            else:
+                unique_switch_names = {
+                    name for name in device_names if switch_uuids_by_name.get(name) == {device_uuid}
+                }
+                historical_candidates = _scoped_switch_port_candidates(
+                    historical_lldp_index, device_names, normalized_interface,
+                    unique_switch_names, device_mac if unique_switch_mac else "",
+                )
+                optical_candidates = _scoped_switch_port_candidates(
+                    fit_ap_optical_by_switch_interface, device_names, normalized_interface,
+                    unique_switch_names, device_mac if unique_switch_mac else "",
+                )
+                candidates = historical_candidates + optical_candidates
+                # Both projections may carry one AP observation. Distinct APs
+                # on the same inferred port cannot be separated without switch LLDP.
+                ap_macs = {
+                    mac for candidate in candidates
+                    if (mac := normalize_mac_key(candidate.get("ap_mac")))
+                }
+                if len(ap_macs) <= 1 and len({ap_identity_key(candidate) for candidate in candidates}) <= 1:
+                    historical_lldp = max(historical_candidates, key=_fact_prefer_score, default={})
+                    interface_resource = _select_interface_candidate(optical_candidates)
+                else:
+                    historical_lldp = {}
             neighbor_mac = normalize_mac_key(lldp.get("neighbor_mac"))
             (
                 resource_from_current_lldp,
                 ap_match_source,
                 ap_match_confidence,
                 lldp_match_status,
-            ) = _match_fit_ap_resource_from_lldp(
-                lldp,
-                fit_ap_resources_by_ip,
-                fit_ap_resources_by_mac,
-                fit_ap_resources_by_name,
+            ) = (
+                (None, "LLDP_MAC", 0, "AMBIGUOUS")
+                if lldp_conflict
+                else _match_fit_ap_resource_from_lldp(
+                    lldp,
+                    fit_ap_resources_by_ip,
+                    fit_ap_resources_by_mac,
+                    fit_ap_resources_by_name,
+                )
             )
+            # Keep the previous link as diagnostic evidence, never as identity
+            # for a port with a current observation awaiting FIT-AP discovery.
+            historical_identity = historical_lldp if not lldp and not lldp_absent else {}
             historical_lldp_used = False
-            if not lldp and not neighbor_mac and historical_lldp:
+            if historical_identity:
                 neighbor_mac = normalize_mac_key(
-                    historical_lldp.get("ap_mac")
-                    or historical_lldp.get("neighbor_mac")
+                    historical_identity.get("ap_mac")
+                    or historical_identity.get("neighbor_mac")
                 )
                 historical_lldp_used = bool(
                     neighbor_mac
-                    or historical_lldp.get("ap_name")
-                    or historical_lldp.get("ap_uuid")
+                    or historical_identity.get("ap_name")
+                    or historical_identity.get("ap_uuid")
                 )
             resource_from_neighbor = (
                 None
@@ -1283,7 +1365,7 @@ def build_trackside_ap_business_rows(
                 ap_match_source = "LLDP_MAC"
                 ap_match_confidence = 92
                 lldp_match_status = "MATCHED"
-            identity_context = resource_from_neighbor or historical_lldp or {}
+            identity_context = resource_from_neighbor or historical_identity
             fit_ap_from_identity = _unique_scoped_identity_candidate(
                 identity_context,
                 fit_ap_optical_by_scoped_identity,
@@ -1328,7 +1410,7 @@ def build_trackside_ap_business_rows(
                     or _unique_candidate(fit_ap_optical_by_mac.get(neighbor_mac, []))
                     or {}
                 )
-            if lldp and not resource_from_current_lldp:
+            if lldp and not resource_from_current_lldp and lldp_match_status != "AMBIGUOUS":
                 exact_switch_interface_candidates = (
                     fit_ap_optical_by_switch_mac_interface.get(
                         (
@@ -1359,52 +1441,53 @@ def build_trackside_ap_business_rows(
                         fit_ap_resources_by_scoped_identity,
                         fit_ap_resources_by_identity,
                     )
-                    fit_ap = (
-                        _merge_resource_with_optical(
-                            exact_resource,
-                            fit_ap_optical_by_mac,
-                            fit_ap_optical_by_identity,
-                            fit_ap_optical_by_scoped_identity,
+                    # The switch/port pair locates a candidate but cannot prove two
+                    # different AP MACs are aliases. Compare both candidate sources.
+                    ap_macs = {
+                        mac
+                        for evidence in (
+                            lldp.get("neighbor_mac") or lldp.get("chassis_id"),
+                            exact_switch_interface_optical.get("ap_mac"),
+                            (exact_resource or {}).get("ap_mac"),
                         )
-                        or exact_resource
-                        or exact_switch_interface_optical
-                    )
-                    ap_match_source = "LLDP_SWITCH_INTERFACE"
-                    ap_match_confidence = 100
-                    lldp_match_status = "MATCHED"
-            if not fit_ap and not lldp:
-                interface_candidates = [
-                    fit_ap_optical_by_switch_interface.get(
-                        (name, normalized_interface),
-                        [],
-                    )
-                    for name in device_names
-                ]
-                interface_resource = _select_interface_candidate(
-                    [candidate for items in interface_candidates for candidate in items]
+                        if (mac := normalize_mac_key(evidence))
+                    }
+                    if len(ap_macs) <= 1:
+                        fit_ap = (
+                            _merge_resource_with_optical(
+                                exact_resource,
+                                fit_ap_optical_by_mac,
+                                fit_ap_optical_by_identity,
+                                fit_ap_optical_by_scoped_identity,
+                            )
+                            or exact_resource
+                            or exact_switch_interface_optical
+                        )
+                        ap_match_source = "LLDP_SWITCH_INTERFACE"
+                        ap_match_confidence = 100
+                        lldp_match_status = "MATCHED"
+            if not fit_ap and interface_resource:
+                resource_from_identity = _unique_scoped_identity_candidate(
+                    interface_resource,
+                    fit_ap_resources_by_scoped_identity,
+                    fit_ap_resources_by_identity,
                 )
-                if interface_resource:
-                    resource_from_identity = _unique_scoped_identity_candidate(
-                        interface_resource,
-                        fit_ap_resources_by_scoped_identity,
-                        fit_ap_resources_by_identity,
+                fit_ap = (
+                    _merge_resource_with_optical(
+                        resource_from_identity,
+                        fit_ap_optical_by_mac,
+                        fit_ap_optical_by_identity,
+                        fit_ap_optical_by_scoped_identity,
                     )
-                    fit_ap = (
-                        _merge_resource_with_optical(
-                            resource_from_identity,
-                            fit_ap_optical_by_mac,
-                            fit_ap_optical_by_identity,
-                            fit_ap_optical_by_scoped_identity,
-                        )
-                        or resource_from_identity
-                        or interface_resource
-                    )
-                    neighbor_mac = normalize_mac_key(
-                        interface_resource.get("ap_mac")
-                    )
-                    ap_match_source = "INTERFACE_UNIQUE"
-                    ap_match_confidence = 80
-                    lldp_match_status = "INFERRED_INTERFACE"
+                    or resource_from_identity
+                    or interface_resource
+                )
+                neighbor_mac = normalize_mac_key(
+                    interface_resource.get("ap_mac")
+                )
+                ap_match_source = "INTERFACE_UNIQUE"
+                ap_match_confidence = 80
+                lldp_match_status = "INFERRED_INTERFACE"
             switch_collection_status = _switch_collection_status(
                 device,
                 current_interface,
@@ -1443,7 +1526,7 @@ def build_trackside_ap_business_rows(
             switch_offline = _is_switch_collection_offline(switch_collection_status)
             ap_candidate = {
                 "ap_mac": format_mac(fit_ap.get("ap_mac") or neighbor_mac),
-                "ap_name": fit_ap.get("ap_name") or (historical_lldp or {}).get("ap_name"),
+                "ap_name": fit_ap.get("ap_name") or historical_identity.get("ap_name"),
                 "ap_rx_power": fit_ap.get("rx_power"),
                 "ap_tx_power": fit_ap.get("tx_power"),
             }
@@ -1462,7 +1545,7 @@ def build_trackside_ap_business_rows(
             )
             ap_status = ""
             offline_reason = ""
-            status_reason = ""
+            status_reason = "最近一次完整 LLDP 采集确认端口未发现邻居" if lldp_absent else ""
             data_source = "current"
             if historical_lldp_used and not lldp:
                 status_reason = "沿用历史LLDP映射，本轮未采到当前LLDP"
@@ -1491,13 +1574,10 @@ def build_trackside_ap_business_rows(
                     }
                 )
                 ap_status = ap_result.severity
-            local_sample_time = (
-                optical.get("updated_at")
-                or optical.get("collected_at")
-                or current_interface.get("updated_at")
-                or current_interface.get("collected_at")
-            )
-            remote_sample_time = fit_ap.get("updated_at") or fit_ap.get("collected_at")
+            # Only the DOM facts carry optical sample times. An interface,
+            # inventory or database update is not a measurement on either side.
+            local_sample_time = optical.get("collected_at")
+            remote_sample_time = fit_ap.get("_ap_dom_collected_at") if ap_optical_applicable else None
             attenuation = _build_bidirectional_attenuation(
                 local_rx_power=optical.get("rx_power"),
                 local_tx_power=optical.get("tx_power"),
@@ -1517,7 +1597,9 @@ def build_trackside_ap_business_rows(
                 calculation_enabled=bidirectional_attenuation_enabled,
             )
             if not lldp_match_status:
-                if lldp:
+                if lldp_absent:
+                    lldp_match_status = "NO_NEIGHBOR"
+                elif lldp:
                     lldp_match_status = "UNRESOLVED"
                 elif (
                     capability_statuses.get("lldp")
@@ -1555,7 +1637,8 @@ def build_trackside_ap_business_rows(
                     **station_projection,
                     "site": base_station_name,
                     "ac_device_uuid": fit_ap.get("ac_device_uuid"),
-                    "ap_uuid": fit_ap.get("ap_uuid") or (historical_lldp or {}).get("ap_uuid"),
+                    "group_name": (resource_from_current_lldp or {}).get("group_name"),
+                    "ap_uuid": fit_ap.get("ap_uuid") or historical_identity.get("ap_uuid"),
                     "serial_number": fit_ap.get("serial_number")
                     or (
                         _unique_scoped_identity_candidate(
@@ -1608,7 +1691,7 @@ def build_trackside_ap_business_rows(
                     "ap_optical_data_freshness": fit_ap.get("data_freshness"),
                     "ap_observed_rx_power": ap_candidate["ap_rx_power"],
                     "ap_observed_rx_status": compute_ap_status(fit_ap, threshold_dbm=threshold_dbm) if fit_ap else "unknown",
-                    "ap_optical_collected_at": fit_ap.get("collected_at") or fit_ap.get("updated_at"),
+                    "ap_optical_collected_at": remote_sample_time,
                     "ap_optical_collection_status": fit_ap.get("status"),
                     "ap_optical_collection_error": fit_ap.get("error_message"),
                     "ap_side_has_data": ap_side_has_data,
@@ -1622,7 +1705,7 @@ def build_trackside_ap_business_rows(
                     "ap_match_source": ap_match_source,
                     "ap_match_confidence": ap_match_confidence,
                     "lldp_match_status": lldp_match_status,
-                    "lldp_observed_neighbor_mac": format_mac(
+                    "lldp_observed_neighbor_mac": "" if lldp_conflict else format_mac(
                         lldp.get("neighbor_mac") or lldp.get("chassis_id")
                     ),
                     "has_current_lldp": bool(lldp),
@@ -1657,17 +1740,22 @@ def build_trackside_ap_business_rows(
             if source_ac_device_uuids:
                 row["source_ac_device_uuids"] = source_ac_device_uuids
             _ensure_ap_optical_status(row)
-            if runtime_snapshot is not None and not lldp:
+            if runtime_snapshot is not None and not lldp and not lldp_absent:
                 if runtime_snapshot.snapshot_status == "lldp_stale":
                     row["lldp_match_status"] = "LLDP_SNAPSHOT_STALE"
                 elif runtime_snapshot.has_current_lldp:
                     row["lldp_match_status"] = "LLDP_EXACT_MATCH_PENDING"
                 else:
                     row["lldp_match_status"] = "NO_CURRENT_EVIDENCE"
-            row["lldp_history_status"] = classify_lldp_history_status(
-                [lldp] if lldp else [],
-                [historical_lldp] if historical_lldp else [],
-            )
+            if lldp_conflict:
+                row["lldp_history_status"] = "current_conflict"
+            elif lldp_absent:
+                row["lldp_history_status"] = "stale_snapshot"
+            else:
+                row["lldp_history_status"] = classify_lldp_history_status(
+                    [lldp] if lldp else [],
+                    [historical_lldp] if historical_lldp else [],
+                )
             if runtime_snapshot is not None:
                 row["runtime_snapshot_status"] = runtime_snapshot.snapshot_status
                 row["fit_ap_snapshot_collected_at"] = runtime_snapshot.fit_ap_collected_at
@@ -1748,36 +1836,65 @@ def _latest_rows_by_normalized_interface(rows: list[dict[str, object | None]], f
     return latest
 
 
-def _build_historical_lldp_index(rows: list[dict[str, object | None]]) -> dict[tuple[str, str], dict[str, object | None]]:
-    latest: dict[tuple[str, str], dict[str, object | None]] = {}
-    for row in rows or []:
+def _trackside_current_lldp_ports(
+    rows: Sequence[Mapping[str, object | None]],
+) -> tuple[dict[str, dict[str, object | None]], set[str], set[str]]:
+    # The retention authority keeps the previous MAC in an explicitly missing
+    # row. Select the successful generation as before but never match that MAC.
+    current = deduplicate_lldp_snapshot_rows(
+        row for row in select_latest_lldp_snapshot_rows(rows)
+        if row.get("neighbor_present") not in (0, "0")
+    )
+    current_by_port = _latest_rows_by_normalized_interface(current, "local_interface")
+    absent_ports = {
+        port for row in rows
+        if row.get("neighbor_present") in (0, "0")
+        and (port := normalize_interface_name(row.get("local_interface")).casefold())
+        and port not in current_by_port
+    }
+    macs_by_port: dict[str, set[str]] = {}
+    for row in current:
+        port = normalize_interface_name(row.get("local_interface")).casefold()
+        mac = normalize_mac_key(row.get("neighbor_mac") or row.get("chassis_id"))
+        if port and mac:
+            macs_by_port.setdefault(port, set()).add(mac)
+    conflicts = {port for port, macs in macs_by_port.items() if len(macs) > 1}
+    return current_by_port, conflicts, absent_ports
+
+
+def _build_historical_lldp_index(
+    rows: list[dict[str, object | None]],
+) -> dict[tuple[str, str], list[dict[str, object | None]]]:
+    index: dict[tuple[str, str], list[dict[str, object | None]]] = {}
+    for row in rows:
         interface = normalize_interface_name(row.get("neighbor_interface")).casefold()
         if not interface:
             continue
-        for name_field in ("neighbor_device_name", "neighbor_switch_name", "neighbor_switch_sysname", "lldp_neighbor"):
-            switch_name = _normalize_name(row.get(name_field))
-            if not switch_name:
-                continue
-            key = (switch_name, interface)
-            current = latest.get(key)
-            if current is None or _fact_prefer_score(row) >= _fact_prefer_score(current):
-                latest[key] = row
-    return latest
+        names = {
+            _normalize_name(row.get(field))
+            for field in ("neighbor_device_name", "neighbor_switch_name", "neighbor_switch_sysname", "lldp_neighbor")
+        } - {""}
+        for name in names:
+            index.setdefault((name, interface), []).append(row)
+    return index
 
 
-def _find_historical_lldp_row(
-    index: dict[tuple[str, str], dict[str, object | None]],
+def _scoped_switch_port_candidates(
+    index: Mapping[tuple[str, str], Sequence[dict[str, object | None]]],
     device_names: set[str],
-    interface_name: object,
-) -> dict[str, object | None]:
-    interface = normalize_interface_name(interface_name).casefold()
-    if not interface:
-        return {}
+    normalized_interface: str,
+    unique_switch_names: set[str],
+    unique_switch_mac: str,
+) -> list[dict[str, object | None]]:
+    exact, by_name = [], []
     for name in device_names:
-        row = index.get((name, interface))
-        if row:
-            return row
-    return {}
+        for candidate in index.get((name, normalized_interface), ()):
+            neighbor_mac = normalize_mac_key(candidate.get("neighbor_mac") or candidate.get("neighbor_chassis_mac"))
+            if unique_switch_mac and neighbor_mac == unique_switch_mac:
+                exact.append(candidate)
+            elif not neighbor_mac and name in unique_switch_names:
+                by_name.append(candidate)
+    return exact or by_name
 
 
 def _log_trackside_identity_coverage(
@@ -3075,9 +3192,9 @@ def _trackside_export_optical_evidence(
             "rx_power": row.get("switch_rx_power"),
             "status": row.get("switch_optical_status") or row.get("switch_device_optical_status"),
             "freshness": row.get("switch_optical_data_status"),
-            "collected_at": row.get("switch_optical_updated_at"),
+            "collected_at": row.get("switch_optical_collected_at"),
             "last_known_rx_power": row.get("switch_last_known_rx_power"),
-            "last_known_collected_at": row.get("switch_last_known_optical_updated_at"),
+            "last_known_collected_at": row.get("switch_last_known_optical_collected_at"),
         }
     return {
         "rx_power": row.get("ap_observed_rx_power") or row.get("ap_rx_power"),
@@ -3412,7 +3529,7 @@ def export_trackside_ap_business_xlsx(
             column_index = export_field_columns.get(field)
             if column_index:
                 sheet.cell(row=row_index, column=column_index).number_format = "0.00"
-        for field in ("switch_interface_updated_at", "ap_optical_collected_at"):
+        for field in ("updated_at",):
             column_index = export_field_columns.get(field)
             if column_index:
                 sheet.cell(row=row_index, column=column_index).number_format = "yyyy-mm-dd hh:mm:ss"
@@ -3727,17 +3844,18 @@ def _build_bidirectional_attenuation(
             calculation_reason="对端关系缺少可靠 LLDP 或人工绑定证据",
         )
         return result
-    local_time = _parse_sample_time(local_sample_time)
-    remote_time = _parse_sample_time(remote_sample_time)
+    local_time = _parse_sample_time(local_sample_time, require_minute=True)
+    remote_time = _parse_sample_time(remote_sample_time, require_minute=True)
     if local_time is None or remote_time is None:
         result.update(
             calculation_status="STALE_SAMPLE",
             calculation_reason="两端采集时间不完整",
         )
         return result
-    delta = int(abs((local_time - remote_time).total_seconds()))
-    result["sample_time_delta_seconds"] = delta
-    if delta > int(TRACKSIDE_ATTENUATION_SAMPLE_WINDOW.total_seconds()):
+    delta = abs(local_time - remote_time)
+    # Keep the integer display field, but use the exact duration for this guard.
+    result["sample_time_delta_seconds"] = int(delta.total_seconds())
+    if delta > TRACKSIDE_ATTENUATION_SAMPLE_WINDOW:
         result.update(
             calculation_status="STALE_SAMPLE",
             calculation_reason="两端采集时间超出 30 分钟允许窗口",
@@ -3757,9 +3875,13 @@ def _reasonable_power(value: object) -> float | None:
     return parsed if parsed is not None and -50.0 <= parsed <= 20.0 else None
 
 
-def _parse_sample_time(value: object) -> datetime | None:
+def _parse_sample_time(value: object, *, require_minute: bool = False) -> datetime | None:
     text = str(value or "").strip()
     if not text:
+        return None
+    # fromisoformat fills omitted clock fields; do not invent midnight or
+    # the start of an hour when comparing two physical DOM samples.
+    if require_minute and not re.search(r"[Tt ]\d{2}:?\d{2}", text):
         return None
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
@@ -4031,17 +4153,15 @@ def _switch_optical_projection(
         "switch_rx_high_alarm": current_optical.get("rx_high_alarm") if current else None,
         "switch_tx_low_alarm": current_optical.get("tx_low_alarm") if current else None,
         "switch_tx_high_alarm": current_optical.get("tx_high_alarm") if current else None,
+        "switch_optical_collected_at": (current_optical.get("collected_at") or "") if current else "",
         "switch_optical_updated_at": (
-            current_optical.get("updated_at") or current_optical.get("collected_at")
-            if current
-            else ""
-        ),
+            current_optical.get("updated_at") or current_optical.get("collected_at") or ""
+        ) if current else "",
         "switch_optical_valid": current,
         "switch_last_known_rx_power": last_known.get("rx_power"),
         "switch_last_known_tx_power": last_known.get("tx_power"),
-        "switch_last_known_optical_updated_at": (
-            last_known.get("updated_at") or last_known.get("collected_at") or ""
-        ),
+        "switch_last_known_optical_collected_at": last_known.get("collected_at") or "",
+        "switch_last_known_optical_updated_at": last_known.get("updated_at") or last_known.get("collected_at") or "",
         "switch_optical_unavailable_reason": unavailable_reason,
     }
 
@@ -4310,17 +4430,14 @@ def _export_value(
     if field == "completed_at" and row.get("treatment_status") == TREATMENT_OPEN_LABEL:
         return ""
     if structured_values and field in {"switch_rx_power", "ap_rx_power"}:
+        if field == "ap_rx_power" and str(row.get("ap_optical_data_freshness") or "").strip().casefold() == "stale":
+            # The main numeric column represents current power, never a last-known reading.
+            return None
         return _export_power_value(row.get(field))
-    if structured_values and field in {"switch_interface_updated_at", "ap_optical_collected_at"}:
+    if structured_values and field == "updated_at":
         return _export_datetime_value(row.get(field))
-    if structured_values and field in {"switch_device_optical_status", "ap_device_optical_status", "ap_business_optical_status"}:
+    if structured_values and field in {"switch_optical_status", "ap_optical_status"}:
         value = row.get(field)
-        if value in (None, "") and field == "switch_device_optical_status":
-            value = row.get("switch_optical_status")
-        elif value in (None, "") and field == "ap_device_optical_status":
-            value = row.get("ap_optical_status")
-        elif value in (None, "") and field == "ap_business_optical_status":
-            value = row.get("ap_optical_status")
         return display_optical_status(value) if value not in (None, "") else AP_SIDE_MISSING_DISPLAY
     if preserve_ap_identity and field in {"ap_name", "ap_mac", "serial_number"}:
         value = row.get(field)
@@ -4736,14 +4853,25 @@ def count_current_link_down_ports(rows: list[dict[str, object | None]]) -> int:
 
 def count_current_optical_abnormal_by_site(
     rows: list[dict[str, object | None]],
+    *,
+    station_names_by_id: Mapping[str, str] | None = None,
 ) -> dict[str, int]:
     """Group the current-abnormal sheet population by actual AP station.
+
+    With an explicit scope, keys are stable IDs, with an empty key for
+    unassigned evidence. Only a legacy row without affiliation evidence may
+    fall back to a name that is unique inside that scope.
 
     The AP identity is part of the grouping key so one AP with both switch and
     AP side alarms is counted once.  ``site_key`` keeps same-named stations in
     separate site databases from being accidentally merged by callers.
     """
 
+    ids_by_name: dict[str, list[str]] = {}
+    if station_names_by_id is not None:
+        for station_id, name in station_names_by_id.items():
+            if name.strip():
+                ids_by_name.setdefault(name.strip(), []).append(station_id)
     grouped: dict[tuple[str, str], set[tuple[str, str]]] = {}
     for row in rows or []:
         if not is_current_optical_abnormal_row(row):
@@ -4752,12 +4880,16 @@ def count_current_optical_abnormal_by_site(
         if identity is None:
             continue
         site_key = str(row.get("site_key") or row.get("site_id") or "").strip().casefold()
-        station = str(
-            row.get("station_name")
-            or row.get("station")
-            or row.get("site")
-            or "未归属"
-        ).strip() or "未归属"
+        name = str(row.get("station_name") or row.get("station") or row.get("site") or "").strip()
+        if station_names_by_id is None:
+            station = name or "未归属"
+        elif "effective_station_id" in row or row.get("station_id"):
+            # Explicit conflict, missing or out-of-scope IDs remain unassigned.
+            stable_id = str(row.get("effective_station_id", row.get("station_id")) or "").strip()
+            station = stable_id if stable_id in station_names_by_id else ""
+        else:
+            matches = ids_by_name.get(name, [])
+            station = matches[0] if len(matches) == 1 else ""
         grouped.setdefault((site_key, station), set()).add(identity)
     result: dict[str, int] = {}
     for (_site_key, station), identities in grouped.items():

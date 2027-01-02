@@ -3,8 +3,6 @@ from __future__ import annotations
 import os
 import sys
 import json
-import sqlite3
-import stat
 import uuid
 from dataclasses import asdict
 from pathlib import Path
@@ -21,6 +19,9 @@ FORBIDDEN_RUNTIME_DIR_NAMES = frozenset({"docs", "tests", "project"})
 STORAGE_MODES = frozenset({"persistent", "isolated_test"})
 RUNTIME_MODE_FILE_NAME = "runtime_mode.json"
 ALLOW_PRODUCTION_WRITE_ENV = "NETCONSOLE_ALLOW_PRODUCTION_WRITE"
+_DEVELOPMENT_BUSINESS_ROOT_NAMES = frozenset({"netconsoledata-dev", "netconsoledata-dev-v2"})
+_RETIRED_TEST_HOME_ENV = "NETCONSOLE_V2_TEST_HOME"
+_WORKTREE_CATEGORIES = frozenset({"development", "verification", "build"})
 
 
 class ProductionWriteBlockedError(RuntimeError):
@@ -104,15 +105,6 @@ def test_data_root_base(repository_root: Path | None = None) -> Path:
             repository_root = Path(configured_project_root)
     source_root = Path(repository_root or _source_project_root()).expanduser().resolve()
     workspace_root = repository_workspace_root(source_root)
-    # A managed checkout lives at Workspace/worktrees/<task>. Keep its test
-    # runs in the same canonical test-data container as the main checkout.
-    if (
-        workspace_root.name.casefold() == "worktrees"
-        and workspace_root.parent.name.casefold() == "netconsole-workspace"
-        and (source_root / ".git").is_file()
-        and (workspace_root.parent / "NetConsole" / ".git").is_dir()
-    ):
-        workspace_root = workspace_root.parent
     return (workspace_root / "test-data" / "NetConsole").resolve()
 
 
@@ -126,17 +118,31 @@ def repository_workspace_root(repository_root: Path | None = None) -> Path:
 
     source_root = Path(repository_root or _source_project_root()).expanduser().resolve()
     checkout_parent = source_root.parent
+    managed = (
+        checkout_parent.parent if checkout_parent.name.casefold() in _WORKTREE_CATEGORIES
+        else checkout_parent
+    )
+    workspace = managed.parent
     if (
-        checkout_parent.name.casefold() == "worktrees"
-        and checkout_parent.parent.name.casefold() == "netconsole-workspace"
+        managed.name.casefold() == "worktrees"
+        and workspace.name.casefold() == "netconsole-workspace"
         and (source_root / ".git").is_file()
-        and (checkout_parent.parent / "NetConsole" / ".git").is_dir()
+        and (workspace / "NetConsole" / ".git").is_dir()
     ):
-        # Managed worktrees share the parent Workspace's test-data and report
-        # containers.  Returning ``Workspace\worktrees`` here incorrectly
-        # rejects those canonical isolated paths in maintenance safety guards.
-        return checkout_parent.parent
+        # Support both the older layout and the typed worktree categories.
+        return workspace
     return checkout_parent
+
+
+def _require_isolated_test_path(raw: Path, resolved: Path) -> None:
+    if os.environ.get(_RETIRED_TEST_HOME_ENV):
+        raise RuntimeError("外置 V2 TEST 根已停用；请使用 Workspace 隔离测试目录")
+    if any(
+        part.casefold() in _DEVELOPMENT_BUSINESS_ROOT_NAMES
+        for path in (raw, resolved)
+        for part in path.parts
+    ):
+        raise RuntimeError("旧版及 V2 开发业务数据根不能用于隔离测试")
 
 
 def validate_data_root(candidate: Path, *, mode: RuntimeMode | None = None) -> Path:
@@ -146,11 +152,72 @@ def validate_data_root(candidate: Path, *, mode: RuntimeMode | None = None) -> P
     resolved = raw.resolve()
     selected_mode = mode or runtime_mode()
     _reject_source_tree_data_root(resolved)
-    if selected_mode is not RuntimeMode.TEST:
+    if selected_mode is RuntimeMode.TEST:
+        _require_isolated_test_path(raw, resolved)
+    else:
         _reject_temporary_data_root(resolved)
     if sys.platform == "win32":
         _validate_windows_data_root(resolved, selected_mode)
     return resolved
+
+
+V2_PERSISTENT_ROOT_MARKER = ".netconsole-v2-persistent"
+V2_PERSISTENT_INTENT_ENV = "NETCONSOLE_V2_PERSISTENT"
+V2_DESKTOP_NOT_READY = "V2_PERSISTENT_RUNTIME_NOT_WIRED"
+_V2_PERSISTENT_FORBIDDEN_ROOT_NAMES = frozenset({
+    "_runs", "test-data", "netconsoledata", "netconsoledata-dev",
+})
+
+
+def validate_v2_persistent_root_path(
+    candidate: Path, *, mode: RuntimeMode | None = None,
+) -> Path:
+    """Admit only a non-TEST, non-legacy path for the native V2 data lease.
+
+    This is deliberately lexical and side-effect free. Native handle pinning
+    remains the physical identity and reparse-point gate for an existing root.
+    """
+
+    if not isinstance(candidate, Path) or not candidate.is_absolute():
+        raise ValueError("V2 persistent root requires an absolute path")
+    selected_mode = mode or runtime_mode()
+    if selected_mode is RuntimeMode.TEST:
+        raise ValueError("V2 persistent root cannot be admitted from TEST runtime")
+    if os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1":
+        raise ValueError("V2 persistent root cannot be admitted with real-data fixture mode")
+    if any(
+        part.casefold() in _V2_PERSISTENT_FORBIDDEN_ROOT_NAMES
+        for part in candidate.parts
+    ):
+        raise ValueError("V2 persistent root cannot overlap TEST or legacy data roots")
+    return candidate
+
+
+def reject_legacy_desktop_on_v2_root(root: Path | None) -> None:
+    """Leave a reserved V2 data root untouched until Desktop is wired to V2.
+
+    This is a read-only admission check, not a bootstrap operation. A marker
+    need not be valid to reserve its directory from legacy writes.
+    """
+
+    if os.environ.get(V2_PERSISTENT_INTENT_ENV, "").strip():
+        raise RuntimeError(V2_DESKTOP_NOT_READY)
+    if root is None:
+        return
+    raw = Path(root)
+    try:
+        canonical = raw.resolve()
+        for candidate in (raw, canonical):
+            for part in (candidate, *candidate.parents):
+                if part.name.casefold() == "netconsoledata-dev-v2":
+                    raise RuntimeError(V2_DESKTOP_NOT_READY)
+                try:
+                    (part / V2_PERSISTENT_ROOT_MARKER).lstat()
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                raise RuntimeError(V2_DESKTOP_NOT_READY)
+    except OSError:
+        raise RuntimeError(V2_DESKTOP_NOT_READY) from None
 
 
 def data_environment(data_root: Path | None = None) -> DataEnvironmentInfo:
@@ -204,268 +271,6 @@ def data_environment(data_root: Path | None = None) -> DataEnvironmentInfo:
     if mode is DataEnvironmentMode.PRODUCTION and not readonly_warning:
         raise RuntimeError("production 数据根必须启用 readonly_warning")
     return DataEnvironmentInfo(mode, created_from, created_time, readonly_warning)
-
-
-def prepare_startup_environment(data_root: Path) -> DataEnvironmentInfo:
-    """Validate or recover startup metadata for an explicitly configured root.
-
-    Source Electron/PyCharm runs may point at a root created before the
-    runtime marker contract.  When the process explicitly selected
-    ``desktop-development`` and supplied ``NETCONSOLE_DATA_ROOT``, missing
-    metadata can be reconstructed after checking the root contents and every
-    existing site database.  Production and packaged roots remain fail closed;
-    this helper never selects a different root and never creates a site.
-    """
-
-    root = validate_data_root(Path(data_root), mode=runtime_mode())
-    if runtime_mode() is RuntimeMode.TEST:
-        return DataEnvironmentInfo(DataEnvironmentMode.TEST)
-    marker = root / RUNTIME_MODE_FILE_NAME
-    manifest = root / "config" / "storage-manifest.json"
-    if marker.is_file() or manifest.is_file():
-        return data_environment(root)
-    if _portable_runtime_is_explicitly_selected():
-        _recover_portable_metadata(root)
-        return data_environment(root)
-    if not _source_development_root_is_explicitly_selected():
-        return data_environment(root)
-    _recover_source_development_metadata(root)
-    return data_environment(root)
-
-
-def _source_development_root_is_explicitly_selected() -> bool:
-    return (
-        str(os.environ.get("NETCONSOLE_RUNTIME_MODE") or "").strip().casefold()
-        == "desktop-development"
-        and bool(str(os.environ.get("NETCONSOLE_DATA_ROOT") or "").strip())
-    )
-
-
-def _portable_runtime_is_explicitly_selected() -> bool:
-    return (
-        str(os.environ.get('NETCONSOLE_PORTABLE_MODE') or '').strip() == '1'
-        and bool(str(os.environ.get('NETCONSOLE_PORTABLE_APP_ROOT') or '').strip())
-    )
-
-
-def _recover_portable_metadata(root: Path) -> None:
-    """Initialize only a truly empty portable root; never guess over old data."""
-
-    allowed_directories = {
-        'agents',
-        'backups',
-        'config',
-        'migrations',
-        'runtime',
-        'sites',
-        'staging',
-    }
-    try:
-        entries = tuple(root.iterdir()) if root.exists() else ()
-    except OSError as exc:
-        raise RuntimeError(f'便携版数据根无法读取，拒绝初始化：{root}') from exc
-    for entry in entries:
-        if entry.name not in allowed_directories or not entry.is_dir() or entry.is_symlink():
-            raise RuntimeError(
-                f'便携版数据根包含未识别内容，拒绝创建替代数据库：{entry.name}'
-            )
-        if entry.name in {'config', 'sites', 'agents', 'backups', 'migrations', 'staging'}:
-            try:
-                if any(entry.iterdir()):
-                    raise RuntimeError(
-                        f'便携版数据根已有业务内容，缺少可验证存储元数据：{entry.name}'
-                    )
-            except OSError as exc:
-                raise RuntimeError(f'便携版数据根无法检查目录：{entry}') from exc
-    write_data_environment(
-        root,
-        DataEnvironmentInfo(
-            DataEnvironmentMode.PRODUCTION,
-            created_from='portable-first-run',
-            created_time='',
-            readonly_warning=True,
-        ),
-    )
-    from netconsole.core.paths import PathResolver
-    from netconsole.core.storage_manifest import prepare_storage_manifest
-
-    prepare_storage_manifest(PathResolver(data_root=root))
-
-
-def _recover_source_development_metadata(root: Path) -> None:
-    """Atomically restore only metadata for a verified source development root."""
-
-    allowed_entries = {
-        "agents",
-        "backups",
-        "config",
-        "migrations",
-        "runtime",
-        "sites",
-        "staging",
-        ".trash",
-    }
-    try:
-        entries = tuple(root.iterdir()) if root.exists() else ()
-    except OSError as exc:
-        raise RuntimeError(f"开发数据根无法读取，拒绝恢复启动元数据：{root}") from exc
-    unknown = [entry.name for entry in entries if entry.name.casefold() not in allowed_entries]
-    if unknown:
-        raise RuntimeError(
-            "开发数据根包含未识别内容，拒绝猜测数据环境：" + ", ".join(sorted(unknown))
-        )
-    registered = _validate_existing_development_metadata(root)
-    _validate_existing_development_sites(root, registered)
-    root.mkdir(parents=True, exist_ok=True)
-    marker = root / RUNTIME_MODE_FILE_NAME
-    temporary = root / f".{RUNTIME_MODE_FILE_NAME}.{uuid.uuid4().hex}.tmp"
-    payload = asdict(
-        DataEnvironmentInfo(
-            DataEnvironmentMode.DEVELOPMENT,
-            created_from="source-development-startup-recovery",
-            created_time="",
-            readonly_warning=False,
-        )
-    )
-    try:
-        with temporary.open("w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, marker)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-    # A source-development recovery must leave the same metadata contract as
-    # a normal startup.  The manifest is created only after the existing
-    # registry/sites have been validated above; it never discovers a site or
-    # copies business data.  If this fails, startup remains fail-closed.
-    from netconsole.core.paths import PathResolver
-    from netconsole.core.storage_manifest import prepare_storage_manifest
-
-    prepare_storage_manifest(PathResolver(data_root=root))
-
-
-def _startup_metadata_path_is_link(metadata: os.stat_result) -> bool:
-    return stat.S_ISLNK(metadata.st_mode) or bool(
-        getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-    )
-
-
-def _validate_existing_development_sites(root: Path, registered: set[Path] | None) -> None:
-    sites = root / "sites"
-    try:
-        sites_metadata = sites.lstat()
-    except FileNotFoundError:
-        return
-    if not stat.S_ISDIR(sites_metadata.st_mode) or _startup_metadata_path_is_link(sites_metadata):
-        raise RuntimeError("开发数据根 sites 目录不可安全读取")
-    for site in sites.iterdir():
-        metadata = site.lstat()
-        if _startup_metadata_path_is_link(metadata):
-            raise RuntimeError(f"开发数据根存在不可验证的局点项：{site.name}")
-        if stat.S_ISREG(metadata.st_mode):
-            continue
-        if not stat.S_ISDIR(metadata.st_mode):
-            raise RuntimeError(f"开发数据根存在不可验证的局点项：{site.name}")
-        if registered is not None and site not in registered:
-            continue
-        db_dir = site / "db"
-        database = db_dir / "devices.db"
-        try:
-            directory_metadata = db_dir.lstat()
-            if _startup_metadata_path_is_link(directory_metadata):
-                raise RuntimeError(f"既有局点数据库目录不可安全读取：{site.name}")
-            database_metadata = database.lstat()
-        except FileNotFoundError as exc:
-            if registered is None:
-                continue
-            raise RuntimeError(f"既有局点缺少 devices.db，拒绝恢复元数据：{site.name}") from exc
-        if (
-            _startup_metadata_path_is_link(database_metadata)
-            or not stat.S_ISREG(database_metadata.st_mode)
-            or database_metadata.st_size == 0
-        ):
-            raise RuntimeError(f"既有局点 devices.db 不可安全读取：{site.name}")
-        try:
-            from netconsole.core.database import CURRENT_SCHEMA_VERSION
-
-            with sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True) as connection:
-                result = connection.execute("PRAGMA quick_check").fetchone()
-                schema = connection.execute(
-                    "SELECT 1 FROM sqlite_master "
-                    "WHERE type = 'table' AND name = 'schema_metadata'"
-                ).fetchone()
-                schema_version = connection.execute(
-                    "SELECT value FROM schema_metadata WHERE key = 'schema_version'"
-                ).fetchone() if schema is not None else None
-        except sqlite3.Error as exc:
-            raise RuntimeError(f"既有局点 schema/完整性无法验证：{site.name}") from exc
-        if not result or str(result[0]).casefold() != "ok":
-            raise RuntimeError(f"既有局点 schema/完整性检查失败：{site.name}")
-        if schema is None or not schema_version or str(schema_version[0]) != CURRENT_SCHEMA_VERSION:
-            raise RuntimeError(f"既有局点 schema 不兼容，拒绝恢复元数据：{site.name}")
-
-
-def _validate_existing_development_metadata(root: Path) -> set[Path] | None:
-    """Check existing JSON authorities without discovering or writing sites."""
-
-    config = root / "config"
-    if config.exists() and (config.is_symlink() or not config.is_dir()):
-        raise RuntimeError("开发数据根 config 目录不可安全读取")
-    if not config.is_dir():
-        return None
-
-    registry = config / "site_registry.json"
-    registered: set[Path] | None = None
-    if registry.exists():
-        if registry.is_symlink() or not registry.is_file():
-            raise RuntimeError("既有 SiteRegistry 路径不可安全读取")
-        try:
-            value = json.loads(registry.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, TypeError) as exc:
-            raise RuntimeError("既有 SiteRegistry 无法读取或不是有效 JSON") from exc
-        if not isinstance(value, dict) or not isinstance(value.get("sites"), list):
-            raise RuntimeError("既有 SiteRegistry 结构无效，拒绝恢复元数据")
-        seen_ids: set[str] = set()
-        registered = set()
-        sites_root = (root / "sites").resolve()
-        for item in value["sites"]:
-            if not isinstance(item, dict):
-                raise RuntimeError("既有 SiteRegistry 包含无效记录")
-            site_id = str(item.get("site_id") or "").strip()
-            relative = Path(str(item.get("relative_path") or ""))
-            if (
-                not site_id
-                or site_id.casefold() in seen_ids
-                or relative.is_absolute()
-                or len(relative.parts) != 2
-                or relative.parts[0].casefold() != "sites"
-                or any(part in {"", ".", ".."} for part in relative.parts)
-            ):
-                raise RuntimeError("既有 SiteRegistry 包含越界或重复局点记录")
-            site_path = root / relative
-            if not site_path.is_dir() or _startup_metadata_path_is_link(site_path.lstat()):
-                raise RuntimeError(f"既有 SiteRegistry 局点目录不可验证：{site_id}")
-            candidate = site_path.resolve()
-            if candidate.parent != sites_root or candidate in registered:
-                raise RuntimeError("既有 SiteRegistry 包含越界或重复局点记录")
-            seen_ids.add(site_id.casefold())
-            registered.add(candidate)
-
-    for application in (config / "application.json", config / "app.json"):
-        if not application.exists():
-            continue
-        if application.is_symlink() or not application.is_file():
-            raise RuntimeError(f"既有应用配置路径不可安全读取：{application.name}")
-        try:
-            value = json.loads(application.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, TypeError) as exc:
-            raise RuntimeError(f"既有应用配置无效：{application.name}") from exc
-        if not isinstance(value, dict):
-            raise RuntimeError(f"既有应用配置结构无效：{application.name}")
-    return registered
 
 
 def _has_verified_unmarked_persistent_layout(root: Path) -> bool:
@@ -585,7 +390,7 @@ def require_non_production_data_root(
     resolved = Path(data_root).expanduser().resolve()
     if runtime_mode() is RuntimeMode.TEST:
         try:
-            resolved = validate_data_root(resolved, mode=RuntimeMode.TEST)
+            resolved = validate_data_root(Path(data_root).expanduser(), mode=RuntimeMode.TEST)
         except RuntimeError as exc:
             raise ProductionWriteBlockedError(
                 f"已阻止仅开发/隔离操作触及非隔离测试数据根：{operation}。"
@@ -681,7 +486,10 @@ def validate_runtime_write_path(path: Path) -> Path:
 def validate_runtime_root(runtime_root: Path, data_root: Path) -> Path:
     """Validate an optional runtime root kept outside the business data tree."""
 
-    candidate = Path(runtime_root).expanduser().resolve()
+    raw_runtime = Path(runtime_root).expanduser()
+    candidate = raw_runtime.resolve()
+    if runtime_mode() is RuntimeMode.TEST:
+        _require_isolated_test_path(raw_runtime, candidate)
     business_root = Path(data_root).expanduser().resolve()
     if candidate == business_root or candidate.is_relative_to(business_root):
         raise RuntimeError(

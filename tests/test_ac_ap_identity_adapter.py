@@ -9,7 +9,7 @@ from netconsole.core.paths import PathResolver
 from netconsole.repositories.ac_repository import AcRepository
 from netconsole.services.ac.ac_identity_adapter import AcApIdentityAdapter
 from netconsole.services.ap_identity import ApMatchStatus
-from netconsole.services.job_center.handlers import ac_jobs, legacy_tasks
+from netconsole.services.job_center.handlers import ac_jobs
 from netconsole.services.job_center.job_context import JobContext
 
 
@@ -309,16 +309,16 @@ def test_shadow_failure_does_not_block_existing_commit_path(monkeypatch, tmp_pat
     assert "shadow failed" in result["identity_shadow"]["warnings"][0]
 
 
-def test_save_job_calls_legacy_writer_and_shadow_does_not_replace_result(monkeypatch, tmp_path):
+def test_save_job_uses_native_writer_and_shadow_does_not_replace_result(monkeypatch, tmp_path):
     repository = make_repository(tmp_path)
     repository.replace_fit_ap_resources("ac-1", [fit_ap_row("ap-1", "AA-BB-CC-DD-EE-FF", "AP-01")])
     calls: list[dict[str, object]] = []
 
-    def fake_legacy(params, _progress, _cancel):
-        calls.append(dict(params))
-        return {"row": {"id": 9, **dict(params.get("row") or {})}}
+    def fake_native(_repository, row):
+        calls.append(dict(row))
+        return {"id": 9, **dict(row)}
 
-    monkeypatch.setattr(legacy_tasks, "_ac_ap_extension_save", fake_legacy)
+    monkeypatch.setattr(AcRepository, "upsert_ap_extension_point", fake_native)
     params = {
         "db_path": str(repository.database.path),
         "row": {"ap_name": "AP-01", "ap_mac_display": "AA-BB-CC-DD-EE-FF"},
@@ -326,9 +326,93 @@ def test_save_job_calls_legacy_writer_and_shadow_does_not_replace_result(monkeyp
 
     result = ac_jobs.ac_ap_extension_save(make_context(tmp_path, "ac_ap_extension_save", params))
 
-    assert calls == [params]
+    assert calls == [params["row"]]
     assert result["row"]["id"] == 9
     assert result["identity_shadow"]["matched"] == 1
+
+
+def test_delete_and_clear_jobs_use_native_repository_writers(monkeypatch, tmp_path):
+    repository = make_repository(tmp_path)
+    deleted: list[object] = []
+    rebuilt: list[str] = []
+
+    def fake_delete(_repository, ids):
+        deleted.append(list(ids))
+        return 2
+
+    def fake_clear(_repository):
+        return 3
+
+    def fake_rebuild(_service, reason):
+        rebuilt.append(reason)
+
+    monkeypatch.setattr(AcRepository, "delete_ap_extension_points", fake_delete)
+    monkeypatch.setattr(AcRepository, "clear_ap_extension_points", fake_clear)
+    monkeypatch.setattr("netconsole.services.ap_identity.ApIdentityQueryService.rebuild_index", fake_rebuild)
+
+    params = {"db_path": str(repository.database.path), "ids": [1, "2"]}
+    delete_result = ac_jobs.ac_ap_extension_delete(make_context(tmp_path, "ac_ap_extension_delete", params))
+    clear_result = ac_jobs.ac_ap_extension_clear(make_context(tmp_path, "ac_ap_extension_clear", params))
+
+    assert delete_result == {"count": 2}
+    assert clear_result == {"count": 3}
+    assert deleted == [[1, 2]]
+    assert rebuilt == ["base_data_deleted", "base_data_cleared"]
+
+
+def test_refresh_job_uses_native_repository_reader_and_identity_shadow(monkeypatch, tmp_path):
+    repository = make_repository(tmp_path)
+    repository.replace_fit_ap_resources("ac-1", [fit_ap_row("ap-1", "AA-BB-CC-DD-EE-FF", "AP-01")])
+
+    def fake_list(_repository, *, search):
+        assert search == "AP-01"
+        return [{"ap_name": "AP-01", "ap_mac_display": "AA-BB-CC-DD-EE-FF"}]
+
+    monkeypatch.setattr(AcRepository, "list_ap_extension_points", fake_list)
+    result = ac_jobs.ac_ap_extensions_refresh(
+        make_context(
+            tmp_path,
+            "ac_ap_extensions_refresh",
+            {"db_path": str(repository.database.path), "search": "AP-01"},
+        )
+    )
+
+    assert result["row_count"] == 1
+    assert result["loaded"] is True
+    assert result["identity_shadow"]["matched"] == 1
+
+
+def test_station_overview_save_uses_native_repository_writer(monkeypatch, tmp_path):
+    repository = make_repository(tmp_path)
+    calls: list[tuple[str, str, object]] = []
+
+    def fake_remark(_repository, station, value):
+        calls.append(("remark", station, value))
+
+    def fake_capacity(_repository, station, value):
+        calls.append(("capacity", station, value))
+
+    monkeypatch.setattr(AcRepository, "upsert_station_ap_remark", fake_remark)
+    monkeypatch.setattr(AcRepository, "upsert_station_ap_capacity", fake_capacity)
+
+    remark = ac_jobs.ac_station_overview_value_save(
+        make_context(
+            tmp_path,
+            "ac_station_overview_value_save",
+            {"db_path": str(repository.database.path), "station": "S1", "kind": "remark", "value": "ok"},
+        )
+    )
+    capacity = ac_jobs.ac_station_overview_value_save(
+        make_context(
+            tmp_path,
+            "ac_station_overview_value_save",
+            {"db_path": str(repository.database.path), "station": "S1", "kind": "capacity", "value": "12"},
+        )
+    )
+
+    assert remark == {"station": "S1", "kind": "remark"}
+    assert capacity == {"station": "S1", "kind": "capacity"}
+    assert calls == [("remark", "S1", "ok"), ("capacity", "S1", 12)]
 
 
 def test_ac_identity_adapter_has_no_ui_database_or_repository_dependency():

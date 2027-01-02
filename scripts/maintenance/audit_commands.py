@@ -70,6 +70,11 @@ EXPECTED_NON_COMMAND_LITERALS = {
     ("src/netconsole/services/online_mr/traffic_analysis.py", "iperf3 interval packets"),
     ("src/netconsole/services/online_mr/traffic_analysis.py", "iperf3 interval jitter"),
     ("src/netconsole/services/online_mr/traffic_analysis.py", "iperf3 interval retransmits"),
+    ("src/netconsole/application/rail_transit/v2_static_catalog_upgrade.py", "display name"),
+    ("src/netconsole/backend/v2_local_host_diagnostic.py", "display prefix"),
+    ("src/netconsole/backend/v2_product_site_create.py", "display name required"),
+    ("src/netconsole/repositories/v2_integer_foundation.py", "display label"),
+    ("src/netconsole/repositories/v2_integer_foundation.py", "display name required"),
 }
 
 COMMAND_PATTERNS = (

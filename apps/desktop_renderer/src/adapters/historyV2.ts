@@ -10,7 +10,7 @@ import type {
   HistoryV2Result,
   HistoryV2SourceSelection,
 } from '../types/historyV2'
-import { fleetPingHistoryAdapter, meshSessionHistoryAdapter, quickPingHistoryAdapter, syslogHistoryAdapter } from './historyV2Business'
+import { fleetPingHistoryAdapter, importedV1QuickPingHistoryAdapter, meshSessionHistoryAdapter, quickPingHistoryAdapter, syslogHistoryAdapter } from './historyV2Business'
 import { apiRequest } from '../api/client'
 import {
   getCurrentOnlineMrSession,
@@ -25,7 +25,7 @@ export function mergeHistoryV2LivePoints(
 ): HistoryV2Point[] {
   const points = new Map<string, HistoryV2Point>()
   for (const point of [...previous, ...next]) {
-    const identity = [point.source_id, point.metric, point.timestamp, point.aggregation_type, point.value, point.raw_ref || ''].join('|')
+    const identity = [point.source_id, point.metric, point.timestamp, point.aggregation_type, point.value, point.raw_ref || '', point.state].join('|')
     points.set(identity, point)
   }
   return [...points.values()].sort((left, right) => left.timestamp.localeCompare(right.timestamp) || left.metric.localeCompare(right.metric))
@@ -218,6 +218,8 @@ export class ArchiveGroundDataAdapter implements HistoryV2Adapter {
 
   async query(query: HistoryV2Query, signal?: AbortSignal): Promise<HistoryV2Result> {
     if (signal?.aborted) throw new DOMException('History V2 query cancelled', 'AbortError')
+    const clockEvidence = query.archive_clock_evidence === true
+    if (clockEvidence && (!query.site_id || query.target_ip)) throw new Error('时间证据仅支持已指定局点的归档总览')
     const segments = splitHistoryQuery(query.start_time, query.end_time)
     const segmentLimit = Math.max(100, Math.ceil(query.limit / segments.length))
     const results: HistoryV2Result[] = []
@@ -230,15 +232,35 @@ export class ArchiveGroundDataAdapter implements HistoryV2Adapter {
         resolution: query.resolution,
         limit: String(segmentLimit),
       })
+      if (clockEvidence && query.site_id) {
+        params.set('archive_clock_evidence', 'true')
+        params.set('expected_site_id', query.site_id)
+      }
+      if (query.target_ip) {
+        if (!query.site_id) throw new Error('未选择局点，无法按目标 IP 查询')
+        params.set('target_ip', query.target_ip)
+        params.set('expected_site_id', query.site_id)
+      }
       for (const metric of canonicalizeHistoryV2Metrics('ground', query.metric || [])) params.append('metric', metric)
       const result = await apiRequest<HistoryV2Result>(
         `/api/rail-transit/ground-unattended/history-v2/archive?${params.toString()}`,
-        { signal, queryTimeoutMs: 60_000 },
+        { signal, queryTimeoutMs: 60_000, ...(clockEvidence ? { cache: 'no-store' } : {}) },
       )
       if (signal?.aborted) throw new DOMException('History V2 query cancelled', 'AbortError')
+      if (query.target_ip && (result.query.target_ip !== query.target_ip || result.query.site_id !== query.site_id)) {
+        throw new Error('归档未确认所选局点和目标 IP，未显示未筛选的数据')
+      }
+      // Check actual response before merging: merge retains the requested query.
+      if (clockEvidence && (result.domain !== 'ground' || result.source_mode !== 'archive-read-only' ||
+        result.query?.site_id !== query.site_id || result.query.target_ip ||
+        result.query.archive_clock_evidence !== true || result.query.mr_id !== (query.mr_id || ''))) {
+        throw new Error('归档未确认本次局点、MR 范围或时间证据，未显示证据；可退出重试')
+      }
       results.push(result)
     }
-    return mergeHistoryQuerySegments(query, results)
+    const merged = mergeHistoryQuerySegments(query, results)
+    if (clockEvidence) merged.verifiedOverviewSite = query.site_id
+    return merged
   }
 }
 
@@ -280,7 +302,7 @@ function mergeHistoryQuerySegments(query: HistoryV2Query, results: HistoryV2Resu
     for (const point of result.points) {
       const identity = JSON.stringify([
         point.source_id, point.metric, point.timestamp, point.aggregation_type,
-        point.raw_ref || '', point.value,
+        point.raw_ref || '', point.value, point.state,
       ])
       if (!pointByIdentity.has(identity)) pointByIdentity.set(identity, point)
     }
@@ -299,21 +321,17 @@ function mergeHistoryQuerySegments(query: HistoryV2Query, results: HistoryV2Resu
   )
   const eventLimit = Math.min(1_000, Math.max(100, query.limit))
   const first = results[0]
-  let nextCursor: string | null = null
-  for (let index = results.length - 1; index >= 0; index -= 1) {
-    if (results[index]?.next_cursor) {
-      nextCursor = results[index]!.next_cursor
-      break
-    }
-  }
   return {
     domain: 'ground',
     query,
     points,
     events: mergedEvents.slice(0, eventLimit),
+    ...(query.archive_clock_evidence && (mergedEvents.length > eventLimit
+      || results.some(result => result.events_truncated === true)) ? { events_truncated: true } : {}),
     full_start_time: first?.full_start_time || query.start_time,
     full_end_time: first?.full_end_time || query.end_time,
-    next_cursor: nextCursor,
+    // Ground archive is split by time at this layer; its endpoint has no cursor contract.
+    next_cursor: null,
     truncated: results.some((result) => result.truncated)
       || mergedPoints.length > points.length
       || mergedEvents.length > eventLimit,
@@ -323,7 +341,8 @@ function mergeHistoryQuerySegments(query: HistoryV2Query, results: HistoryV2Resu
 }
 
 interface AcMeshArchiveLinkPage {
-  items: Array<{ id: number; ac_time: string; status: string; rssi: number | null; raw_reference: string }>
+  site_id?: string
+  items: Array<{ id: number; snapshot_id?: number; session_id?: string; train_id?: string; ac_time: string; status: string; rssi: number | null; raw_reference: string }>
   total: number
   next_cursor: string | null
 }
@@ -334,7 +353,7 @@ export class ArchiveMeshDataAdapter implements HistoryV2Adapter {
   async query(query: HistoryV2Query, signal?: AbortSignal): Promise<HistoryV2Result> {
     if (signal?.aborted) throw new DOMException('History V2 query cancelled', 'AbortError')
     const limit = Math.max(1, Math.min(10_000, Math.floor(query.limit || 1)))
-    const items: AcMeshArchiveLinkPage['items'] = []
+    const items: Array<AcMeshArchiveLinkPage['items'][number] & { verifiedSite?: string }> = []
     let cursor = ''
     let nextCursor: string | null = null
     let total = 0
@@ -353,7 +372,8 @@ export class ArchiveMeshDataAdapter implements HistoryV2Adapter {
         { signal, queryTimeoutMs: 60_000 },
       )
       if (signal?.aborted) throw new DOMException('History V2 query cancelled', 'AbortError')
-      items.push(...page.items.slice(0, remaining))
+      if (page.site_id && page.site_id !== query.site_id) throw new Error('AC 链路归档局点已切换，请重新查询')
+      items.push(...page.items.slice(0, remaining).map(item => ({...item, verifiedSite: page.site_id || undefined})))
       total = page.total
       nextCursor = items.length < total ? page.next_cursor : null
       if (!nextCursor || page.items.length === 0 || nextCursor === cursor) break
@@ -368,9 +388,19 @@ export class ArchiveMeshDataAdapter implements HistoryV2Adapter {
     const events: HistoryV2Event[] = eventItems.slice(0, 1_000).map((item) => ({
       event_id: `ac-mesh-link-${item.id}`, timestamp: item.ac_time.replace(' ', 'T') + '+08:00', event_type: 'mesh_link_status', metric_id: 'rssi',
       label: `Mesh-Link ${item.status}`, severity: item.status.toLowerCase() === 'blocking' ? 'warning' : 'info', source_id: `${query.site_id || 'unknown-site'}.ac_mesh_link_archive`,
-      time_semantic: 'sample_time', raw_ref: `${item.raw_reference}#link=${item.id}`, details: { status: item.status, link_id: item.id },
+      time_semantic: 'sample_time', raw_ref: `${item.raw_reference}#link=${item.id}`, details: { status: item.status, link_id: item.id,
+        ...(item.verifiedSite && item.session_id && Number.isSafeInteger(item.snapshot_id) ? {
+          archive_site: item.verifiedSite, session_id: item.session_id, snapshot_id: item.snapshot_id!,
+          observed_train_id: item.train_id || '', ac_time_as_stored: item.ac_time,
+        } : {}),
+      },
     }))
-    return { domain: this.domain, query, points, events, full_start_time: query.start_time, full_end_time: query.end_time, next_cursor: nextCursor, truncated: Boolean(nextCursor) || eventItems.length > events.length, cache: 'miss', source_mode: 'archive-read-only' }
+    return {
+      domain: this.domain, query, points, events, full_start_time: query.start_time, full_end_time: query.end_time,
+      next_cursor: nextCursor, truncated: Boolean(nextCursor) || eventItems.length > events.length,
+      cache: 'miss', source_mode: 'archive-read-only',
+      source_status: 'AC Mesh-Link 归档：时间按 AC 原样钟值以 UTC+08:00 展示，未经跨源校准。与 MR、Syslog 或 Ping 的时间接近，不表示事件已对齐，也不能据此判断切换或丢包原因。',
+    }
   }
 }
 
@@ -422,7 +452,11 @@ export function createHistoryV2Adapter(domain: HistoryV2Domain, sourceMode: Hist
   if (domain === 'syslog') return syslogHistoryAdapter
   if (domain === 'ground' && sourceMode === 'fleet') return fleetPingHistoryAdapter
   if (domain === 'ground' && sourceMode === 'business') return quickPingHistoryAdapter
-  if (domain === 'mesh' && sourceMode === 'business') return meshSessionHistoryAdapter
+  if (domain === 'ground' && sourceMode === 'imported-v1') return importedV1QuickPingHistoryAdapter
+  if (domain === 'mesh' && sourceMode === 'business') {
+    if (import.meta.env.MODE !== 'v2-product') return meshSessionHistoryAdapter
+    throw new Error('NetConsole V2 产品使用原生 MESH 历史回放')
+  }
   if (domain === 'ground' && sourceMode === 'archive') return new ArchiveGroundDataAdapter()
   if (domain === 'mesh' && sourceMode === 'archive') return new ArchiveMeshDataAdapter()
   if (domain === 'ground') return new GroundDataAdapter()
@@ -437,6 +471,20 @@ const ONLINE_MR_METRIC_TYPES: Record<string, string> = {
   ping_loss: 'ping_loss',
   tx_busy: 'tx_busy',
   throughput: 'iperf_bitrate',
+}
+
+function explicitMrSwitchInstant(value: string | null): string | undefined {
+  if (!value) return undefined
+  const clock = value.trim()
+  const date = /^([1-9]\d{3})-(\d{2})-(\d{2})[T ](?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i.exec(clock)
+  if (!date || /-00:?00$/.test(clock)) return undefined
+  const year = Number(date[1])
+  const month = Number(date[2])
+  const day = Number(date[3])
+  const calendar = new Date(Date.UTC(year, month - 1, day))
+  if (calendar.getUTCMonth() !== month - 1 || calendar.getUTCDate() !== day) return undefined
+  const timestamp = Date.parse(clock.replace(' ', 'T'))
+  return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : undefined
 }
 
 async function queryOnlineMrSessionHistory(
@@ -495,9 +543,24 @@ async function queryOnlineMrSessionHistory(
 
   const start = Date.parse(query.start_time)
   const end = Date.parse(query.end_time)
+  const unplacedSwitchEvents: NonNullable<HistoryV2Result['unplaced_switch_events']> = []
   const events: HistoryV2Event[] = timeline.flatMap((event) => {
-    const timestampValue = event.local_time || event.device_time
-    if (!timestampValue) return []
+    const switchEvidence = event.source === 'switch_history' || event.source === 'switch_realtime'
+    const archiveInstant = switchEvidence ? explicitMrSwitchInstant(event.local_time) : undefined
+    const deviceInstant = switchEvidence ? explicitMrSwitchInstant(event.device_time) : undefined
+    const clockDisagreement = archiveInstant && deviceInstant && archiveInstant !== deviceInstant
+    const timestampValue = switchEvidence
+      ? clockDisagreement ? undefined : archiveInstant || deviceInstant
+      : event.local_time || event.device_time
+    const rawRef = session.session_path_reference + '#event=' + event.event_id
+    if (!timestampValue) {
+      if (switchEvidence) unplacedSwitchEvents.push({
+        event_id: event.event_id, label: event.title || event.event_type,
+        local_time: event.local_time, device_time: event.device_time, raw_ref: rawRef,
+        reason: clockDisagreement ? 'clock_disagreement' : 'offset_unverified',
+      })
+      return []
+    }
     const timestamp = new Date(timestampValue).getTime()
     if (!Number.isFinite(timestamp) || timestamp < start || timestamp > end) return []
     const severity = event.severity?.toLowerCase()
@@ -505,16 +568,22 @@ async function queryOnlineMrSessionHistory(
       event_id: event.event_id, timestamp: new Date(timestamp).toISOString(), event_type: event.event_type,
       label: event.title || event.event_type,
       severity: severity === 'error' || severity === 'critical' ? 'error' as const : severity === 'warning' || severity === 'warn' ? 'warning' as const : 'info' as const,
-      source_id: sourceId, time_semantic: event.local_time ? 'receive_time' as const : 'event_time' as const,
-      raw_ref: `${session.session_path_reference}#event=${event.event_id}`,
-      details: { source: event.source, session_id: session.session_id },
+      source_id: sourceId,
+      time_semantic: switchEvidence || !event.local_time ? 'event_time' as const : 'receive_time' as const,
+      raw_ref: rawRef,
+      details: {
+        source: event.source, session_id: session.session_id,
+        ...(switchEvidence ? { archive_timestamp: event.local_time || '', device_timestamp: event.device_time || '' } : {}),
+      },
     }]
   }).sort((left, right) => left.timestamp.localeCompare(right.timestamp))
 
   const context = session.historical_engineering_context || session.current_engineering_context
   return {
     domain, query: { ...query, session_id: session.session_id, source_id: sourceId, site_id: session.site_id },
-    points, events, full_start_time: session.started_at || query.start_time,
+    points, events,
+    ...(unplacedSwitchEvents.length ? { unplaced_switch_events: unplacedSwitchEvents } : {}),
+    full_start_time: session.started_at || query.start_time,
     full_end_time: domain === 'online-mr' ? query.end_time : session.latest_metric_time || session.stopped_at || query.end_time, next_cursor: null,
     truncated: metricSeries.some((series) => series.points.length >= query.limit) || timeline.length >= 1_000,
     cache: 'miss', source_mode: 'archive-read-only',
@@ -622,7 +691,8 @@ export function downsampleHistoryV2Points(points: HistoryV2Point[], limit: numbe
   const metricBudget = Math.max(1, Math.floor(limit / Math.max(1, groups.size)))
   const result: HistoryV2Point[] = []
   for (const metricPoints of groups.values()) {
-    const bucketCount = metricBudget >= 4 ? Math.max(1, Math.floor(metricBudget / 4)) : 1
+    const hasExplicitState = metricPoints.some((point) => point.state != null)
+    const bucketCount = Math.max(1, Math.floor(metricBudget / (hasExplicitState ? 6 : 4)))
     const bucketSize = Math.max(1, Math.ceil(metricPoints.length / bucketCount))
     for (let cursor = 0; cursor < metricPoints.length; cursor += bucketSize) {
       const bucket = metricPoints.slice(cursor, cursor + bucketSize)
@@ -631,6 +701,14 @@ export function downsampleHistoryV2Points(points: HistoryV2Point[], limit: numbe
       const last = bucket[bucket.length - 1]
       const min = bucketValid.reduce((left, right) => (left.value! <= right.value! ? left : right), bucketValid[0] || first)
       const max = bucketValid.reduce((left, right) => (left.value! >= right.value! ? left : right), bucketValid[0] || first)
+      if (hasExplicitState) {
+        const unknown = bucket.find((point) => point.state === 'UNKNOWN')
+        const gap = bucket.find((point) => point.state === 'GAP')
+        const representatives = new Set([unknown, gap, first, min, max, last].filter(Boolean))
+        const selected = new Set([...representatives].slice(0, metricBudget))
+        result.push(...bucket.filter((point) => selected.has(point)))
+        continue
+      }
       const selected = metricBudget >= 4
         ? [[first, 'first'], [min, 'min_max'], [max, 'min_max'], [last, 'latest']] as const
         : metricBudget === 3

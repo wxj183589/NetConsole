@@ -11,6 +11,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
+from netconsole.services.ground_unattended.archive_path_checks import (
+    is_junction_or_unreadable as _is_junction,
+)
+from netconsole.services.ground_unattended.byte_digest import file_sha256 as _sha256_file
 from netconsole.core.interprocess_lock import interprocess_file_lock
 from netconsole.repositories.ground_unattended_repository import (
     GroundUnattendedRepository,
@@ -1057,14 +1061,6 @@ def _optional_int(value: object) -> int | None:
         return None
 
 
-def _is_junction(path: Path) -> bool:
-    checker = getattr(path, "is_junction", None)
-    try:
-        return bool(checker()) if callable(checker) else False
-    except OSError:
-        return True
-
-
 def _fsync_file(path: Path) -> None:
     with path.open("r+b") as handle:
         os.fsync(handle.fileno())
@@ -1104,14 +1100,6 @@ def _verify_file_identity(
             code,
             "Syslog 生命周期恢复文件的大小或 SHA-256 不匹配，已保留恢复证据",
         )
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 __all__ = [

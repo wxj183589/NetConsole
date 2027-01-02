@@ -11,6 +11,7 @@ import hashlib
 import json
 import sqlite3
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -20,6 +21,7 @@ from netconsole.core.ap_identity.normalizers import normalize_mac_key
 from netconsole.core.database import Database
 from netconsole.repositories.ap_identity_repository import ApIdentityRepository
 from netconsole.repositories.rail_infrastructure_repository import RailInfrastructureRepository
+from netconsole.utils.interface_normalize import normalize_interface_name
 
 RELATION_TYPE = "ap_physical"
 
@@ -91,13 +93,16 @@ class AutomaticApOrganizationService:
         device_uuid: str | None = None,
         complete_snapshot: bool = False,
         reason: str = "switch_lldp_refresh",
+        transaction: sqlite3.Connection | None = None,
+        complete_interfaces: set[str] | None = None,
     ) -> AutoApOrganizationResult:
         result = AutoApOrganizationResult(site_id=_text(site_id) or "current")
         if not self.database.exists():
             result.skipped = True
             result.reasons.append("database_missing")
             return result
-        with self.database.connect() as conn:
+        connection = self.database.connect() if transaction is None else nullcontext(transaction)
+        with connection as conn:
             if not self._schema_available(conn):
                 result.skipped = True
                 result.reasons.append("organization_schema_missing")
@@ -112,7 +117,8 @@ class AutomaticApOrganizationService:
             station_affiliations = RailInfrastructureRepository(
                 self.database
             ).station_device_affiliations()
-            conn.execute("BEGIN IMMEDIATE")
+            if transaction is None:
+                conn.execute("BEGIN IMMEDIATE")
             identities_by_mac: dict[str, list[dict[str, Any]]] = defaultdict(list)
             identities_by_uuid: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for row in identity_rows:
@@ -180,6 +186,14 @@ class AutomaticApOrganizationService:
                         if allowed_entities is None:
                             result.unmatched_rows += 1
                         continue
+                    # LLDP writers may use abbreviated or expanded spellings
+                    # for the same physical port.  Persist and compare only
+                    # the shared canonical interface identity.
+                    observation["local_interface"] = normalize_interface_name(
+                        observation.get("local_interface")
+                    )
+                    if not observation["local_interface"]:
+                        observation["identity_conflict"] = "LOCAL_INTERFACE_MISSING"
                     entity_id = _text(matched["entity_id"])
                     if allowed_entities is not None and entity_id not in allowed_entities:
                         continue
@@ -273,6 +287,10 @@ class AutomaticApOrganizationService:
                 for entity_id, (old_row, old_state) in existing.items():
                     if entity_id in observed_ids or _text(old_row.get("target_uid")) != _text(device_uuid):
                         continue
+                    if complete_interfaces is not None and (
+                        normalize_interface_name(old_state.get("interface_name")).casefold() not in complete_interfaces
+                    ):
+                        continue
                     if _text(old_state.get("status")) == "historical":
                         result.historical_relations += 1
                         continue
@@ -297,7 +315,8 @@ class AutomaticApOrganizationService:
                         result.site_id,
                         "lldp_complete_snapshot_missing",
                     )
-            conn.commit()
+            if transaction is None:
+                conn.commit()
         return result
 
     @staticmethod
@@ -363,6 +382,10 @@ class AutomaticApOrganizationService:
         site_id: str,
         changed_at: str,
     ) -> tuple[dict[str, Any], str, str]:
+        old_state = dict(old_state)
+        old_interface = normalize_interface_name(old_state.get("interface_name"))
+        if old_interface != _text(old_state.get("interface_name")):
+            old_state["interface_name"] = old_interface
         candidates: dict[tuple[str, str, str], dict[str, Any]] = {}
         conflicts = sorted(
             {
@@ -452,7 +475,7 @@ class AutomaticApOrganizationService:
             state["ownership_mode"] = "manual"
             if chosen is not None and (
                 _text(chosen.get("device_uuid")) != old_target
-                or _text(chosen.get("local_interface")) != _text(old_state.get("interface_name"))
+                or normalize_interface_name(chosen.get("local_interface")) != old_interface
             ):
                 state["status"] = "conflict"
                 state["conflict_reason"] = "MANUAL_RELATION_PROTECTED"
@@ -481,7 +504,11 @@ class AutomaticApOrganizationService:
         new_effective = {key: state.get(key) for key in old_effective}
         if old_effective == new_effective:
             return ""
-        if old_state.get("switch_device_uuid") != state.get("switch_device_uuid") or old_state.get("interface_name") != state.get("interface_name"):
+        if (
+            old_state.get("switch_device_uuid") != state.get("switch_device_uuid")
+            or normalize_interface_name(old_state.get("interface_name"))
+            != normalize_interface_name(state.get("interface_name"))
+        ):
             return "replace"
         return "update"
 

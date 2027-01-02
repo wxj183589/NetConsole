@@ -115,8 +115,7 @@ def test_trackside_export_contract_and_fill_matrix(tmp_path: Path) -> None:
             "ap_name": "AP-Normal",
             "ap_rx_power": "-8.00",
             "ap_optical_status": "normal",
-                "switch_interface_updated_at": "2026-08-06T01:02:03+08:00",
-                "ap_optical_collected_at": "2026-08-06T01:03:04+08:00",
+                "updated_at": "2026-08-06T01:03:04+08:00",
             "ap_side_has_data": True,
         },
         {
@@ -197,19 +196,17 @@ def test_trackside_export_contract_and_fill_matrix(tmp_path: Path) -> None:
     ] == ["gei-0/3/0/44"]
 
     main_headers = [cell.value for cell in main[1]]
-    main_interface_column = main_headers.index("接口名称") + 1
+    main_interface_column = main_headers.index("接口") + 1
     main_values = {
         field: main.cell(row=2, column=index + 1).value
         for index, (_key, field) in enumerate(TRACKSIDE_AP_BUSINESS_EXPORT_COLUMNS)
     }
     assert main_values["switch_rx_power"] == -8.0
-    assert main_values["switch_device_optical_status"] == "正常"
+    assert main_values["switch_optical_status"] == "正常"
     assert main_values["ap_rx_power"] == -8.0
-    assert main_values["ap_device_optical_status"] == "正常"
-    assert main_values["ap_business_optical_status"] == "正常"
-    assert main_values["switch_interface_updated_at"].year == 2026
-    assert main_values["ap_optical_collected_at"].minute == 3
-    assert main[2][main_headers.index("交换机采集时间") + 1].number_format == "yyyy-mm-dd hh:mm:ss"
+    assert main_values["ap_optical_status"] == "正常"
+    assert main_values["updated_at"].year == 2026
+    assert main[2][main_headers.index("业务更新时间")].number_format == "yyyy-mm-dd hh:mm:ss"
     fills = {
         main.cell(row=index, column=main_interface_column).value: main.cell(row=index, column=1).fill
         for index in range(2, main.max_row + 1)
@@ -629,12 +626,11 @@ def test_trackside_business_workbook_preserves_sheets_and_export_style(
 
     main = workbook["轨旁AP业务"]
     main_headers = [cell.value for cell in main[1]]
-    interface_column = main_headers.index("接口名称") + 1
+    interface_column = main_headers.index("接口") + 1
     assert main.cell(2, interface_column).value == "GE2/0/1"
-    switch_rx_column = main_headers.index("室内交换机收光(dBm)") + 1
-    assert main_headers[switch_rx_column - 1:switch_rx_column + 9] == [
-        "室内交换机收光(dBm)", "交换机模块状态", "AP_MAC", "AP名称",
-        "AP侧收光(dBm)", "AP设备模块状态", "AP业务光衰", "交换机采集时间", "AP采集时间",
+    assert main_headers == [
+        "站点", "车站交换机", "交换机厂商", "接口", "链路", "AP MAC", "AP名称",
+        "交换机侧收光光衰", "交换机侧光衰状态", "AP侧收光光衰", "AP侧光衰状态", "业务更新时间",
     ]
     assert "AP业务判定原因" not in main_headers
     assert "AP业务正常门槛" not in main_headers

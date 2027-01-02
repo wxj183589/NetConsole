@@ -292,12 +292,21 @@ export function updateDeviceClassification(payload: DeviceClassificationUpdateRe
   })
 }
 
-export function issueDeviceDeleteToken(deviceUuids: string[]): Promise<DeviceDeleteToken> {
-  return apiRequest<DeviceDeleteToken>('/api/device-management/devices/delete-confirmation', { method: 'POST', body: JSON.stringify({ device_uuids: deviceUuids }) })
+export function issueDeviceDeleteToken(deviceUuids: string[], requireOpticalHistoryRetention = false): Promise<DeviceDeleteToken> {
+  return apiRequest<DeviceDeleteToken>('/api/device-management/devices/delete-confirmation', {
+    method: 'POST',
+    body: JSON.stringify({ device_uuids: deviceUuids, ...(requireOpticalHistoryRetention ? { require_optical_history_retention: true } : {}) }),
+  })
 }
 
-export function deleteDevices(deviceUuids: string[], confirmationToken: string): Promise<DeviceDeleteResult> {
-  return apiRequest<DeviceDeleteResult>('/api/device-management/devices/batch-delete', { method: 'POST', body: JSON.stringify({ device_uuids: deviceUuids, confirmation_token: confirmationToken }) })
+export function deleteDevices(deviceUuids: string[], confirmationToken: string, requireOpticalHistoryRetention = false): Promise<DeviceDeleteResult> {
+  return apiRequest<DeviceDeleteResult>('/api/device-management/devices/batch-delete', {
+    method: 'POST',
+    body: JSON.stringify({
+      device_uuids: deviceUuids, confirmation_token: confirmationToken,
+      ...(requireOpticalHistoryRetention ? { require_optical_history_retention: true } : {}),
+    }),
+  })
 }
 
 export function startBatchRefreshDetails(deviceUuids: string[]): Promise<DeviceTaskBatch> {

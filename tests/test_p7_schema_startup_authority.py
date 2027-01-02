@@ -402,6 +402,13 @@ def test_invalid_active_site_offers_only_verified_registered_recovery(
     assert path.read_bytes() == before
     assert healthy_database.read_bytes() == healthy_bytes
 
+    if invalid_target == "corrupt":
+        with pytest.raises(sqlite3.DatabaseError) as ordinary:
+            backend_main.SiteManager(paths).set_current_site_reference("line-b", site_id="line-b")
+        assert ordinary.value.sqlite_errorcode == sqlite3.SQLITE_NOTADB
+        assert path.read_bytes() == before
+        assert rejected_database.read_bytes() == rejected_bytes
+
     monkeypatch.setenv("NETCONSOLE_ACTIVE_SITE_ID", "line-b")
     monkeypatch.setenv("NETCONSOLE_ACTIVE_SITE_MODE", "authorized_switch")
     assert backend_main._current_site_name(paths) == "line-b"
@@ -1060,3 +1067,26 @@ def test_ap_identity_automatic_safe_only_rejects_non_startup_reason(
 
     with pytest.raises(ValueError, match="backend_startup"):
         service.ensure_index("source_refresh", automatic_safe_only=True)
+
+
+def test_authorized_cold_reference_recovery_does_not_skip_a_busy_outgoing_database(tmp_path, monkeypatch):
+    root = tmp_path / "busy-outgoing"
+    _registry_many(root, [("line-a", None), ("line-b", None)])
+    outgoing = _database(root, "line-a")
+    _database(root, "line-b")
+    reference = root / "config" / "application.json"
+    reference.write_text(json.dumps({"active_site_id": "line-a", "current_site": "line-a"}), encoding="utf-8")
+    before = reference.read_bytes()
+    connect = Database.connect
+
+    def block_outgoing(self):
+        if self.path == outgoing:
+            error = sqlite3.OperationalError("database is locked")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise error
+        return connect(self)
+
+    monkeypatch.setattr(Database, "connect", block_outgoing)
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        backend_main.SiteManager(PathResolver(data_root=root)).recover_current_site_reference("line-b", site_id="line-b")
+    assert reference.read_bytes() == before

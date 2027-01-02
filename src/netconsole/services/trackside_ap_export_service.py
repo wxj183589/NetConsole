@@ -91,8 +91,8 @@ _TRACKSIDE_AP_BUSINESS_SUFFIX = ".xlsx"
 _TRACKSIDE_AP_BUSINESS_MARK = "_轨旁AP业务_"
 _MAX_TRACKSIDE_AP_BUSINESS_NAME_LENGTH = 180
 _SNAPSHOT_CACHE_LOCK = threading.RLock()
-_SNAPSHOT_CACHE: dict[str, TracksideApBusinessLoadResult] = {}
-_SNAPSHOT_INFLIGHT: dict[str, threading.Event] = {}
+_SNAPSHOT_CACHE: dict[tuple[str, str], TracksideApBusinessLoadResult] = {}
+_SNAPSHOT_INFLIGHT: dict[tuple[str, str], threading.Event] = {}
 _SNAPSHOT_CACHE_LIMIT = 64
 
 
@@ -212,13 +212,13 @@ def load_trackside_ap_business_snapshot(
             scope_context=context_payload,
         )
         business_revision = build_business_revision(site_name, source_revisions)
-        cache_key = _snapshot_cache_key(
+        scope_key = _snapshot_scope_key(
             repository,
             site_name,
             context_payload,
             identity_query_macs,
-            business_revision,
         )
+        cache_key = (scope_key, business_revision)
         builder = False
         with _SNAPSHOT_CACHE_LOCK:
             cached = _SNAPSHOT_CACHE.get(cache_key)
@@ -234,6 +234,7 @@ def load_trackside_ap_business_snapshot(
             if event is None:
                 event = threading.Event()
                 _SNAPSHOT_INFLIGHT[cache_key] = event
+                expected_slot = _retained_scope_key(scope_key)
                 builder = True
         if not builder:
             # Another request owns this site+revision build.  Once it
@@ -289,16 +290,11 @@ def load_trackside_ap_business_snapshot(
                         dict(snapshot.identity_query_entities)
                     ),
                 )
-                _cache_snapshot(
-                    _snapshot_cache_key(
-                        repository,
-                        site_name,
-                        context_payload,
-                        identity_query_macs,
-                        revision,
-                    ),
-                    stable_snapshot,
-                )
+                # A final-attempt result can remain useful to the requesting
+                # caller even when telemetry advanced during the read. Do not
+                # publish that mixed read as a reusable result for a new revision.
+                if source_revisions == confirmed_revisions:
+                    _cache_snapshot((scope_key, revision), stable_snapshot, expected_slot)
                 app_logger.log_info(
                     "TRACKSIDE_AP_SNAPSHOT_BUILT",
                     (
@@ -323,12 +319,11 @@ def load_trackside_ap_business_snapshot(
     )
 
 
-def _snapshot_cache_key(
+def _snapshot_scope_key(
     repository: DeviceRepository,
     site_name: str,
     context_payload: Mapping[str, object],
     identity_query_macs: Sequence[object],
-    business_revision: str,
 ) -> str:
     database_path = str(repository.database.path.resolve())
     query = [str(value or "").strip() for value in identity_query_macs]
@@ -338,13 +333,31 @@ def _snapshot_cache_key(
             "site_id": str(site_name or ""),
             "scope": dict(context_payload),
             "identity_query_macs": query,
-            "business_revision": str(business_revision or ""),
         }
     )
 
 
-def _cache_snapshot(key: str, snapshot: TracksideApBusinessLoadResult) -> None:
+def _retained_scope_key(scope_key: str) -> tuple[str, str] | None:
+    # Caller holds _SNAPSHOT_CACHE_LOCK; bounded by the process-wide cap.
+    return next((old for old in _SNAPSHOT_CACHE if old[0] == scope_key), None)
+
+
+def _cache_snapshot(
+    key: tuple[str, str],
+    snapshot: TracksideApBusinessLoadResult,
+    expected_slot: tuple[str, str] | None,
+) -> None:
     with _SNAPSHOT_CACHE_LOCK:
+        # Exact revision still governs every hit and in-flight build. Historical
+        # snapshots for this same DB/site/scope/MAC query only occupy memory.
+        superseded = _retained_scope_key(key[0])
+        if superseded not in (None, key, expected_slot):
+            # A concurrent publisher populated this scope after admission. Its
+            # opaque revision has no ordering: leave the slot alone; a fresh
+            # lookup will miss (never return wrong bytes) if it needs another.
+            return
+        if superseded is not None:
+            del _SNAPSHOT_CACHE[superseded]
         _SNAPSHOT_CACHE[key] = snapshot
         while len(_SNAPSHOT_CACHE) > _SNAPSHOT_CACHE_LIMIT:
             _SNAPSHOT_CACHE.pop(next(iter(_SNAPSHOT_CACHE)))
@@ -430,8 +443,9 @@ def _load_trackside_ap_business_snapshot_once(
         source_statuses["lldp"] = "failed"
         source_failure("lldp", "车站交换机 LLDP", "SWITCH_LLDP_UNAVAILABLE", exc)
     try:
+        site_inventory = repository.list()
         all_devices = filter_current_debug_devices(
-            repository.list(),
+            site_inventory,
             include_device_ids=configured_maintenance_device_ids(context),
         )
         devices = filter_station_switch_devices(
@@ -443,6 +457,7 @@ def _load_trackside_ap_business_snapshot_once(
             include_device_ids=configured_maintenance_device_ids(context),
         )
     except Exception as exc:
+        site_inventory = []
         all_devices = []
         devices = []
         source_statuses["switch_devices"] = "failed"
@@ -677,6 +692,7 @@ def _load_trackside_ap_business_snapshot_once(
             latest_switch_collection_attempts=latest_switch_collection_attempts,
             runtime_snapshot=runtime_snapshot,
             threshold_dbm=threshold_dbm,
+            switch_identity_inventory=site_inventory,
             switch_optical_history_rows=[
                 row
                 for rows_for_device in switch_optical_history_by_device.values()
@@ -1085,8 +1101,12 @@ def _build_trackside_ap_business_export_snapshot_once(
         business_rows,
         planned_ap_total=planned_ap_total,
     )
-    optical_problem_counts = count_current_optical_abnormal_by_site(snapshot.rows)
-    overview_rows = scope.overview_export_rows(optical_problem_counts)
+    optical_problem_counts = count_current_optical_abnormal_by_site(
+        snapshot.rows, station_names_by_id=scope.station_statistics_names_by_id,
+    )
+    overview_rows = scope.overview_export_rows(
+        optical_problem_counts, optical_counts_use_station_ids=True,
+    )
     if station_set:
         overview_rows = [row for row in overview_rows if str(row.get("site") or "") in station_set]
         planned = sum(int(row.get("total") or 0) for row in overview_rows)
@@ -1099,9 +1119,10 @@ def _build_trackside_ap_business_export_snapshot_once(
         selected_remark = f"仅统计已选择的 {len(station_set)} 个车站"
         if selected_count_anomaly:
             selected_remark += "；选定范围存在数量异常，请查看分站状态。"
+        selected_planning_missing = scope.export_planning_missing(station_set)
         overview_rows.append({
-            "site": "合计", "total": planned, "online": online,
-            "offline": max(planned - online, 0),
+            "site": "合计", "total": None if selected_planning_missing else planned, "online": online,
+            "offline": None if selected_planning_missing else max(planned - online, 0),
             "online_rate": f"{online / planned:.1%}" if planned and not selected_count_anomaly else "—",
             "optical_problem_count": optical,
             "remark": selected_remark,
@@ -1290,6 +1311,19 @@ def _export_persisted_optical_treatments(
         side: str,
     ) -> object | None:
         if side == "AP":
+            source_mac = normalize_mac_key(source.get("ap_mac"))
+            if (
+                # Enrichment was bound by exact AP UUID; require the physical MAC
+                # too before suppressing the ledger's normal compatibility fallbacks.
+                source_mac
+                and source_mac == normalize_mac_key(enrichment.get("ap_mac"))
+                and enrichment.get("identity_match_status") != "ambiguous"
+                and (
+                    enrichment.get("ap_optical_data_freshness") == "stale"
+                    or enrichment.get("ap_optical_collection_status") in {"failed", "timeout", "error"}
+                )
+            ):
+                return None
             candidates = (
                 (enrichment.get("ap_rx_power"), enrichment.get("ap_optical_status")),
                 (enrichment.get("current_ap_rx_dbm"), enrichment.get("current_ap_status")),

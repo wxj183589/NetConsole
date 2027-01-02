@@ -1,0 +1,286 @@
+{
+  "a-64": {
+    "seed_rows": 120000,
+    "batch_rows": 64,
+    "final_rows": 121600,
+    "measured_rounds_per_arm": 24,
+    "warmup_rounds": 1,
+    "paired_full_responses": 125,
+    "fresh_batch_checks": 50,
+    "writer_cache_kib": 512,
+    "writer_journal": "DELETE",
+    "writer_synchronous": "FULL",
+    "workload_windows_seconds": [
+      3600,
+      3600,
+      3600,
+      36000
+    ],
+    "python": "3.13.5",
+    "sqlite": "3.46.1",
+    "machine": "x86_64",
+    "baseline": {
+      "database_bytes": 18968576,
+      "latency": {
+        "write": {
+          "p50_ms": 0.219,
+          "p95_ms": 0.341
+        },
+        "one_mr_1h": {
+          "p50_ms": 1.515,
+          "p95_ms": 1.792
+        },
+        "one_mr_10h": {
+          "p50_ms": 12.985,
+          "p95_ms": 15.229
+        },
+        "all_mr": {
+          "p50_ms": 8.244,
+          "p95_ms": 8.631
+        },
+        "cycle": {
+          "p50_ms": 24.451,
+          "p95_ms": 26.75
+        }
+      }
+    },
+    "candidate": {
+      "database_bytes": 24494080,
+      "latency": {
+        "write": {
+          "p50_ms": 0.405,
+          "p95_ms": 0.748
+        },
+        "one_mr_1h": {
+          "p50_ms": 0.509,
+          "p95_ms": 0.686
+        },
+        "one_mr_10h": {
+          "p50_ms": 2.157,
+          "p95_ms": 2.452
+        },
+        "all_mr": {
+          "p50_ms": 8.289,
+          "p95_ms": 9.296
+        },
+        "cycle": {
+          "p50_ms": 11.829,
+          "p95_ms": 15.379
+        }
+      }
+    }
+  },
+  "b-64": {
+    "seed_rows": 120000,
+    "batch_rows": 64,
+    "final_rows": 121600,
+    "measured_rounds_per_arm": 24,
+    "warmup_rounds": 1,
+    "paired_full_responses": 125,
+    "fresh_batch_checks": 50,
+    "writer_cache_kib": 512,
+    "writer_journal": "DELETE",
+    "writer_synchronous": "FULL",
+    "workload_windows_seconds": [
+      3600,
+      3600,
+      3600,
+      36000
+    ],
+    "python": "3.13.5",
+    "sqlite": "3.46.1",
+    "machine": "x86_64",
+    "baseline": {
+      "database_bytes": 18968576,
+      "latency": {
+        "write": {
+          "p50_ms": 0.241,
+          "p95_ms": 0.392
+        },
+        "one_mr_1h": {
+          "p50_ms": 1.824,
+          "p95_ms": 2.947
+        },
+        "one_mr_10h": {
+          "p50_ms": 15.666,
+          "p95_ms": 20.203
+        },
+        "all_mr": {
+          "p50_ms": 9.269,
+          "p95_ms": 11.272
+        },
+        "cycle": {
+          "p50_ms": 29.455,
+          "p95_ms": 36.203
+        }
+      }
+    },
+    "candidate": {
+      "database_bytes": 24494080,
+      "latency": {
+        "write": {
+          "p50_ms": 0.42,
+          "p95_ms": 0.741
+        },
+        "one_mr_1h": {
+          "p50_ms": 0.492,
+          "p95_ms": 0.836
+        },
+        "one_mr_10h": {
+          "p50_ms": 2.414,
+          "p95_ms": 3.268
+        },
+        "all_mr": {
+          "p50_ms": 9.513,
+          "p95_ms": 15.315
+        },
+        "cycle": {
+          "p50_ms": 13.648,
+          "p95_ms": 30.654
+        }
+      }
+    }
+  },
+  "a-256": {
+    "seed_rows": 120000,
+    "batch_rows": 256,
+    "final_rows": 126400,
+    "measured_rounds_per_arm": 24,
+    "warmup_rounds": 1,
+    "paired_full_responses": 125,
+    "fresh_batch_checks": 50,
+    "writer_cache_kib": 512,
+    "writer_journal": "DELETE",
+    "writer_synchronous": "FULL",
+    "workload_windows_seconds": [
+      3600,
+      3600,
+      3600,
+      36000
+    ],
+    "python": "3.13.5",
+    "sqlite": "3.46.1",
+    "machine": "x86_64",
+    "baseline": {
+      "database_bytes": 19906560,
+      "latency": {
+        "write": {
+          "p50_ms": 0.494,
+          "p95_ms": 0.569
+        },
+        "one_mr_1h": {
+          "p50_ms": 1.748,
+          "p95_ms": 2.171
+        },
+        "one_mr_10h": {
+          "p50_ms": 14.614,
+          "p95_ms": 15.799
+        },
+        "all_mr": {
+          "p50_ms": 8.595,
+          "p95_ms": 9.058
+        },
+        "cycle": {
+          "p50_ms": 27.38,
+          "p95_ms": 29.738
+        }
+      }
+    },
+    "candidate": {
+      "database_bytes": 25444352,
+      "latency": {
+        "write": {
+          "p50_ms": 1.14,
+          "p95_ms": 1.877
+        },
+        "one_mr_1h": {
+          "p50_ms": 0.51,
+          "p95_ms": 0.68
+        },
+        "one_mr_10h": {
+          "p50_ms": 2.11,
+          "p95_ms": 2.616
+        },
+        "all_mr": {
+          "p50_ms": 8.592,
+          "p95_ms": 9.327
+        },
+        "cycle": {
+          "p50_ms": 12.963,
+          "p95_ms": 14.42
+        }
+      }
+    }
+  },
+  "b-256": {
+    "seed_rows": 120000,
+    "batch_rows": 256,
+    "final_rows": 126400,
+    "measured_rounds_per_arm": 24,
+    "warmup_rounds": 1,
+    "paired_full_responses": 125,
+    "fresh_batch_checks": 50,
+    "writer_cache_kib": 512,
+    "writer_journal": "DELETE",
+    "writer_synchronous": "FULL",
+    "workload_windows_seconds": [
+      3600,
+      3600,
+      3600,
+      36000
+    ],
+    "python": "3.13.5",
+    "sqlite": "3.46.1",
+    "machine": "x86_64",
+    "baseline": {
+      "database_bytes": 19906560,
+      "latency": {
+        "write": {
+          "p50_ms": 0.482,
+          "p95_ms": 0.591
+        },
+        "one_mr_1h": {
+          "p50_ms": 1.547,
+          "p95_ms": 1.858
+        },
+        "one_mr_10h": {
+          "p50_ms": 12.459,
+          "p95_ms": 14.219
+        },
+        "all_mr": {
+          "p50_ms": 8.145,
+          "p95_ms": 8.873
+        },
+        "cycle": {
+          "p50_ms": 24.247,
+          "p95_ms": 26.784
+        }
+      }
+    },
+    "candidate": {
+      "database_bytes": 25444352,
+      "latency": {
+        "write": {
+          "p50_ms": 1.13,
+          "p95_ms": 2.415
+        },
+        "one_mr_1h": {
+          "p50_ms": 0.483,
+          "p95_ms": 0.618
+        },
+        "one_mr_10h": {
+          "p50_ms": 2.072,
+          "p95_ms": 2.67
+        },
+        "all_mr": {
+          "p50_ms": 8.298,
+          "p95_ms": 13.083
+        },
+        "cycle": {
+          "p50_ms": 12.487,
+          "p95_ms": 18.407
+        }
+      }
+    }
+  }
+}

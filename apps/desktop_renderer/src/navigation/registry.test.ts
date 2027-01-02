@@ -3,11 +3,13 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  findNavigation,
   flattenNavigation,
   navigationRegistry,
   normalizeNavigationItem,
   NAVIGATION_SCHEMA_VERSION,
   visibleNavigation,
+  visibleV2ProductNavigation,
   type NavigationItem,
 } from './registry'
 
@@ -70,7 +72,13 @@ describe('Web navigation registry', () => {
 
     expect(history?.internal_only).toBe(true)
     expect(history?.parity_state).toBe('UI_ONLY')
-    expect(visibleNavigation(() => true).some((item) => item.navigation_id === 'rail.history-v2')).toBe(false)
+    expect(flattenNavigation(visibleNavigation(() => true)).some((item) => item.navigation_id === 'rail.history-v2')).toBe(false)
+    const nativeAc = flattenNavigation(visibleNavigation(() => true, undefined, true))
+      .find((item) => item.navigation_id === 'ac.controllers')
+    expect(nativeAc).toMatchObject({ route_name: 'ac-controllers', route_path: '/ac-management', parity_state: 'READ_ONLY' })
+    const nativeHistory = flattenNavigation(visibleNavigation(() => true, undefined, true))
+      .find((item) => item.navigation_id === 'rail.history-v2')
+    expect(nativeHistory).toMatchObject({ title: '无线通信历史', internal_only: false, parity_state: 'READ_ONLY' })
     expect([
       'rail.infrastructure',
       'rail.trackside-ap-business',
@@ -123,6 +131,21 @@ describe('Web navigation registry', () => {
     expect(entry).toMatchObject({ route_path: '/console', feature_id: 'module.console' })
     expect(visibleNavigation((id) => id !== 'module.console').some((item) => item.navigation_id === entry?.navigation_id)).toBe(false)
     expect(visibleNavigation(() => true).some((item) => item.navigation_id === entry?.navigation_id)).toBe(true)
+  })
+
+  it('keeps only the delivered V2 product workspaces in the product navigation', () => {
+    const previous = window.netconsoleDesktop
+    Object.defineProperty(window, 'netconsoleDesktop', { configurable: true, value: {} })
+    expect(flattenNavigation(visibleV2ProductNavigation()).map(item => item.navigation_id)).toEqual([
+      'device-records', 'devices', 'device-archives', 'device-console', 'ac', 'ac.controllers', 'rail', 'rail.infrastructure',
+      'rail.trackside-ap-business', 'rail.base-data', 'rail.ap-design', 'rail.ground-unattended', 'rail.ground-unattended-replay', 'rail.mesh-analysis', 'rail.online-mr', 'rail.online-mr-analysis', 'rail.history-v2',
+      'device-tasks', 'files.config-collection', 'tasks', 'files', 'files.manager', 'network-services', 'tools.connectivity', 'tools.traffic', 'tools.wireless-scan', 'maintenance', 'logs', 'runtime-self-check', 'site-storage', 'settings',
+    ])
+    expect(flattenNavigation(visibleV2ProductNavigation()).find(item => item.navigation_id === 'rail.mesh-analysis'))
+      .toMatchObject({ route_name: 'v2-mr-log-preview', route_path: '/rail-transit/mr-log-preview' })
+    expect(findNavigation('rail.mesh-analysis')).toMatchObject({ route_name: 'mesh-analysis' })
+    if (previous === undefined) Reflect.deleteProperty(window, 'netconsoleDesktop')
+    else Object.defineProperty(window, 'netconsoleDesktop', { configurable: true, value: previous })
   })
 
   it('hides a group when none of its children are visible', () => {

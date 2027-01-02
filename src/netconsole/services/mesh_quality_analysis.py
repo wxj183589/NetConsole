@@ -8,7 +8,7 @@ from pathlib import Path
 from statistics import mean, median
 from typing import Callable
 
-from netconsole.models.mesh_log_models import LINK_STATE_ACTIVE, LINK_STATE_STANDBY, format_mac_h3c, normalize_link_state
+from netconsole.models.mesh_log_models import LINK_STATE_ACTIVE, LINK_STATE_STANDBY, format_mac_h3c, mesh_metric_mapping, normalize_link_state
 from netconsole.services.mesh_rssi_stats import calc_numeric_stats
 
 
@@ -375,7 +375,7 @@ def build_quality_report(
 def normalize_samples(rows: list[dict[str, object]]) -> list[dict[str, object]]:
     result = []
     for row in rows:
-        metrics = _json_dict(row.get("metrics_json"))
+        metrics = mesh_metric_mapping(row.get("metrics_json"))
         item = dict(row)
         item["peer_mac"] = _peer(row)
         item["peer_mac_display"] = format_mac_h3c(item["peer_mac"]) if item["peer_mac"] else str(row.get("peer_mac_raw") or "")
@@ -597,6 +597,7 @@ def analyze_switch_events(segments: list[dict[str, object]], samples: list[dict[
                 {
                     "sequence": len(events) + 1,
                     "radio": radio,
+                    "source_file_id": current.get("source_file_id"),
                     "switch_time": current.get("start_time"),
                     "from_peer": previous.get("active_peer_mac"),
                     "from_peer_ap_name": previous.get("peer_ap_name") or "",
@@ -892,9 +893,18 @@ def collect_raw_evidence(rows: list[dict[str, object]], switches: list[dict[str,
             )
 
     for event in switches:
+        source_id = event.get("source_file_id")
+        # A legacy switch without a bound source is still a switch, but the
+        # overlapping radio/time window cannot prove ownership of raw lines.
+        if type(source_id) is not int or source_id <= 0:
+            continue
         radio = event.get("radio")
         switch_time = event.get("switch_time")
-        add("切换事件分析", event.get("sequence"), event.get("switch_type"), str(event.get("evidence_id") or ""), _rows_around(time_index, radio, switch_time, 5))
+        own_rows = [
+            row for row in _rows_around(time_index, radio, switch_time, 5)
+            if row.get("source_file_id") == source_id
+        ]
+        add("切换事件分析", event.get("sequence"), event.get("switch_type"), str(event.get("evidence_id") or ""), own_rows)
     for event in anomalies:
         radio = event.get("radio")
         add("异常事件分析", event.get("event_sequence"), event.get("event_type"), str(event.get("evidence_id") or ""), _rows_between_time(time_index, radio, event.get("event_time_start"), event.get("event_time_end")))
@@ -1482,18 +1492,6 @@ def _sample_time_bucket(value: object) -> str:
     if parsed is None:
         return str(value or "")
     return parsed.replace(microsecond=0).isoformat(sep=" ")
-
-
-def _json_dict(value: object) -> dict[str, object]:
-    if isinstance(value, dict):
-        return value
-    if not value:
-        return {}
-    try:
-        parsed = json.loads(str(value))
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
 
 
 def _num(*values: object) -> float | None:

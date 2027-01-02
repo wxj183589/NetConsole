@@ -97,7 +97,7 @@ def build_trackside_ap_runtime_snapshot(
         warnings.append("光衰快照早于 FIT-AP 运行快照")
     else:
         status = "consistent"
-    age = _age_seconds(now or datetime.now(timezone.utc), fit_time)
+    age = fit_ap_snapshot_age_seconds(now or datetime.now(timezone.utc), fit_time)
     return TracksideApRuntimeSnapshot(
         fit_ap_collected_at=fit_time,
         fit_ap_generation=fit_generation,
@@ -265,7 +265,8 @@ def _before(left: str, right: str) -> bool:
     return bool(left and right and left < right)
 
 
-def _age_seconds(now: datetime, value: str) -> int | None:
+def fit_ap_snapshot_age_seconds(now: datetime, value: str) -> int | None:
+    """Elapsed age from an already selected source, not a health threshold."""
     if not value:
         return None
     try:

@@ -33,10 +33,7 @@ describe('archive ground history adapter', () => {
     expect(result.source_mode).toBe('archive-read-only')
     expect(mockedApiRequest).toHaveBeenCalledTimes(1)
     const path = mockedApiRequest.mock.calls[0]![0]
-    expect(path).toContain('/api/rail-transit/ground-unattended/history-v2/archive?')
-    expect(path).toContain('metric=ping_rtt')
-    expect(path).toContain('metric=quick_ping_rtt')
-    expect(path).not.toContain('metric=heartbeat_rtt')
+    expect(path).toBe('/api/rail-transit/ground-unattended/history-v2/archive?mr_id=MR-01&start_time=2026-12-10T00%3A00%3A00.000Z&end_time=2026-12-10T01%3A00%3A00.000Z&resolution=1m&limit=4000&metric=ping_rtt&metric=quick_ping_rtt')
   })
 
   it('segments a 24-hour query with inclusive deduplicated boundaries and ordered output', async () => {
@@ -92,7 +89,28 @@ describe('archive ground history adapter', () => {
       [...result.points].map((point) => point.timestamp).sort(),
     )
     expect(result.query).toEqual(query)
+    expect(result.next_cursor).toBeNull()
     expect(result.truncated).toBe(false)
+  })
+
+  it('preserves truncation but never exposes an unsupported archive cursor', async () => {
+    const query = {
+      ...defaultHistoryV2Query('ground'),
+      metric: ['ping_rtt'],
+      start_time: '2026-12-01T00:00:00.000Z',
+      end_time: '2026-12-01T01:00:00.000Z',
+    }
+    mockedApiRequest.mockResolvedValue({
+      domain: 'ground', query, points: [], events: [],
+      full_start_time: query.start_time, full_end_time: query.end_time,
+      next_cursor: 'not-supported-by-ground-archive', truncated: true,
+      cache: 'miss', source_mode: 'archive-read-only',
+    })
+
+    const result = await new ArchiveGroundDataAdapter().query(query)
+
+    expect(result.truncated).toBe(true)
+    expect(result.next_cursor).toBeNull()
   })
 
   it.each([

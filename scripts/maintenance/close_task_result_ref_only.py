@@ -77,9 +77,13 @@ def _open(path: Path, *, immutable: bool) -> sqlite3.Connection:
         connection = sqlite3.connect(uri, uri=True, timeout=30.0)
     else:
         connection = sqlite3.connect(path, timeout=60.0)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys=ON")
-    connection.execute("PRAGMA busy_timeout=60000")
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA busy_timeout=60000")
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 
@@ -651,7 +655,7 @@ def _restore_database(
 def _checkpoint_wal(path: Path) -> None:
     """Flush a maintenance connection's WAL before the immutable post-check."""
 
-    with sqlite3.connect(path, timeout=60.0) as connection:
+    with closing(sqlite3.connect(path, timeout=60.0)) as connection, connection:
         connection.execute("PRAGMA busy_timeout=60000")
         result = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
         if result is not None and int(result[0] or 0) != 0:

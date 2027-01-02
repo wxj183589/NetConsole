@@ -234,7 +234,7 @@ export interface AcApDetail {
     connected_at: string
     updated_at: string
   }
-  recent_change_counts?: Partial<Record<'radio' | 'lldp' | 'optical', number>>
+  recent_change_counts?: Partial<Record<'radio' | 'lldp' | 'optical' | 'connection', number>>
 }
 
 export interface AcApHistoryPage {

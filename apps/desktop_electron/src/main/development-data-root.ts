@@ -26,18 +26,50 @@ const configuredProjectRoot = process.env.NETCONSOLE_PROJECT_ROOT?.trim()
 const projectRoot = configuredProjectRoot
   ? resolve(configuredProjectRoot)
   : resolve(process.cwd(), '..', '..')
-const repositoryParent = resolve(projectRoot, '..')
-const workspaceRoot = basename(repositoryParent).toLowerCase() === 'worktrees'
-  && basename(resolve(repositoryParent, '..')).toLowerCase() === 'netconsole-workspace'
-  && existsSync(resolve(repositoryParent, '..', 'NetConsole', '.git'))
-  ? resolve(repositoryParent, '..')
-  : repositoryParent
-export const WINDOWS_TEST_DATA_ROOT = resolve(workspaceRoot, 'test-data', 'NetConsole')
+export function resolveDesktopTestDataRoot(repositoryRoot: string): string {
+  const repositoryParent = resolve(repositoryRoot, '..')
+  const worktreesParent = ['development', 'verification', 'build'].includes(basename(repositoryParent).toLowerCase())
+    ? resolve(repositoryParent, '..')
+    : repositoryParent
+  const workspaceRoot = basename(worktreesParent).toLowerCase() === 'worktrees'
+    && basename(resolve(worktreesParent, '..')).toLowerCase() === 'netconsole-workspace'
+    && existsSync(resolve(worktreesParent, '..', 'NetConsole', '.git'))
+    ? resolve(worktreesParent, '..')
+    : repositoryParent
+  return resolve(workspaceRoot, 'test-data', 'NetConsole')
+}
+export const WINDOWS_TEST_DATA_ROOT = resolveDesktopTestDataRoot(projectRoot)
 const FORBIDDEN_PERSISTENT_ROOTS = [
   'D:\\NetConsoleData',
   'D:\\NetConsoleData-dev',
   'G:\\NetConsoleData',
 ]
+
+const V2_PERSISTENT_ROOT_MARKER = '.netconsole-v2-persistent'
+const V2_DESKTOP_NOT_READY = 'V2_PERSISTENT_RUNTIME_NOT_WIRED'
+
+function rejectLegacyDesktopOnV2Root(root: string): void {
+  try {
+    const canonical = safeRealPath(root)
+    for (const candidate of [root, canonical]) {
+      for (let current = candidate; ; current = dirname(current)) {
+        if (basename(current).toLowerCase() === 'netconsoledata-dev-v2') {
+          throw new Error(V2_DESKTOP_NOT_READY)
+        }
+        try {
+          lstatSync(resolve(current, V2_PERSISTENT_ROOT_MARKER))
+          throw new Error(V2_DESKTOP_NOT_READY)
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code
+          if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+        }
+        if (dirname(current) === current) break
+      }
+    }
+  } catch {
+    throw new Error(V2_DESKTOP_NOT_READY)
+  }
+}
 
 export function resolveDesktopStorageContext(
   environment: NodeJS.ProcessEnv = process.env,
@@ -47,6 +79,8 @@ export function resolveDesktopStorageContext(
 ): DesktopStorageContext {
   const requestedMode = environment.NETCONSOLE_STORAGE_MODE?.trim() || 'persistent'
   const configuredRoot = environment.NETCONSOLE_DATA_ROOT?.trim()
+  if (environment.NETCONSOLE_V2_PERSISTENT?.trim()) throw new Error(V2_DESKTOP_NOT_READY)
+  if (configuredRoot && isAbsolute(configuredRoot)) rejectLegacyDesktopOnV2Root(resolve(configuredRoot))
   if (requestedMode === 'persistent') {
     if (environment.NETCONSOLE_DEV_TEMP_DATA_ROOT === '1' || environment.NETCONSOLE_DEV_TEMP_USER_DATA_ROOT) {
       throw new Error('Persistent desktop runtime must not use temporary storage markers')
@@ -70,6 +104,7 @@ export function resolveDesktopStorageContext(
     requestedMode !== 'isolated_test'
     || environment.NETCONSOLE_DEV_TEMP_DATA_ROOT !== '1'
     || environment.NETCONSOLE_RUNTIME_MODE !== 'test'
+    || Boolean(environment.NETCONSOLE_V2_TEST_HOME)
   ) {
     throw new Error('Desktop storage mode is invalid')
   }
@@ -220,5 +255,6 @@ function isPathWithinOrEqual(candidate: string, parent: string): boolean {
 }
 
 function isForbiddenPersistentRoot(value: string): boolean {
+  if (value.toLowerCase().split(sep).some((part) => part === 'netconsoledata-dev' || part === 'netconsoledata-dev-v2')) return true
   return FORBIDDEN_PERSISTENT_ROOTS.some((root) => isPathWithinOrEqual(value, root))
 }

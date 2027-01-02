@@ -10,6 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterable
 
+from netconsole.core.ap_identity.normalizers import normalize_mac as canonical_normalize_mac
 from netconsole.models.mesh_log_models import (
     LINK_STATE_ACTIVE,
     LINK_STATE_STANDBY,
@@ -19,7 +20,6 @@ from netconsole.models.mesh_log_models import (
     ParseIssue,
     summarize_parse_issues,
 )
-from netconsole.services.ap_identity.normalizers import normalize_mac as canonical_normalize_mac
 from netconsole.utils.text_encoding import decode_bytes_with_fallback
 
 
@@ -481,13 +481,18 @@ def compute_signal_dbm(metrics: dict[str, int | None]) -> tuple[int | None, int 
     return calculate_signal(metrics)
 
 
+class MeshLinkTableLimit(ValueError):
+    pass
+
+
 def parse_mesh_link_table(
-    text: str,
+    text: str | Iterable[str],
     *,
     source_label: str = "online",
     source_file: str = "",
     sample_time: datetime | None = None,
     radio: int | None = None,
+    max_entries: int | None = None,
 ) -> tuple[list[MeshLogRecord], list[ParseIssue]]:
     parser = MeshLogParser()
     records: list[MeshLogRecord] = []
@@ -496,7 +501,10 @@ def parse_mesh_link_table(
     current_sample_time = sample_time
     current_tag: str | None = None
     path = Path(source_file or "<online>")
-    for line_number, line in enumerate(text.splitlines(), start=1):
+    lines = text.splitlines() if isinstance(text, str) else text
+    for line_number, line in enumerate(lines, start=1):
+        if max_entries is not None and len(records) + len(issues) > max_entries:
+            raise MeshLinkTableLimit("MESH analysis exceeds the supported record and issue limit")
         raw_line = line.rstrip("\r\n")
         stripped = raw_line.strip()
         if not stripped:
@@ -508,7 +516,8 @@ def parse_mesh_link_table(
                 current_sample_time = _parse_sample_time(ts_match.group("date"), ts_match.group("time"))
                 current_tag = ts_match.group("tag")
             except ValueError:
-                issues.append(ParseIssue(str(path), line_number, "鏃堕棿鏍煎紡寮傚父", "閲囨牱鏃堕棿鏍煎紡寮傚父", raw_line))
+                current_radio = current_sample_time = current_tag = None
+                issues.append(ParseIssue(str(path), line_number, "时间格式异常", "采样时间格式异常", raw_line))
             continue
         if not stripped.startswith("["):
             continue
@@ -527,6 +536,8 @@ def parse_mesh_link_table(
         issues.extend(row_issues)
         if parsed is not None:
             records.append(parsed)
+    if max_entries is not None and len(records) + len(issues) > max_entries:
+        raise MeshLinkTableLimit("MESH analysis exceeds the supported record and issue limit")
     records, snapshot_issues, _discarded, discarded_issue_lines = filter_invalid_link_count_snapshots(records)
     issues = [
         issue

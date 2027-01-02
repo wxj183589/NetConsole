@@ -81,6 +81,23 @@ def test_all_durable_sources_identity_and_raw_integrity(indexed):
     assert service.query(event_type="RADIO_DOWN")["total"] == 2
 
 
+def test_history_projection_exposes_dual_time_and_raw_reference(indexed):
+    _, service = indexed
+    with sqlite3.connect(service.db_path) as conn:
+        conn.execute(
+            "UPDATE ground_unattended_events SET details_json=? WHERE site_id=? AND id=1",
+            (json.dumps({"mr_role": "CT", "device_time": "2026-11-07T09:59:59+08:00", "received_at": "2026-11-07T10:00:01+08:00", "raw_file_id": "raw-1", "raw_line_number": 7}), "demo"),
+        )
+        conn.commit()
+    item = service.query(data_type="timeline", page_size=10)["items"][0]
+    assert item["event_at"] == STAMP
+    assert item["device_time"] == "2026-11-07T09:59:59+08:00"
+    assert item["received_at"] == "2026-11-07T10:00:01+08:00"
+    assert item["time_semantic"] == "receive_time"
+    assert item["raw_ref"] == "raw-1#line=7"
+    assert item["details"]["details"]["raw_file_id"] == "raw-1"
+
+
 def test_mixed_history_timeline_page_uses_global_timestamp_index(indexed):
     path, service = indexed
     with sqlite3.connect(path) as conn:
@@ -100,6 +117,29 @@ def test_mixed_history_timeline_page_uses_global_timestamp_index(indexed):
         page_size=1, include_total=False, cursor=first["next_cursor"],
     )
     assert first["items"][0]["record_id"] != second["items"][0]["record_id"]
+
+
+def test_legacy_history_orderings_use_matching_expression_indexes(indexed):
+    path, _ = indexed
+    with sqlite3.connect(path) as conn:
+        event_plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT id FROM ground_unattended_events "
+            "WHERE site_id=? AND run_id=? "
+            "ORDER BY julianday(ts) DESC, id DESC LIMIT 3",
+            ("demo", "run-1"),
+        ).fetchall()
+        run_plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT run_id FROM ground_unattended_quick_ping_runs "
+            "WHERE site_id=? "
+            "ORDER BY julianday(started_at) DESC, run_id DESC LIMIT 3",
+            ("demo",),
+        ).fetchall()
+
+    event_details = [str(row[3]) for row in event_plan]
+    run_details = [str(row[3]) for row in run_plan]
+    assert any("idx_ground_history_events_run_time_desc" in detail for detail in event_details)
+    assert any("idx_ground_history_quick_ping_runs_legacy_time_desc" in detail for detail in run_details)
+    assert not any("TEMP B-TREE" in detail for detail in (*event_details, *run_details))
 
 
 def test_cursor_pages_can_skip_exact_total(indexed):
@@ -140,6 +180,21 @@ def test_cursor_page_bounds_each_source_before_merging(indexed):
     assert not any("COUNT(*) AS item_count" in sql for sql in statements)
     assert page["has_more"]
 
+    def index_reads():
+        return sum("sqlite_master WHERE type='index'" in sql for sql in statements)
+
+    assert index_reads() == 0  # Run-filtered pagination cannot use the global history index path.
+    statements.clear()
+    offset = service.query(page=2, page_size=2, include_total=False)
+    assert index_reads() == 0
+    statements.clear()
+    first = service.query(page_size=2, include_total=False)
+    assert index_reads() == 1
+    statements.clear()
+    second = service.query(page_size=2, cursor=first["next_cursor"], include_total=False)
+    assert index_reads() == 1
+    assert second["items"] == offset["items"]
+
 
 def test_pagination_timezone_and_export_consistent_snapshot(indexed):
     path, service = indexed
@@ -172,6 +227,23 @@ def test_pagination_timezone_and_export_consistent_snapshot(indexed):
             break
         cursor = page["next_cursor"]
     assert actual_ids == expected_ids
+
+
+def test_history_export_and_cursor_share_noncanonical_time_bounds(indexed):
+    path, service = indexed
+    with sqlite3.connect(path) as conn:
+        insert(conn, "events", site_id="demo", run_id="run-1", ts=STAMP, event_type="same-instant")
+    filters = {
+        "data_type": "timeline",
+        "start_at": "20261107T100000+0800",
+        "end_at": "2026-11-07T10:00:30+08:00:30",
+    }
+    canonical = {"data_type": "timeline", "start_at": STAMP, "end_at": STAMP}
+    first = service.query(**filters, page_size=1)
+    assert first["total"] == 2
+    second = service.query(**filters, page_size=1, cursor=first["next_cursor"])
+    assert [*first["items"], *second["items"]] == list(service.iter_export_rows(**filters))
+    assert list(service.iter_export_rows(**filters)) == list(service.iter_export_rows(**canonical))
 
 
 def test_history_page_batches_detail_reads_and_keeps_site_filter(indexed):
@@ -277,6 +349,7 @@ def test_history_query_timeout_releases_snapshot_and_slot(indexed, monkeypatch):
 @pytest.mark.parametrize("filters", [
     {"sort_order": "desc; DROP TABLE events"}, {"data_type": "arbitrary"}, {"mr_role": "mr1"}, {"start_at": "2026-11-07T10:00:00"},
     {"start_at": "2026-11-08T00:00:00Z", "end_at": "2026-11-07T00:00:00Z"},
+    {"start_at": "0001-01-01T00:00:00+01:00"},
 ])
 def test_invalid_filters_fail_before_read(tmp_path, filters):
     with pytest.raises(GroundHistoryQueryError):

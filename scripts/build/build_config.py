@@ -59,10 +59,26 @@ class BuildConfig:
 
 
 def load_config() -> BuildConfig:
-    from netconsole.core.version import APP_AUTHOR, APP_NAME, APP_VERSION
+    from netconsole.core.version import APP_AUTHOR, APP_NAME
 
     return BuildConfig(
         app_name=APP_NAME,
-        app_version=APP_VERSION,
+        app_version=backend_build_version(),
         app_author=APP_AUTHOR,
+        entry_file=backend_entry_file(),
     )
+
+
+def backend_build_version() -> str:
+    from netconsole.core.version import APP_VERSION
+    from scripts.build.web_frontend_meta import renderer_build_version
+
+    return renderer_build_version(APP_VERSION)
+
+
+def backend_entry_file() -> Path:
+    from scripts.build.web_frontend_meta import renderer_build_mode
+
+    if renderer_build_mode() == "v2-product":
+        return ROOT / "src" / "netconsole" / "backend" / "v2_product_entrypoint.py"
+    return ROOT / "main.py"

@@ -181,6 +181,30 @@ def test_retries_terminal_persistence_before_releasing_locally_owned_ip(tmp_path
     service.close()
 
 
+def test_close_rejects_unconfirmed_terminal_metadata_until_recovered(tmp_path: Path, monkeypatch):
+    repo = GroundUnattendedRepository(tmp_path / "ground.sqlite", site_id="demo")
+    service = QuickPingService(site_id="demo", output_root=tmp_path / "raw", repository=repo, runner=lambda **_: iter(()))
+    original = service._write_manifest
+    fail_terminal_writes = True
+
+    def fail_final_writes(run):
+        if fail_terminal_writes and run.ended_at:
+            raise OSError("temporarily unavailable")
+        original(run)
+    monkeypatch.setattr(service, "_write_manifest", fail_final_writes)
+    run_id = service.start(targets=[target("192.0.2.1")])
+    until(lambda: service.status(run_id)._thread is not None and not service.status(run_id)._thread.is_alive())
+    with pytest.raises(RuntimeError, match="terminal persistence was not confirmed"):
+        service.close()
+    fail_terminal_writes = False
+    service._recover_reservations()
+    assert not service.active_ips()
+    persisted = repo.get_quick_ping_run(run_id)
+    assert persisted["state"] == "FAILED"
+    assert persisted["target_runtime"]["192.0.2.1"]["state"] == "COMPLETED"
+    service.close()
+
+
 def test_real_fping_loopback_primary_backup_exit_precedes_ip_unlock(tmp_path: Path, monkeypatch):
     from netconsole.core.ping import fping_v5_runner
     executable = Path(__file__).resolve().parents[1] / "resources/tools/windows-x64/fping/fping.exe"

@@ -9,7 +9,7 @@ import { chromium } from '@playwright/test'
 
 const rendererRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const repoRoot = resolve(rendererRoot, '..', '..')
-const workspaceRoot = resolve(repoRoot, '..')
+const workspaceRoot = /[\\/]worktrees[\\/]/.test(repoRoot) ? resolve(repoRoot, '..', '..') : resolve(repoRoot, '..')
 const canonicalRunsRoot = resolve(workspaceRoot, 'test-data', 'NetConsole', '_runs')
 const canonicalTestRoot = resolve(canonicalRunsRoot, 'd222-live')
 const runId = new Date().toISOString().replaceAll(':', '').replaceAll('.', '-') + '-' + randomBytes(4).toString('hex')

@@ -8,16 +8,29 @@ import uuid
 from threading import Event
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Path as RoutePath, Query, Request, Response, status
 from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 
 from netconsole.backend.api.feature_access import require_feature
 from netconsole.backend.api.site_scope import same_site_reference
 from netconsole.core import app_logger
+from netconsole.core.v2_collection_engine import CollectionMode
 from netconsole.models.api.ground_unattended import (
     GroundActionResponseDTO,
+    GroundStopActionResponseDTO,
+    GroundStopTargetDTO,
+    GroundExecutionModesDTO,
+    GroundReplayPreflightDTO,
+    GroundReplaySource,
+    GroundMeasuredModeResponseDTO,
+    GroundManagedRunRequestDTO,
+    GroundModeRunStatusDTO,
+    GroundModeResourceDTO,
+    GROUND_V2_RUN_ID_PATTERN,
+    GroundStartModeDTO,
     GroundHistoryExportRequestDTO,
+    GroundVehicleQualityExportRequestDTO,
     GroundArchiveDTO,
     GroundArchiveDetailDTO,
     GroundArchiveDeleteRequestDTO,
@@ -92,8 +105,23 @@ router = APIRouter(
 
 
 def _service(request: Request) -> GroundUnattendedApplicationService:
+    handoff = getattr(request.app.state, "ground_site_rebind_status", "")
+    if handoff in {"switching", "blocked"}:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "GROUND_SITE_HANDOFF_BLOCKED" if handoff == "blocked" else "GROUND_SITE_SWITCHING",
+                "message": "地面采集交接失败，请检查日志后重启后台" if handoff == "blocked" else "正在切换地面采集局点",
+            },
+        )
     service = getattr(request.app.state, "ground_unattended_application_service", None)
     if service is None:
+        rebind_error = getattr(request.app.state, "unattended_error", "")
+        if rebind_error in {"GROUND_SITE_RESTORE_BUILD_FAILED", "GROUND_SITE_RESTORE_START_FAILED"}:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"code": rebind_error, "message": "原局点地面采集未恢复，请查看运行日志"},
+            )
         startup_error = str(
             getattr(request.app.state, "ground_unattended_startup_error", "") or ""
         )
@@ -177,6 +205,62 @@ def get_probe_fact_report(
         _site_id(request), start=start, end=end, grain=grain, time_zone=time_zone,
         group_by=tuple(group_by), filters=filters,
     ))
+
+
+@router.get("/history/vehicle-quality")
+def get_vehicle_quality_report(
+    request: Request,
+    start: str,
+    end: str,
+    grain: Literal["total", "minute", "hour", "day", "week", "month"] = "total",
+    time_zone: str = "UTC",
+    source: str = "",
+    line_id: str = "",
+    direction: str = "",
+    station_id: str = "",
+    train_id: str = "",
+    mr_id: str = "",
+    mr_role: str = "",
+    section_id: str = "",
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=100, ge=1, le=200),
+) -> dict:
+    filters = {
+        key: value for key, value in {
+            "source": source, "line_id": line_id, "direction": direction,
+            "station_id": station_id, "train_id": train_id, "mr_id": mr_id,
+            "mr_role": mr_role, "section_id": section_id,
+        }.items() if value
+    }
+    return _call(lambda: _service(request).vehicle_quality_report(
+        _site_id(request), start=start, end=end, grain=grain, time_zone=time_zone,
+        filters=filters, page=page, page_size=page_size,
+    ))
+
+
+@router.post(
+    "/history/vehicle-quality/export", response_model=RailTransitTaskDTO,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_feature("capability.ground_unattended.history_export"))],
+)
+def export_vehicle_quality_history(
+    request: Request, payload: GroundVehicleQualityExportRequestDTO,
+    expected_site: str | None = None,
+) -> RailTransitTaskDTO:
+    site = _site_id(request)
+    if expected_site is not None and not same_site_reference(request.app.state.paths, expected_site, site):
+        raise HTTPException(status_code=409, detail="局点已切换，请重新查询后再导出")
+    values = payload.model_dump()
+    filter_keys = ("source", "line_id", "direction", "station_id", "train_id", "mr_id", "mr_role", "section_id")
+    filters = {key: values[key] for key in filter_keys if values[key]}
+    query = {key: values[key] for key in ("start", "end", "grain", "time_zone")}
+    query["filters"] = filters
+    try:
+        return request.app.state.rail_transit_web_application_service.start_vehicle_quality_history_export(
+            site, query=query,
+        )
+    except RailTransitWebError as exc:
+        raise HTTPException(status_code=422, detail={"code": exc.code, "message": exc.message}) from exc
 
 
 @router.post(
@@ -282,13 +366,129 @@ def update_profile(
     return _call(lambda: _service(request).update_profile(_site_id(request), payload))
 
 
+@router.get("/execution-modes", response_model=GroundExecutionModesDTO, response_model_exclude_none=True)
+def get_execution_modes(request: Request, response: Response) -> GroundExecutionModesDTO:
+    service = _service(request)
+    alias = _call(service.current_site_id)
+    modes = _call(lambda: service.execution_modes(alias))
+    owner = getattr(request.app.state, "local_test_heartbeat_owner", None)
+    if owner is not None and getattr(request.state, "desktop_session_authenticated", False):
+        response.headers["Cache-Control"] = "no-store"
+        if not request.query_params:
+            return modes.model_copy(update={"windows_local_heartbeat_history": owner.binding(alias)})
+    return modes
+
+
+@router.get("/execution-replay-preflight", response_model=GroundReplayPreflightDTO, response_model_exclude_none=True)
+def get_execution_replay_preflight(
+    request: Request, response: Response, source: GroundReplaySource = Query(),
+    expected_site_id: str = Query(min_length=1, max_length=255),
+) -> GroundReplayPreflightDTO:
+    no_store = {"Cache-Control": "no-store"}
+    response.headers.update(no_store)
+    if sorted(key for key, _ in request.query_params.multi_items()) != ["expected_site_id", "source"]:
+        raise HTTPException(status_code=422, detail="预检仅接受单一局点和来源", headers=no_store)
+
+    service = _service(request)
+
+    def inspect() -> GroundReplayPreflightDTO:
+        site = service.current_site_id()
+        if expected_site_id != site:
+            raise GroundUnattendedError("GROUND_SITE_CHANGED", "当前局点已切换，请重新加载", status_code=409)
+        return service.replay_preflight(site, source)
+
+    try:
+        return _call(inspect)
+    except HTTPException as exc:
+        exc.headers = {**(exc.headers or {}), **no_store}
+        raise
+
+
+@router.get("/execution-resources", response_model=GroundModeResourceDTO)
+def get_execution_resources(
+    request: Request, response: Response,
+    expected_site_id: str = Query(min_length=1, max_length=255),
+) -> GroundModeResourceDTO:
+    service = _service(request)
+
+    def snapshot() -> GroundModeResourceDTO:
+        site_id = service.current_site_id()
+        if expected_site_id != site_id:
+            raise GroundUnattendedError("GROUND_SITE_CHANGED", "当前局点已切换，请重新加载", status_code=409)
+        return service.execution_resources(site_id)
+
+    response.headers["Cache-Control"] = "no-store"
+    return _call(snapshot)
+
+
+@router.get("/execution-runs/{run_id}", response_model=GroundModeRunStatusDTO)
+def get_execution_run(
+    request: Request,
+    response: Response,
+    run_id: str = RoutePath(pattern=GROUND_V2_RUN_ID_PATTERN),
+    mode: Literal[CollectionMode.COLLECT_ONLY, CollectionMode.OFFLINE_REPLAY] = Query(),
+    expected_site_id: str = Query(min_length=1, max_length=255),
+) -> GroundModeRunStatusDTO:
+    response.headers["Cache-Control"] = "no-store"
+    return _managed_run_call(request, run_id, expected_site_id, mode, stop=False)
+
+
+@router.post("/execution-runs/{run_id}/stop", response_model=GroundModeRunStatusDTO)
+def stop_execution_run(
+    request: Request, payload: GroundManagedRunRequestDTO,
+    run_id: str = RoutePath(pattern=GROUND_V2_RUN_ID_PATTERN),
+) -> GroundModeRunStatusDTO:
+    return _managed_run_call(request, run_id, payload.expected_site_id, payload.mode, stop=True)
+
+
+def _managed_run_call(
+    request: Request, run_id: str, expected_site_id: str, mode: CollectionMode, *, stop: bool
+) -> GroundModeRunStatusDTO:
+    service = _service(request)
+
+    def dispatch() -> GroundModeRunStatusDTO:
+        site_id = service.current_site_id()
+        if expected_site_id != site_id:
+            raise GroundUnattendedError("GROUND_SITE_CHANGED", "当前局点已切换，请重新加载", status_code=409)
+        command = service.stop_managed_run if stop else service.managed_run_status
+        return command(site_id, mode, run_id)
+
+    return _call(dispatch)
+
+
+async def _reject_null_start_mode(request: Request) -> None:
+    # Explicit JSON null is not an old bodyless request; it must not start live work.
+    if (await request.body()).strip() == b"null":
+        raise HTTPException(status_code=422, detail="显式请求正文必须包含运行模式")
+
+
 @router.post(
     "/start",
-    response_model=GroundActionResponseDTO,
+    dependencies=[Depends(_reject_null_start_mode)],
+    response_model=GroundMeasuredModeResponseDTO | GroundActionResponseDTO,
     status_code=status.HTTP_202_ACCEPTED,
 )
-def start(request: Request) -> GroundActionResponseDTO:
-    return _call(lambda: _service(request).start_now(_site_id(request)))
+def start(request: Request, payload: GroundStartModeDTO | None = None) -> GroundActionResponseDTO:
+    # Never let an unrecognised mode transport silently become a legacy live start.
+    if request.query_params:
+        raise HTTPException(status_code=422, detail="执行模式与局点必须放在请求正文中")
+    service = _service(request)
+
+    def dispatch() -> GroundActionResponseDTO:
+        site_id = service.current_site_id()
+        if payload is None:
+            return service.start_now(site_id)
+        if (payload.mode is not CollectionMode.STANDARD or payload.isolated_v2) and not payload.expected_site_id:
+            raise GroundUnattendedError("GROUND_EXPECTED_SITE_REQUIRED", "此模式必须明确目标局点", status_code=422)
+        if payload.expected_site_id and payload.expected_site_id != site_id:
+            raise GroundUnattendedError("GROUND_SITE_CHANGED", "当前局点已切换，请重新加载", status_code=409)
+        if payload.isolated_v2:
+            return service.start_isolated_standard(site_id)
+        if payload.replay_source is not None:
+            return service.start_now(site_id, mode=payload.mode, replay_source=payload.replay_source)
+        return service.start_now(site_id, mode=payload.mode)
+
+    return _call(dispatch)
 
 
 @router.post(
@@ -311,20 +511,34 @@ def resume(request: Request) -> GroundActionResponseDTO:
 
 @router.post(
     "/stop",
-    response_model=GroundActionResponseDTO,
+    response_model=GroundStopActionResponseDTO,
+    response_model_exclude_none=True,
     status_code=status.HTTP_202_ACCEPTED,
 )
-def stop(request: Request) -> GroundActionResponseDTO:
-    return _call(lambda: _service(request).stop(_site_id(request), archive=False))
+def stop(request: Request, payload: GroundStopTargetDTO | None = None) -> GroundStopActionResponseDTO:
+    return _call(lambda: _stop_current_run(request, payload, archive=False))
 
 
 @router.post(
     "/stop-and-archive",
-    response_model=GroundActionResponseDTO,
+    response_model=GroundStopActionResponseDTO,
+    response_model_exclude_none=True,
     status_code=status.HTTP_202_ACCEPTED,
 )
-def stop_and_archive(request: Request) -> GroundActionResponseDTO:
-    return _call(lambda: _service(request).stop(_site_id(request), archive=True))
+def stop_and_archive(request: Request, payload: GroundStopTargetDTO | None = None) -> GroundStopActionResponseDTO:
+    return _call(lambda: _stop_current_run(request, payload, archive=True))
+
+
+def _stop_current_run(
+    request: Request, payload: GroundStopTargetDTO | None, *, archive: bool
+) -> GroundStopActionResponseDTO:
+    service = _service(request)
+    site_id = service.current_site_id()
+    if payload is not None and payload.expected_site_id != site_id:
+        raise GroundUnattendedError("GROUND_SITE_CHANGED", "当前局点已切换，未提交停止请求", status_code=409)
+    if payload is None:
+        return service.stop(site_id, archive=archive)
+    return service.stop(site_id, archive=archive, expected_run_id=payload.expected_run_id)
 
 
 @router.post(
@@ -393,6 +607,7 @@ def get_quick_ping(
 @router.get("/history", response_model=GroundHistoryPageDTO)
 def history(
     request: Request,
+    response: Response,
     data_type: str = Query(default="", max_length=32),
     run_id: str = Query(default="", max_length=255),
     train_id: str = Query(default="", max_length=255),
@@ -406,26 +621,116 @@ def history(
     page_size: int = Query(default=100, ge=1, le=500),
     cursor: str = Query(default="", max_length=4096),
     include_total: bool = True,
+    projection: Literal["legacy", "v2_syslog", "v2_quick_ping", "v2_heartbeat", "windows_local_test_heartbeat"] = "legacy",
+    expected_site_id: str = Query(default="", max_length=255),
+    expected_generation_id: str = Query(default="", max_length=36),
 ) -> GroundHistoryPageDTO:
-    return _call(lambda: _service(request).history(
-        _site_id(request), data_type=data_type, run_id=run_id, train_id=train_id, mr_id=mr_id,
+    query = dict(
+        data_type=data_type, run_id=run_id, train_id=train_id, mr_id=mr_id,
         mr_role=mr_role, event_type=event_type, start_at=start_at, end_at=end_at,
         page=page, page_size=page_size, sort_order=sort_order, cursor=cursor,
         include_total=include_total,
-    ))
+    )
+    if len(request.query_params.getlist("projection")) > 1:
+        raise HTTPException(status_code=422, detail="只能选择一种历史来源")
+    if projection == "windows_local_test_heartbeat":
+        headers = {"Cache-Control": "no-store"}
+        if not getattr(request.state, "desktop_session_authenticated", False):
+            raise HTTPException(401, "desktop session required", headers=headers)
+        owner = request.app.state.local_test_heartbeat_owner
+        if owner is None:
+            raise HTTPException(409, "local TEST Heartbeat unavailable", headers=headers)
+        allowed = {"projection", "expected_site_id", "run_id", "expected_generation_id", "page", "page_size"}
+        names = [key for key, _ in request.query_params.multi_items()]
+        if (set(names) - allowed or len(names) != len(set(names))
+                or not all((expected_site_id, run_id, expected_generation_id))
+                or page > 4096 or page_size > 100):
+            raise HTTPException(422, "explicit local Heartbeat scope and limited pagination required", headers=headers)
+        try:
+            result = owner.read(
+                alias=_site_id(request), site=expected_site_id, run=run_id, generation=expected_generation_id,
+                page=page, page_size=page_size,
+            )
+        except BlockingIOError as exc:
+            raise HTTPException(503, "local TEST Heartbeat busy", headers=headers) from exc
+        except (OSError, ValueError) as exc:
+            raise HTTPException(409, "local TEST Heartbeat unavailable", headers=headers) from exc
+        except HTTPException as exc:
+            exc.headers = {**(exc.headers or {}), **headers}
+            raise
+        response.headers.update(headers)
+        return result
+    if projection != "legacy":
+        known = set(query) | {"projection", "expected_site_id"}
+        names = [key for key, _ in request.query_params.multi_items()]
+        if len(names) != len(set(names)) or set(names) - known:
+            kind = {"v2_syslog": "Syslog", "v2_quick_ping": "快 Ping", "v2_heartbeat": "Heartbeat"}[projection]
+            raise HTTPException(status_code=422, detail=f"V2 {kind} 历史不接受重复或未登记筛选")
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return _call(lambda: _service(request).history_v2_pinned(
+                _site_id(request), projection=projection, expected_site_id=expected_site_id, **query,
+            ))
+        except HTTPException as exc:
+            exc.headers = {**(exc.headers or {}), "Cache-Control": "no-store"}
+            raise
+    return _call(lambda: _service(request).history(_site_id(request), **query))
 
 
 @router.get("/history-v2/archive")
 async def history_v2_archive(
     request: Request,
+    response: Response,
     metric: list[str] = Query(default=[]),
+    target_ip: str = Query(default="", max_length=64),
+    expected_site_id: str = Query(default="", max_length=255),
     mr_id: str = Query(default="", max_length=255),
     start_time: str = Query(default="", max_length=64),
     end_time: str = Query(default="", max_length=64),
     resolution: Literal["raw", "1m", "5m", "1h"] = Query(default="1m"),
     limit: int = Query(default=6000, ge=100, le=10000),
+    archive_clock_evidence: bool = False,
 ):
     """Read HZL10 History V2 from an explicitly configured immutable archive root."""
+    if archive_clock_evidence:
+        if not expected_site_id or target_ip:
+            raise HTTPException(status_code=400, detail="时间证据仅支持已指定局点的归档总览")
+        response.headers["Cache-Control"] = "no-store"
+    site_id = _site_id(request)
+    if expected_site_id and expected_site_id != site_id:
+        raise HTTPException(status_code=409, detail={"code": "GROUND_SITE_CHANGED", "message": "当前局点已切换"})
+    return await _read_history_archive(
+        request, site_id,
+        lambda service, cancelled: service.query(
+            metrics=metric, target_ip=target_ip, mr_id=mr_id, start_time=start_time,
+            end_time=end_time, resolution=resolution, limit=limit, should_cancel=cancelled,
+            archive_clock_evidence=archive_clock_evidence,
+        ),
+    )
+
+
+@router.get("/history-v2/archive/wmesh-switches")
+async def history_v2_archive_wmesh_switches(
+    request: Request,
+    response: Response,
+    expected_site_id: str = Query(min_length=1, max_length=255),
+    mr_id: str = Query(min_length=1, max_length=255),
+    start_time: str = Query(min_length=1, max_length=64),
+    end_time: str = Query(min_length=1, max_length=64),
+):
+    site_id = _site_id(request)
+    if expected_site_id != site_id:
+        raise HTTPException(status_code=409, detail={"code": "GROUND_SITE_CHANGED", "message": "当前局点已切换"})
+    response.headers["Cache-Control"] = "no-store"
+    return await _read_history_archive(
+        request, site_id,
+        lambda service, cancelled: service.wmesh_switch_evidence(
+            mr_id=mr_id, start_time=start_time, end_time=end_time, should_cancel=cancelled,
+        ),
+    )
+
+
+async def _read_history_archive(request: Request, site_id: str, query):
     cancel = Event()
 
     async def watch_disconnect() -> None:
@@ -435,18 +740,8 @@ async def history_v2_archive(
 
     watcher = asyncio.create_task(watch_disconnect())
     try:
-        service = GroundArchiveHistoryV2Service.from_environment(site_id=_site_id(request))
-        return await run_in_threadpool(
-            lambda: service.query(
-                metrics=metric,
-                mr_id=mr_id,
-                start_time=start_time,
-                end_time=end_time,
-                resolution=resolution,
-                limit=limit,
-                should_cancel=cancel.is_set,
-            )
-        )
+        service = GroundArchiveHistoryV2Service.from_environment(site_id=site_id)
+        return await run_in_threadpool(query, service, cancel.is_set)
     except GroundArchiveHistoryV2Error as exc:
         if exc.code == "GROUND_ARCHIVE_CANCELLED":
             return Response(status_code=status.HTTP_204_NO_CONTENT)

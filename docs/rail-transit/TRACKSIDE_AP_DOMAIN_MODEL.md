@@ -91,6 +91,8 @@ FIT-AP 运行态由 AC 原始状态统一判定：`R/M`、`R/B` 为在线，其�
 
 业务行按目标类型显式区分外部终端契约。车站交换机只使用生成业务行时已经确定的 `devices.device_uuid`，继续走设备管理通用预检与批量启动接口；轨旁 AP 只使用同一业务投影中已精确关联 FIT-AP 资源的 `ac_device_uuid + ap_uuid`，并复用 AC 管理的 FIT-AP options/launch API。AP MAC 与当前轨旁 AP 两列提交同一组稳定 ID，不查询设备管理中的 AP 记录，不使用 AP 名称、MAC 前缀、Radio MAC、首条同名结果或 AP Identity shadow 结果。DTO 只返回语义 ID、可用状态和不可用原因，不返回凭据、程序路径或启动参数；缺少 AC/AP ID、管理 IP 或明确在线状态时保持不可用。
 
+本机 V2 FIT-AP 光衰历史按所选 AP 管理地址列出任务。逐条回放需匹配局点、启动、Task、Session、终态和 Facts 数量，再核对该条收据与原始报文。已保留原文的失败或仅 Raw 任务可核实回显，任务状态保持原样。无收据的失败、取消或排空未确认的记录仍可查看状态，页面不读取其他任务的原文补位。
+
 ## 5. 迁移与兼容
 
 数据库初始化幂等增加物理关系列和索引，并为已有正式站点/区间主记录补齐确定性 ID。对升级前已存在、仅缺 `station_id` 的轨旁 AP 基础记录，业务查询可按记录自身站名经既有 `canonical_station_name` 规范化后的完整名称唯一等值命中当前局点正式站点，从而建立只读兼容投影；零候选或多候选继续排除并返回诊断，不写库、不跨站、不使用模糊名称，也不据此生成 AP 规划。跨表持久关系仍由 `scripts/maintenance/backfill_trackside_ap_station_identity.py` 在数据库副本上迁移：默认 dry-run；apply 必须提供报告哈希和 `APPLY_RAIL_BASE_IDENTITY_BACKFILL` 显式确认。报告分别列出主记录、设备绑定、AP 站点/区间和规划关系的既有、安全、歧义、未解析与已应用数量；歧义项不写入。
@@ -120,3 +122,13 @@ device ID/chassis MAC/管理地址/system name 稳定优先级解析，规划缺
 | `TracksideApDTO` | `station_id`、`section_id`、`identity_entity_id` | 名称、关联状态、LLDP 建议证据 | LLDP 建议只有用户应用后才进入草稿 |
 | `TracksideApPlanRowDTO` | `station_id` | 名称、relation status、候选 ID | 无有效 ID 的历史行必须返回，不得过滤或自动绑定 |
 | `TracksideApBusinessRowDTO` | switch/AP/planning/effective 四类站点 ID；交换机/AP 终端设备 UUID | Identity、LLDP、一致性原因、终端可用状态 | 只读，不反写基础资料、规划或设备凭据 |
+
+## 8. V2 原生轨旁区间资料筛选
+
+V2 正式轨旁页的「区间资料」可跨页筛选 `not_recorded`（未登记区间）和 `segment_recorded`（已登记区间），仅依据 Static 中实际保存的 AP 区间关系。未登记区间不代表设备离线、没有 LLDP 或已确认轨旁归属。动态事实不可读取时仍可筛选区间资料，LLDP 与光衰保留不可用。
+
+列表与现有 Excel 导出共同接收 `planning_state`，可与名称、直属组织和观测状态组合。单独选择区间资料状态也可导出对应范围，复用现有 10000 个 AP 有界扫描和冻结读快照，超限拒绝且不截断。工作簿的「证据范围」记录区间资料筛选条件，业务表继续使用原有 12 列。
+
+区间资料和观测筛选只限定列表与导出。上方 KPI 保持已应用名称/组织的基础资料范围统计，整站光衰范围核对继续枚举完整已登记组织，不因当前区间资料筛选缩小采集对象。选中 AP 导出仍只使用明确 ID，不能同时混入筛选条件。
+
+V2 轨旁 AP 关联将 LLDP 管理 IP 与 Static 管理地址按 IP 语义规范化后比较，但保留已报告的原始字符串用于 Current 与历史证据。交换机端口的邻居 IP 与 LLDP peer 也按同一语义比较，不能因 IPv6 文本表示不同丢失已核验端口证据。唯一匹配后仍需核对正式站点归属。AP 与报告交换机都直接绑定到车站、车辆段或停车场，且组织 ID 不同时，关联保留 `ambiguous`，业务页和工作簿不选择交换机或接口，不授权该 AP 的交换机下钻或采集。同名组织仍按不同 ID 处理。原始 LLDP 报告和 Current 观测不改写，独立 AP 光衰保留。线路、其他组织、子组与未登记直属组织不自动推导为站点冲突。

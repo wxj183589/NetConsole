@@ -1,5 +1,7 @@
 # NetConsole 项目级 Codex Skills
 
+NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。 新业务关系遵循 `src/netconsole/core/v2_integer_identity.py` 的正整数契约。旧 UUID 仅用于理解既有接口或历史证据，不得作为新主键或永久映射。 AOCI 仅用于辅助检索。
+
 ## 1. 存放位置
 
 仓库级 Skills 统一位于：
@@ -38,7 +40,7 @@
 | `netconsole-rail-base-data-skill` | 线路/站点/区间/车辆资料、轨旁规划、编辑 scope 和 revision | “基础资料保存冲突”“导入站点区间” | 轨旁运行态、Ground、Online MR 采集 |
 | `netconsole-trackside-ap-skill` | 轨旁业务、FIT-AP/LLDP/光衰、Identity 消费、业务快照和导出 | “轨旁 AP 关联错误”“上线统计”“光衰导出” | 普通 AC、无轨旁作用域 Identity |
 | `netconsole-ground-unattended-skill` | Ground 调度、资格、fping、Syslog、深采、归档与恢复 | “无人值守调度”“Syslog 关联”“深采恢复” | 普通 Online MR、离线 MESH |
-| `netconsole-release-packaging-skill` | 依赖分层、PyInstaller/Electron/NSIS、Full/Customer、Package Smoke | “打包失败”“安装数据根”“客户版制品” | 普通业务功能、单个报告导出 |
+| `netconsole-release-packaging-skill` | 依赖分层、PyInstaller/Electron/NSIS、V2 Portable/NSIS、Package Smoke | “打包失败”“安装数据根”“V2 双制品” | 普通业务功能、单个报告导出 |
 | `netconsole-mesh-analysis-skill` | MR 原始 MESH 离线解析、主备链、切换、图表和报告 | “备份链为空”“乒乓判定错误” | 在线 MR SSH、普通 SNMP |
 | `dynamic-chart-stability` | ECharts 动态时间轴、Canvas、Tooltip、指标单位契约、DataZoom、Resize、KeepAlive 和沉浸式回归 | “Ping RTT 显示成 %”“业务打流图白块”“切换指标后旧曲线残留”“沉浸式后 DataZoom 消失” | 静态图、普通表格、无图表 parser |
 | `netconsole-ap-identity-skill` | AP canonical identity、Radio/BSSID/Peer、shadow 和 diagnostics | “Identity 匹配错误”“评审接管” | 普通 AP 表格/名称显示 |

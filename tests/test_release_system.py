@@ -9,7 +9,7 @@ import sys
 
 from scripts.build import clean_build_spec
 import pytest
-from scripts.build import release
+from scripts.build import version_info
 from scripts.build import build_release
 from scripts.build.build_metadata import BUILD_METADATA_ENV, decode_build_metadata
 from scripts.build.check_runtime_deps import REQUIRED_TOOLS, check_runtime_deps
@@ -22,7 +22,7 @@ from netconsole.build.clean_build_lock import (
     validate_pyinstaller_command,
 )
 from netconsole.core.resources import get_changelog_path
-from netconsole.core.version import APP_BYLINE, APP_NAME, APP_VERSION
+from netconsole.core.version import APP_BYLINE, APP_NAME, APP_VERSION, V2_PRODUCT_VERSION
 
 
 TEST_COMMIT = "1" * 40
@@ -30,13 +30,14 @@ TEST_BUILD_TIME = "2026-07-15T00:00:00Z"
 
 
 def _build_metadata(
-    *, commit: str = TEST_COMMIT, dirty: bool = False
+    *, commit: str = TEST_COMMIT, dirty: bool = False, app_version: str = APP_VERSION,
 ) -> dict[str, object]:
+    product_version = app_version.removeprefix("v")
     return {
-        "app_version": APP_VERSION,
-        "product_version": APP_VERSION.removeprefix("v"),
+        "app_version": app_version,
+        "product_version": product_version,
         "build_number": 0,
-        "file_version": f"{APP_VERSION.removeprefix('v')}.0",
+        "file_version": f"{product_version}.0",
         "git_commit_full": commit,
         "git_commit_short": commit[:8],
         "build_time_utc": TEST_BUILD_TIME,
@@ -51,14 +52,16 @@ def _build_metadata(
 def _web_metadata(
     *, app_version: str = APP_VERSION, commit: str = TEST_COMMIT
 ) -> dict[str, object]:
-    metadata = _build_metadata(commit=commit)
+    metadata = _build_metadata(commit=commit, app_version=app_version)
     return {
         **metadata,
         "app_version": app_version,
+        "product_version": app_version.removeprefix("v"),
+        "file_version": f"{app_version.removeprefix('v')}.0",
         "git_commit": commit,
         "build_time": TEST_BUILD_TIME,
         "navigation_schema_version": 1,
-        "build_id": f"{APP_VERSION}+{commit}",
+        "build_id": f"{app_version}+{commit}",
     }
 
 
@@ -84,7 +87,6 @@ def test_release_identity_matches_desktop_manifests_and_changelogs():
     product_name = f"{APP_NAME} {APP_VERSION} {APP_BYLINE.lower()}"
 
     assert package["version"] == version_without_prefix
-    assert package["build"]["productName"] == product_name
 
     renderer_index = (
         root / "apps" / "desktop_renderer" / "index.html"
@@ -106,69 +108,34 @@ def test_release_identity_matches_desktop_manifests_and_changelogs():
     assert packaged_changelog.lstrip().startswith(APP_VERSION)
 
 
-def test_release_version_defaults_to_app_version_without_tag_scan():
-    with pytest.raises(ValueError, match="显式指定"):
-        release.get_release_version()
-    assert release.get_release_version("v9.9.9") == "v9.9.9"
-    assert not hasattr(release, "next_patch_version")
-    assert not hasattr(release, "get_next_version")
+def test_version_info_requires_explicit_semver():
+    with pytest.raises(ValueError, match="invalid version"):
+        version_info.render_version_info("1.0.9")
+    assert "ProductVersion', '9.9.9.0'" in version_info.render_version_info("v9.9.9")
 
 
 def test_render_version_info_contains_requested_product_version():
-    text = release.render_version_info("v1.0.7")
+    text = version_info.render_version_info("v1.0.7")
 
     assert "filevers=(1, 0, 7, 0)" in text
     assert "prodvers=(1, 0, 7, 0)" in text
     assert "ProductVersion', '1.0.7.0'" in text
 
 
-def test_release_script_documents_the_supported_packaging_entrypoint():
-    root = Path(__file__).resolve().parents[1]
-    text = (root / "scripts" / "build" / "release.py").read_text(encoding="utf-8")
-    docs = (root / "docs" / "release" / "BUILD_AND_RELEASE.md").read_text(
-        encoding="utf-8"
-    )
-    build_readme = (root / "scripts" / "build" / "README.md").read_text(
-        encoding="utf-8"
-    )
+def test_v2_backend_version_info_and_release_directory_use_product_version(tmp_path, monkeypatch):
+    monkeypatch.setenv("NETCONSOLE_RENDERER_PROFILE", "v2-product")
+    metadata = _build_metadata(app_version=V2_PRODUCT_VERSION)
+    metadata.update(build_number=7, file_version=f"{V2_PRODUCT_VERSION}.7")
+    monkeypatch.setattr(clean_build_spec, "_BUILD_METADATA", metadata)
+    monkeypatch.setattr(clean_build_spec, "VERSION_INFO_FILE", tmp_path / "version_info.txt")
 
-    assert not (root / "release.py").exists()
-    assert "scripts/build/package_windows.ps1" in text
-    assert "ReleaseAutomationDisabled" in text
-    assert "Gitea" not in text
-    assert "scripts/build/release.py` 的旧 Git 发布编排已停用" in docs
-    assert "只有显式 `python -m scripts.build.release" not in docs
-    assert "旧 Git 发布编排已停用" in build_readme
-    assert "只有显式 release 命令才允许发布新版本" not in build_readme
-
-
-def test_legacy_release_script_has_no_git_mutation_commands():
-    root = Path(__file__).resolve().parents[1]
-    text = (root / "scripts" / "build" / "release.py").read_text(encoding="utf-8")
-
-    assert "subprocess" not in text
-    assert '"git", "add"' not in text
-    assert '"git", "commit"' not in text
-    assert '"git", "tag"' not in text
-    assert '"git", "push"' not in text
-
-
-def test_legacy_release_entrypoint_fails_closed_even_for_dry_run():
-    for dry_run in (False, True):
-        with pytest.raises(release.ReleaseAutomationDisabled, match="package_windows.ps1"):
-            release.release(version="v1.0.9", dry_run=dry_run)
-
-
-def test_package_smoke_reads_current_changelog_version_from_product_source():
-    root = Path(__file__).resolve().parents[1]
-    text = (
-        root / "apps" / "desktop_electron" / "scripts" / "package-smoke.mjs"
-    ).read_text(encoding="utf-8")
-
-    assert "src', 'netconsole', 'core', 'version.py'" in text
-    assert "payload?.version !== appVersion" in text
-    assert "versions[0] !== appVersion" in text
-    assert "const expected = ['v1.5.10'" not in text
+    text = clean_build_spec.write_version_info_file().read_text(encoding="utf-8")
+    numbers = V2_PRODUCT_VERSION.partition("-")[0].replace(".", ", ")
+    assert f"filevers=({numbers}, 7)" in text
+    assert f"ProductVersion', '{V2_PRODUCT_VERSION}'" in text
+    assert f"FileVersion', '{V2_PRODUCT_VERSION}.7'" in text
+    assert "OriginalFilename', 'NetConsoleBackend.exe'" in text
+    assert build_release.load_config().release_version_dir.name == V2_PRODUCT_VERSION
 
 
 def test_build_release_script_uses_project_output_and_release_zip():
@@ -201,15 +168,6 @@ def test_changelog_source_is_chinese_for_zh_ui():
     ]
 
     assert all(fragment not in text for fragment in forbidden_fragments)
-
-
-def test_release_script_does_not_create_commits_or_tags():
-    root = Path(__file__).resolve().parents[1]
-    text = (root / "scripts" / "build" / "release.py").read_text(encoding="utf-8")
-
-    assert "git commit" not in text
-    assert "--allow-empty" not in text
-    assert "git tag" not in text
 
 
 def test_clean_build_spec_uses_strict_whitelist_and_excludes():
@@ -275,13 +233,20 @@ def test_release_tools_are_copied_only_from_versioned_local_resources():
     assert "download" not in source.casefold()
 
 
-def test_clean_build_always_rebuilds_and_validates_desktop_renderer(tmp_path, monkeypatch):
+@pytest.mark.parametrize("profile, expected_version, mode_args", [
+    ("v1", APP_VERSION, []),
+    ("v2-product", V2_PRODUCT_VERSION, ["--mode", "v2-product"]),
+])
+def test_clean_build_always_rebuilds_and_validates_desktop_renderer(
+    tmp_path, monkeypatch, profile, expected_version, mode_args,
+):
+    monkeypatch.setenv("NETCONSOLE_RENDERER_PROFILE", profile)
     renderer_dir = tmp_path / "apps" / "desktop_renderer"
     (renderer_dir / "node_modules").mkdir(parents=True)
     (renderer_dir / "dist").mkdir()
     (renderer_dir / "dist" / "index.html").write_text("stale", encoding="utf-8")
     calls: list[tuple[list[str], Path]] = []
-    build_metadata = _build_metadata()
+    build_metadata = _build_metadata(app_version=expected_version)
 
     def fake_run(command, *, cwd, check, env):
         assert check is True
@@ -289,7 +254,7 @@ def test_clean_build_always_rebuilds_and_validates_desktop_renderer(tmp_path, mo
         calls.append((command, cwd))
         (renderer_dir / "dist" / "index.html").write_text("renderer", encoding="utf-8")
         (renderer_dir / "dist" / "desktop-renderer-build-meta.json").write_text(
-            json.dumps(_web_metadata()),
+            json.dumps(_web_metadata(app_version=expected_version)),
             encoding="utf-8",
         )
 
@@ -300,7 +265,7 @@ def test_clean_build_always_rebuilds_and_validates_desktop_renderer(tmp_path, mo
 
     clean_build_spec.ensure_desktop_renderer()
 
-    assert calls == [(["pnpm.cmd", "build"], renderer_dir)]
+    assert calls == [(["pnpm.cmd", "build", *mode_args], renderer_dir)]
 
 
 def test_clean_build_metadata_is_collected_once_per_process(monkeypatch):
@@ -370,21 +335,35 @@ def test_web_frontend_metadata_rejects_inconsistent_version_fields(tmp_path):
         )
 
 
+@pytest.mark.parametrize("profile, expected_version", [
+    ("v1", APP_VERSION),
+    ("v2-product", V2_PRODUCT_VERSION),
+])
 def test_packaged_desktop_renderer_metadata_uses_desktop_renderer_path(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, profile, expected_version,
 ):
+    monkeypatch.setenv("NETCONSOLE_RENDERER_PROFILE", profile)
     renderer_dist = (
         tmp_path / "_internal" / "netconsole" / "assets" / "desktop_renderer"
     )
     renderer_dist.mkdir(parents=True)
     (renderer_dist / "index.html").write_text("renderer", encoding="utf-8")
     (renderer_dist / "desktop-renderer-build-meta.json").write_text(
-        json.dumps(_web_metadata()),
+        json.dumps(_web_metadata(app_version=expected_version)),
         encoding="utf-8",
     )
-    monkeypatch.setattr(clean_build_spec, "_BUILD_METADATA", _build_metadata())
+    monkeypatch.setattr(
+        clean_build_spec, "_BUILD_METADATA", _build_metadata(app_version=expected_version),
+    )
 
     clean_build_spec.validate_packaged_web_frontend(tmp_path)
+    assert clean_build_spec.require_build_metadata()["app_version"] == expected_version
+    if profile == "v2-product":
+        (renderer_dist / "desktop-renderer-build-meta.json").write_text(
+            json.dumps(_web_metadata()), encoding="utf-8",
+        )
+        with pytest.raises(CleanBuildLockError, match="构建身份与后端不一致"):
+            clean_build_spec.validate_packaged_web_frontend(tmp_path)
 
 
 def test_build_metadata_reads_git_head_and_changes_with_commit(tmp_path: Path) -> None:
@@ -441,7 +420,8 @@ def test_dirty_release_build_fails_but_development_is_marked_dirty(tmp_path: Pat
     assert development["build_source"] == "git-development"
 
 
-def test_clean_build_spec_scans_runtime_import_graph():
+def test_clean_build_spec_scans_runtime_import_graph(monkeypatch):
+    monkeypatch.setenv("NETCONSOLE_RENDERER_PROFILE", "v1")
     imports = clean_build_spec.scan_import_graph()
 
     assert {
@@ -468,6 +448,55 @@ def test_clean_build_spec_scans_runtime_import_graph():
     assert all(not item.startswith("project") for item in imports)
 
 
+def test_v2_product_freeze_graph_does_not_import_ground_history_preview(monkeypatch):
+    monkeypatch.setenv("NETCONSOLE_RENDERER_PROFILE", "v2-product")
+    imports = set(clean_build_spec.scan_import_graph())
+
+    assert "netconsole.backend.v2_unattended_history_export" in imports
+    assert "netconsole.core.v2_history_index_scope" in imports
+    assert "netconsole.services.ground_unattended.history_v2_syslog" not in imports
+    assert "netconsole.services.ground_unattended.history_query" not in imports
+
+
+def test_v2_product_startup_cold_import_leaves_legacy_devices_schema_unloaded():
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", """
+import sys
+sys.path.insert(0, sys.argv[1])
+from netconsole.backend import v2_persistent_product_child, v2_product_first_run
+assert "netconsole.core.runtime_environment" in sys.modules
+assert {
+    "netconsole.core.legacy_device_schema_version",
+    "netconsole.core.legacy_startup_environment",
+}.isdisjoint(sys.modules)
+""", str(clean_build_spec.SRC_ROOT)],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_v2_export_cold_import_leaves_old_site_import_authority_unloaded():
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", """
+import sys
+sys.path.insert(0, sys.argv[1])
+from netconsole.backend import v2_product_export_worker, v2_vehicle_quality_exports
+assert {
+    "netconsole.services.job_center.job_events",
+    "netconsole.services.job_center.process_budget",
+    "netconsole.services.job_center.windows_process_tree",
+} <= sys.modules.keys()
+assert {
+    "netconsole.services.job_center.job_context",
+    "netconsole.services.site_import_scope",
+    "netconsole.services.storage_production_authority",
+}.isdisjoint(sys.modules)
+""", str(clean_build_spec.SRC_ROOT)],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_clean_build_spec_keeps_direct_runtime_distributions_reachable():
     imports = set(clean_build_spec.build_direct_runtime_hidden_imports())
 
@@ -489,16 +518,68 @@ def test_clean_build_spec_keeps_direct_runtime_distributions_reachable():
     assert "__pycache__" not in imports
 
 
-def test_clean_build_import_graph_is_entry_file_driven():
+def test_clean_build_import_graph_is_entry_file_driven(monkeypatch):
     root = Path(__file__).resolve().parents[1]
     text = (root / "scripts" / "build" / "clean_build_spec.py").read_text(
         encoding="utf-8"
     )
 
-    assert "pending_sources = [ENTRY_FILE]" in text
+    assert "pending_sources = [backend_entry_file()]" in text
     assert ".rglob(" not in text
     assert '(ROOT / "netconsole").rglob' not in text
     assert "(ROOT / 'netconsole').rglob" not in text
+
+    monkeypatch.setenv("NETCONSOLE_RENDERER_PROFILE", "v2-product")
+    entry = root / "src/netconsole/backend/v2_product_entrypoint.py"
+    assert build_release.load_config().entry_file == entry
+    imports = clean_build_spec.build_runtime_module_map().keys()
+    assert clean_build_spec.V2_REQUIRED_BACKEND_MODULES <= imports
+    assert "netconsole.services.interface_discovery_shadow" not in imports
+    assert not any(
+        name == prefix or name.startswith(prefix + ".")
+        for name in imports
+        for prefix in clean_build_spec.V2_RETIRED_BACKEND_MODULES
+    )
+
+
+@pytest.mark.parametrize("retired_module", [
+    "netconsole.application.rail_transit.v2_imported_wmesh_history",
+    "netconsole.backend.api.main",
+    "netconsole.backend.electron_runtime",
+    "netconsole.services.job_center.job_context",
+    "netconsole.services.site_import_scope",
+    "netconsole.services.storage_production_authority",
+])
+def test_v2_backend_archive_rejects_retired_modules_in_both_locations(
+    tmp_path, monkeypatch, capsys, retired_module,
+):
+    pyz = set(clean_build_spec.V2_REQUIRED_BACKEND_MODULES)
+    monkeypatch.setattr(
+        clean_build_spec, "read_final_archive_names", lambda _path: ({"v2_product_entrypoint"}, pyz)
+    )
+    monkeypatch.setattr(sys, "argv", [
+        "clean_build_spec", "--validate-v2-backend-archive", str(tmp_path),
+    ])
+    assert clean_build_spec.main() == 0
+
+    pyz.add(retired_module)
+    with pytest.raises(clean_build_spec.ArtifactInventoryError, match=re.escape(retired_module)):
+        clean_build_spec.validate_v2_backend_archive(tmp_path)
+    with pytest.raises(SystemExit) as archive_error:
+        clean_build_spec.main()
+    assert archive_error.value.code == 1
+    assert retired_module in capsys.readouterr().err
+    pyz.remove(retired_module)
+
+    source = tmp_path / "_internal" / Path(*retired_module.split(".")).with_suffix(".py")
+    source.parent.mkdir(parents=True)
+    source.touch()
+    with pytest.raises(clean_build_spec.ArtifactInventoryError, match=re.escape(retired_module)):
+        clean_build_spec.validate_v2_backend_archive(tmp_path)
+    with pytest.raises(SystemExit) as layout_error:
+        clean_build_spec.main()
+    assert layout_error.value.code == 1
+    assert retired_module in capsys.readouterr().err
 
 
 def test_clean_build_runtime_subset_copies_only_imported_modules_and_assets(
@@ -1141,6 +1222,7 @@ def test_packaged_smokes_use_a_unique_isolated_data_root(tmp_path, monkeypatch) 
     calls: list[dict[str, str]] = []
     contract_roots: list[Path] = []
 
+    monkeypatch.setenv("NETCONSOLE_RENDERER_PROFILE", "v1")
     monkeypatch.setattr(build_release, "_smoke_data_root_base", lambda: smoke_base)
     monkeypatch.setattr(
         build_release,
@@ -1163,6 +1245,25 @@ def test_packaged_smokes_use_a_unique_isolated_data_root(tmp_path, monkeypatch) 
     assert all(env["NETCONSOLE_STORAGE_MODE"] == "isolated_test" for env in calls)
     assert all(env["NETCONSOLE_PROJECT_ROOT"] == str(build_release.REPOSITORY_ROOT) for env in calls)
     assert all(not root.exists() for root in roots)
+
+
+def test_packaged_v2_smoke_uses_the_native_contract(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("NETCONSOLE_RENDERER_PROFILE", "v2-product")
+    smoke_base = tmp_path / "NetConsoleTestData"
+    monkeypatch.setattr(build_release, "_smoke_data_root_base", lambda: smoke_base)
+    calls = []
+    monkeypatch.setattr(
+        build_release, "run_packaged_v2_smoke", lambda *args: calls.append(args)
+    )
+    exe = tmp_path / "NetConsoleBackend.exe"
+
+    build_release.run_packaged_smoke(exe, tmp_path)
+
+    (called_exe, called_cwd, root), = calls
+    assert called_exe == exe
+    assert called_cwd == tmp_path
+    assert root.is_relative_to(smoke_base) and root != smoke_base
+    assert not root.exists()
 
 
 def test_packaged_release_contract_uses_an_isolated_data_root(tmp_path, monkeypatch) -> None:

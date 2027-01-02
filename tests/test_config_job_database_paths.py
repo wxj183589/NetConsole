@@ -75,3 +75,16 @@ def test_config_jobs_no_longer_delegate_to_legacy_handlers():
     source = Path(config_jobs.__file__).read_text(encoding="utf-8")
 
     assert "legacy_tasks" not in source
+
+
+def test_config_task_names_are_native():
+    task_types = {
+        "config_compare_latest_running_between_devices",
+        "config_compare_latest_snapshots",
+        "config_compare_snapshot_pair",
+        "config_snapshot_load_content",
+        "config_snapshot_copy",
+        "config_snapshot_pair_load_content",
+        "config_snapshot_delete_many",
+    }
+    assert task_types <= set(config_jobs.HANDLERS)

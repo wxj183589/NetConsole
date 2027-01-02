@@ -6,14 +6,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import * as api from '../../api/siteStorage'
 import * as tasks from '../../api/tasks'
+import * as integer from '../../api/v2IntegerCatalog'
 import { ApiRequestError } from '../../api/client'
-import { clearSiteContext, markSiteContextSwitching, setActiveSiteContext } from '../../stores/siteContext'
+import { clearSiteContext, markSiteContextSwitching, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
 import { setAppLocale } from '../../i18n/runtime'
 import type { SiteRecord, SiteRetentionReport } from '../../api/siteStorage'
 import SiteStoragePanel from './SiteStoragePanel.vue'
 
 vi.mock('../../api/siteStorage')
 vi.mock('../../api/tasks')
+vi.mock('../../api/v2IntegerCatalog')
 
 const workspace = vi.hoisted(() => ({
   checkpoint: {
@@ -31,6 +33,7 @@ vi.mock('../../stores/workspace', () => ({ useWorkspaceStore: () => workspace })
 const adapter = {
   hostType: 'electron' as const,
   selectDataRootDirectory: vi.fn(async () => ({ cancelled: true })),
+  writeClipboardText: vi.fn(async (_text:string) => ({ success:true })),
   selectSitePackage: vi.fn(async () => ({ cancelled: true })),
   selectSiteExportDestination: vi.fn(async () => ({ cancelled: true })),
   restartBackend: vi.fn(async (): Promise<{ success: boolean; error?: string }> => ({ success: true })),
@@ -41,7 +44,16 @@ const adapter = {
   onTraySiteSwitchRequested: vi.fn(() => () => undefined),
   reportSiteSwitchState: vi.fn(),
 }
-vi.mock('../../platform/runtime', () => ({ getPlatformAdapter: () => adapter }))
+const runtimeConfig = vi.fn()
+let runtimeListener: (status: { state: string }) => void
+let runtimeState = 'ready'
+function emitRuntimeState(state: string) { runtimeState = state; runtimeListener({ state }) }
+vi.mock('../../platform/runtime', () => ({
+  getPlatformAdapter: () => adapter,
+  getRuntimeConfig: () => runtimeConfig(),
+  getPlatformRuntimeStatus: () => ({ state: runtimeState }),
+  onPlatformRuntimeStatusChanged: (listener: typeof runtimeListener) => { runtimeListener = listener; return () => undefined },
+}))
 
 const mountedPanels: VueWrapper[] = []
 
@@ -165,7 +177,10 @@ async function emitSiteCommand(wrapper: VueWrapper, siteId: string, command: str
 
 beforeEach(() => {
   vi.clearAllMocks()
+  setSiteContextMode('legacy')
   clearSiteContext()
+  runtimeState = 'ready'
+  runtimeConfig.mockReturnValue({ hostType: 'electron' })
   workspace.createSnapshot.mockReturnValue(workspace.checkpoint)
   workspace.prepareForSiteSwitch.mockResolvedValue(workspace.checkpoint)
   workspace.restoreAfterFailedSiteSwitch.mockResolvedValue(undefined)
@@ -500,6 +515,81 @@ describe('SiteStoragePanel', () => {
 
     expect(api.inspectSitePackage).toHaveBeenCalledWith('C:\\packages\\lightweight.zip')
     expect(wrapper.text()).toContain('轻量包包含设备账号、密码及连接参数')
+    expect(wrapper.get('[data-testid="lightweight-merge-contract"]').text()).toContain('未随包携带的本地记录会保留')
+  })
+
+  it('binds lightweight engineering previews and confirmation to the current target', async () => {
+    const path = '/isolated/lightweight.zip'
+    const source: api.SitePackageInspection = {
+      site_id: 'source', site_uuid: 'stable-site', site_name: '来源',
+      package_type: 'lightweight', package_profile: 'lightweight', package_id: 'package-lightweight',
+      base_revision: 1, file_count: 8, conflict_count: 0, conflicts: [], invalid_count: 0,
+      estimated_additional_bytes: 4096, can_import: true, contains_credentials: false,
+      credentials_encrypted: false, encrypted: false, credential_reentry_count: 0,
+      ap_design_engineering: { schema_version: 3, counts: {} },
+    }
+    const reason = '同一稳定设备 UUID 在两端的本地编号不同，已阻止覆盖或自动换号'
+    const merge = { inserts: 1, updates: 0, conflicts: [], unmatched_ap_refs: [], publications: [], preview_token: 'alpha-token' }
+    const alpha = { ...source, engineering_merge: merge }
+    const beta = { ...source, can_import: false, engineering_conflict_reason: reason,
+      engineering_merge: { ...merge, conflicts: [reason], preview_token: 'beta-token',
+        device_conflict_counts: { DEVICE_STABLE_UUID_DIFFERENT_LOCAL_ID: 1 } } }
+    let finishAlpha!: (response: api.SitePackageInspection) => void
+    let accept!: () => void
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockImplementationOnce(() => new Promise(resolve => { accept = () => resolve('confirm' as never) }))
+    vi.mocked(api.inspectSitePackage).mockResolvedValueOnce(source)
+      .mockImplementationOnce(() => new Promise(resolve => { finishAlpha = resolve }))
+      .mockResolvedValueOnce(beta).mockResolvedValue(alpha)
+    vi.mocked(api.listSites).mockResolvedValue([
+      site({site_id:'alpha', display_name:'接收甲'}), site({site_id:'beta', display_name:'接收乙', active:false}),
+    ])
+    adapter.selectSitePackage.mockResolvedValueOnce({ cancelled: false, path } as never)
+    const wrapper = mountPanel()
+    const submit = () => wrapper.get('[data-testid="package-import-submit"]')
+    const select = async (label: string) => {
+      await wrapper.get('[data-testid="package-merge-target"] .el-select__wrapper').trigger('click')
+      await flushPromises()
+      const option = wrapper.findAll('.el-select-dropdown__item').find(item => item.text() === label)
+      expect(option).toBeDefined()
+      await option!.trigger('click')
+      await flushPromises()
+    }
+    await flushPromises()
+    await wrapper.get('[data-testid="import-site"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="package-replace-mode"] input').setValue(true)
+    expect(submit().text()).toBe('预览工程变更')
+    await submit().trigger('click')
+    expect(api.inspectSitePackage).toHaveBeenLastCalledWith(path, 'alpha')
+    await select('接收乙')
+    expect(submit().text()).toBe('预览工程变更')
+    await submit().trigger('click')
+    await flushPromises()
+    expect(api.inspectSitePackage).toHaveBeenLastCalledWith(path, 'beta')
+    expect(wrapper.text()).toContain(reason)
+    expect(submit().attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="lightweight-merge-blocked"]').text()).toContain('本次不会新增、更新或删除任何记录')
+    expect(wrapper.text()).toContain('1 候选新增')
+    finishAlpha(alpha)
+    await flushPromises()
+    expect(wrapper.text()).toContain(reason)
+    expect(submit().attributes('disabled')).toBeDefined()
+    expect(api.importSite).not.toHaveBeenCalled()
+    await select('接收甲')
+    expect(wrapper.text()).not.toContain(reason)
+    expect(submit().text()).toBe('预览工程变更')
+    await submit().trigger('click')
+    await flushPromises()
+    expect(submit().text()).toBe('确认合并…')
+    expect(confirm).not.toHaveBeenCalled()
+    await submit().trigger('click')
+    await flushPromises()
+    expect(confirm).toHaveBeenCalledOnce()
+    await select('接收乙')
+    accept()
+    await flushPromises()
+    expect(submit().text()).toBe('预览工程变更')
+    expect(api.importSite).not.toHaveBeenCalled()
   })
 
   it('describes portable credentials in the unified lightweight package', async () => {
@@ -944,5 +1034,635 @@ describe('SiteStoragePanel', () => {
     expect(adapter.refreshSiteContext).not.toHaveBeenCalled()
     expect(success).not.toHaveBeenCalledWith('局点数据包导入完成')
     expect(wrapper.text()).toContain('局点导入任务状态：FAILED')
+  })
+})
+
+describe('SiteStoragePanel independent field return', () => {
+  const trusted = {
+    package_sha256: 'c'.repeat(64),
+    site_uuid: '11111111-1111-4111-8111-111111111111',
+    baseline_id: '22222222-2222-4222-8222-222222222222',
+    source_package_id: '33333333-3333-4333-8333-333333333333',
+  }
+  const returned = 'C:\\packages\\train-run.ncresult'
+  const otherFile = 'C:\\packages\\later-run.ncresult'
+
+  function preview(target = 'receiver'): api.SitePackageInspection {
+    return {
+      site_id: target, target_site_id: target, site_uuid: trusted.site_uuid, site_name: '接收局点',
+      package_type: 'collection_return', site_identity_match: true,
+      package_id: 'return-id-not-a-source-id', base_revision: 1, file_count: 1,
+      conflict_count: 0, conflicts: [], invalid_count: 0, estimated_additional_bytes: 2048,
+      can_import: true, contains_credentials: false, credentials_encrypted: false,
+      encrypted: false, credential_reentry_count: 0,
+    }
+  }
+
+  async function chooseTarget(wrapper: VueWrapper, siteId = 'receiver') {
+    await wrapper.get('[data-testid="return-target"] .el-select__wrapper').trigger('click')
+    await flushPromises()
+    const option = wrapper.findAll('.el-select-dropdown__item').find((item) => item.text().includes(`（${siteId}）`))
+    expect(option).toBeDefined()
+    await option!.trigger('click')
+    await flushPromises()
+  }
+
+  async function enterPin(wrapper: VueWrapper, pin = trusted) {
+    for (const [input, value] of [
+      ['return-sha', pin.package_sha256], ['return-site-uuid', pin.site_uuid],
+      ['return-baseline', pin.baseline_id], ['return-source-package', pin.source_package_id],
+    ]) {
+      await wrapper.get(`[data-testid="${input}"]`).setValue(value)
+    }
+  }
+
+  async function openReturn() {
+    vi.mocked(api.listSites).mockResolvedValue([
+      site(),
+      site({ site_id: 'receiver', display_name: '接收局点', active: false }),
+      site({ site_id: 'second', display_name: '另一个局点', active: false }),
+    ])
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.get('[data-testid="open-verified-return"]').trigger('click')
+    await flushPromises()
+    return wrapper
+  }
+
+  function pick(path: string) {
+    adapter.selectSitePackage.mockResolvedValueOnce({ cancelled: false, path } as never)
+  }
+
+  it('uses only manually supplied trust, the explicitly registered target, and the unchanged preview bundle', async () => {
+    vi.mocked(api.inspectSitePackage).mockResolvedValue(preview())
+    vi.mocked(api.importSite).mockResolvedValue({ task_id: 'return-1', task_type: 'site_import' })
+    vi.mocked(tasks.getTask).mockResolvedValueOnce({ status: 'COMPLETED' } as never)
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const wrapper = await openReturn()
+
+    expect(wrapper.get('[data-testid="return-inspect"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeDefined()
+    pick(returned)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await flushPromises()
+    expect(api.inspectSitePackage).not.toHaveBeenCalled()
+    for (const selector of ['return-sha', 'return-site-uuid', 'return-baseline', 'return-source-package']) {
+      expect((wrapper.get(`[data-testid="${selector}"]`).element as HTMLInputElement).value).toBe('')
+    }
+
+    await chooseTarget(wrapper)
+    await enterPin(wrapper, { ...trusted, package_sha256: ` ${trusted.package_sha256.toUpperCase()} ` })
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    expect(api.inspectSitePackage).toHaveBeenCalledExactlyOnceWith(returned, 'receiver', trusted, expect.any(AbortSignal))
+    expect(wrapper.get('[data-testid="return-verified"]').text()).toContain('独立登记')
+    expect(wrapper.get('[data-testid="return-lldp-preview"]').text()).toContain('预检未提供 LLDP 历史统计')
+    expect(api.importSite).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    await flushPromises()
+    expect(confirm).toHaveBeenCalledOnce()
+    expect(api.importSite).toHaveBeenCalledExactlyOnceWith({
+      package_path: returned, site_id: 'receiver', return_authority: trusted,
+      raw_only: false, conflict_resolutions: [],
+    })
+    expect(api.activateSite).not.toHaveBeenCalled()
+    expect(adapter.openTaskWindow).toHaveBeenCalledWith({ taskId: 'return-1', module: 'logs' })
+  })
+
+  it('blocks a FIT-AP identity conflict but permits explicit raw-only import', async () => {
+    vi.mocked(api.inspectSitePackage).mockResolvedValue({
+      ...preview(), conflict_count: 1, conflicts: [{
+        conflict_id: 'ap-serial-clash', entity_type: 'ap_entities', entity_id: 'returned-ap',
+        field: '__serial_identity__', base_value: null, local_value: 'local-ap',
+        returned_value: 'returned-ap', resolvable: false,
+      }],
+    })
+    vi.mocked(api.importSite).mockResolvedValue({ task_id: 'return-raw', task_type: 'site_import' })
+    vi.mocked(tasks.getTask).mockResolvedValueOnce({ status: 'COMPLETED' } as never)
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const wrapper = await openReturn()
+    pick(returned)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await chooseTarget(wrapper)
+    await enterPin(wrapper)
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="return-identity-conflict"]').text()).toContain('不能合并设备资料')
+    expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('.raw-only-option input').setValue(true)
+    expect(wrapper.get('[data-testid="return-lldp-preview"]').text()).toContain('不合并 LLDP 历史')
+    expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    await flushPromises()
+    expect(api.importSite).toHaveBeenCalledExactlyOnceWith({
+      package_path: returned, site_id: 'receiver', return_authority: trusted,
+      raw_only: true, conflict_resolutions: [],
+    })
+  })
+
+  it('blocks a pending structured recovery but permits explicit raw-only import', async () => {
+    vi.mocked(api.inspectSitePackage).mockResolvedValue({
+      ...preview(), structured_recovery_pending: true,
+    })
+    vi.mocked(api.importSite).mockResolvedValue({ task_id: 'return-raw', task_type: 'site_import' })
+    vi.mocked(tasks.getTask).mockResolvedValueOnce({ status: 'COMPLETED' } as never)
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const wrapper = await openReturn()
+    pick(returned)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await chooseTarget(wrapper)
+    await enterPin(wrapper)
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="return-recovery-pending"]').text()).toContain('暂不能合并结构化数据')
+    expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    expect(api.importSite).not.toHaveBeenCalled()
+    await wrapper.get('.raw-only-option input').setValue(true)
+    expect(wrapper.get('[data-testid="return-lldp-preview"]').text()).toContain('不合并 LLDP 历史')
+    expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    await flushPromises()
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining('不合并设备资料或 LLDP 历史'),
+      '仅导入已核验的原始数据',
+      expect.objectContaining({ confirmButtonText: '确认仅导入原始数据' }),
+    )
+    expect(api.importSite).toHaveBeenCalledExactlyOnceWith({
+      package_path: returned, site_id: 'receiver', return_authority: trusted,
+      raw_only: true, conflict_resolutions: [],
+    })
+  })
+
+  it.each([true, false])('does not submit a scope changed during confirmation (initial raw-only: %s)', async (rawOnly) => {
+    vi.mocked(api.inspectSitePackage).mockResolvedValue(preview())
+    let accept: (value: never) => void = () => undefined
+    vi.spyOn(ElMessageBox, 'confirm').mockImplementationOnce(() => new Promise((resolve) => { accept = resolve }))
+    const warning = vi.spyOn(ElMessage, 'warning')
+    const wrapper = await openReturn()
+    await chooseTarget(wrapper)
+    pick(returned)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await flushPromises()
+    await enterPin(wrapper)
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    const scope = wrapper.get('.raw-only-option input')
+    if (rawOnly) await scope.setValue(true)
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    await flushPromises()
+    await scope.setValue(!rawOnly)
+    accept('confirm' as never)
+    await flushPromises()
+    expect(api.importSite).not.toHaveBeenCalled()
+    expect(warning).toHaveBeenCalledWith('导入范围已更改，请重新确认。')
+    expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeUndefined()
+  })
+
+  it('reports actual LLDP omissions rather than reusing preview counts', async () => {
+    vi.mocked(api.inspectSitePackage).mockResolvedValue({
+      ...preview(), unsupported_records: 32, deletion_requests: 6,
+      lldp_history: { admitted: 0, already_present: 0, skipped: 2, reason: 'ambiguous_batch' },
+    })
+    vi.mocked(api.importSite).mockResolvedValue({ task_id: 'return-history', task_type: 'site_import' })
+    vi.mocked(tasks.getTask).mockResolvedValueOnce({ status: 'COMPLETED' } as never)
+    vi.mocked(api.getSiteReturnImportReceipt).mockResolvedValue({
+      result: { deletion_requests_ignored: 2, lldp_history: { imported: 0, already_present: 0, skipped: 1, reason: 'existing_history' } },
+    })
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const warning = vi.spyOn(ElMessage, 'warning')
+    const info = vi.spyOn(ElMessage, 'info')
+    const wrapper = await openReturn()
+    pick(returned)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await chooseTarget(wrapper)
+    await enterPin(wrapper)
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('6 项删除标记或基线缺席（不删除）')
+    const previewNotice = wrapper.get('[data-testid="return-lldp-preview"]').text()
+    expect(previewNotice).toContain('2 条 LLDP 历史预计不合并')
+    expect(previewNotice).not.toContain('32')
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    await flushPromises()
+    expect(api.getSiteReturnImportReceipt).toHaveBeenCalledExactlyOnceWith('return-history')
+    expect(info).toHaveBeenCalledWith('本次回传忽略 2 项删除标记或基线缺席记录；接收端未因这些项目删除数据。')
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining('1 条 LLDP 历史未合并（接收局点已有不等价的 LLDP 历史，不覆盖）'))
+  })
+
+  it('distinguishes an existing LLDP event from verified original bytes', async () => {
+    vi.mocked(api.inspectSitePackage).mockResolvedValue({
+      ...preview(), lldp_history: { admitted: 0, already_present: 2, skipped: 0, existing_raw_unverified: 2 },
+    })
+    vi.mocked(api.importSite).mockResolvedValue({ task_id: 'return-existing-lldp', task_type: 'site_import' })
+    vi.mocked(tasks.getTask).mockResolvedValueOnce({ status: 'COMPLETED' } as never)
+    vi.mocked(api.getSiteReturnImportReceipt).mockResolvedValue({
+      result: { lldp_history: { imported: 0, already_present: 2, skipped: 0, existing_raw_unverified: 1 } },
+    })
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const warning = vi.spyOn(ElMessage, 'warning')
+    const wrapper = await openReturn()
+    pick(returned)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await chooseTarget(wrapper)
+    await enterPin(wrapper)
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    const notice = wrapper.get('[data-testid="return-lldp-preview"]').text()
+    expect(notice).toContain('已有等价记录 2 条')
+    expect(notice).toContain('其中 2 条本次未核验原文')
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    await flushPromises()
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining('其中 1 条本次未核验原文'))
+  })
+
+  it('keeps failed and mislabeled previews from submitting or retrying unpinned', async () => {
+    const wrong = { ...trusted, package_sha256: 'b'.repeat(64) }
+    vi.mocked(api.inspectSitePackage).mockRejectedValueOnce(new ApiRequestError(
+      '回传整包 SHA-256 与独立登记不一致', 409, 'SITE_IMPORT_RETURN_AUTHORITY_MISMATCH',
+    )).mockResolvedValueOnce({ ...preview(), target_site_id: 'second' })
+    const wrapper = await openReturn()
+    await chooseTarget(wrapper)
+    pick(returned)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await flushPromises()
+    await enterPin(wrapper, wrong)
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="return-notice"]').text()).toContain('不一致')
+    expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    expect(api.inspectSitePackage).toHaveBeenCalledExactlyOnceWith(returned, 'receiver', wrong, expect.any(AbortSignal))
+    expect(api.importSite).not.toHaveBeenCalled()
+
+    await enterPin(wrapper)
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="return-notice"]').text()).toContain('未确认')
+    expect(api.importSite).not.toHaveBeenCalled()
+  })
+
+  it('does not submit a previously verified bundle if the site context changes during confirmation', async () => {
+    vi.mocked(api.inspectSitePackage).mockResolvedValue(preview())
+    let accept: (value: never) => void = () => undefined
+    vi.spyOn(ElMessageBox, 'confirm').mockImplementationOnce(() => new Promise((resolve) => { accept = resolve }))
+    const wrapper = await openReturn()
+    await chooseTarget(wrapper)
+    pick(returned)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await flushPromises()
+    await enterPin(wrapper)
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="return-verified"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    await flushPromises()
+
+    markSiteContextSwitching()
+    setActiveSiteContext({ site_id: 'demo', revision: 'reopened-active-scope' })
+    accept('confirm' as never)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeDefined()
+    expect(api.importSite).not.toHaveBeenCalled()
+  })
+
+  it('refuses a lightweight file in this flow and invalidates a submission rejected by the backend', async () => {
+    vi.mocked(api.inspectSitePackage).mockResolvedValue(preview())
+    vi.mocked(api.importSite).mockRejectedValueOnce(new ApiRequestError(
+      '回传整包 SHA-256 与独立登记不一致', 409, 'SITE_IMPORT_RETURN_AUTHORITY_MISMATCH',
+    ))
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const wrapper = await openReturn()
+    await chooseTarget(wrapper)
+    await enterPin(wrapper)
+    pick('C:/packages/train-run.zip')
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="return-notice"]').text()).toContain('.ncresult')
+    expect(wrapper.get('[data-testid="return-inspect"]').attributes('disabled')).toBeDefined()
+    expect(api.inspectSitePackage).not.toHaveBeenCalled()
+
+    pick(returned)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    await flushPromises()
+    expect(api.importSite).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ return_authority: trusted }))
+    expect(wrapper.get('[data-testid="return-notice"]').text()).toContain('重新核验')
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    expect(api.importSite).toHaveBeenCalledOnce()
+    expect(adapter.openTaskWindow).not.toHaveBeenCalled()
+  })
+
+  it('invalidates on target, package, all four fields, committed context and delayed responses', async () => {
+    vi.mocked(api.inspectSitePackage).mockImplementation(async (_path, target) => preview(target))
+    const wrapper = await openReturn()
+    await chooseTarget(wrapper)
+    pick(returned)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await flushPromises()
+    await enterPin(wrapper)
+
+    async function inspect() {
+      await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeUndefined()
+    }
+    function invalidated() {
+      expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeDefined()
+      expect(wrapper.find('[data-testid="return-verified"]').exists()).toBe(false)
+    }
+
+    for (const [selector, value] of [
+      ['return-sha', trusted.package_sha256], ['return-site-uuid', trusted.site_uuid],
+      ['return-baseline', trusted.baseline_id], ['return-source-package', trusted.source_package_id],
+    ]) {
+      await inspect()
+      const input = wrapper.get(`[data-testid="${selector}"]`)
+      await input.setValue('incorrect')
+      invalidated()
+      await input.setValue(value)
+      invalidated() // reverting a field does not resurrect old confirmation
+    }
+    await inspect()
+    await chooseTarget(wrapper, 'second')
+    invalidated()
+    await inspect()
+    pick(otherFile)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await flushPromises()
+    invalidated()
+
+    let completeOld: (value: api.SitePackageInspection) => void = () => undefined
+    vi.mocked(api.inspectSitePackage).mockImplementationOnce(() => new Promise((resolve) => { completeOld = resolve }))
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    const oldSignal = vi.mocked(api.inspectSitePackage).mock.lastCall?.[3]
+    expect(oldSignal?.aborted).toBe(false)
+    markSiteContextSwitching()
+    await flushPromises()
+    expect(oldSignal?.aborted).toBe(true)
+    setActiveSiteContext({ site_id: 'second', revision: 'changed' })
+    completeOld(preview('second'))
+    await flushPromises()
+    invalidated()
+    await inspect()
+    window.dispatchEvent(new CustomEvent('netconsole:current-site-changed'))
+    await flushPromises()
+    invalidated()
+    expect(api.importSite).not.toHaveBeenCalled()
+  })
+})
+
+
+describe('mature site storage in V2 product', () => {
+  const siteA = '9007199254740993'
+  const launchA = 'a'.repeat(32)
+  const siteB = '7'
+  const launchB = 'b'.repeat(32)
+  function bind(siteId: string, launchId: string, displayName: string) {
+    runtimeConfig.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { siteId, launchId } })
+    vi.mocked(integer.getIntegerRuntimeReady).mockResolvedValue({
+      model: 'netconsole-v2-integer', schema_version: 1, status: 'ready',
+      profile: 'persistent-readonly', site_id: siteId, launch_id: launchId,
+    })
+    vi.mocked(integer.getIntegerCatalogSiteProfile).mockResolvedValue({
+      site_id: siteId, launch_id: launchId, site_profile: { site_id: siteId, display_name: displayName, line_org_id: 1 },
+    })
+  }
+  it('shows trusted current site and directs switching to actual native menu without legacy API or exposed internal IDs', async () => {
+    setSiteContextMode('v2-product')
+    bind(siteA, launchA, '杭州9号线')
+    const wrapper = mountPanel({ global: { directives: { loading: () => undefined } } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('杭州9号线')
+    expect(wrapper.text()).toContain('局点”菜单')
+    expect(wrapper.text()).not.toContain(siteA)
+    expect(wrapper.text()).not.toContain(launchA)
+    expect(wrapper.find('[data-testid="create-site"]').exists()).toBe(false)
+    expect(api.listSites).not.toHaveBeenCalled()
+    expect(api.getDataRoot).not.toHaveBeenCalled()
+    await (wrapper.vm as unknown as { requestSwitch: (value: string) => Promise<void> }).requestSwitch(siteB)
+    expect(api.activateSite).not.toHaveBeenCalled()
+    expect(adapter.restartBackend).not.toHaveBeenCalled()
+    emitRuntimeState('starting')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('杭州9号线')
+    bind(siteB, launchB, '杭州10号线')
+    emitRuntimeState('ready')
+    await flushPromises()
+    expect(wrapper.text()).toContain('杭州10号线')
+    expect(wrapper.text()).not.toContain('杭州9号线')
+    bind(siteA, 'c'.repeat(32), '杭州9号线')
+    emitRuntimeState('ready')
+    await flushPromises()
+    expect(wrapper.text()).toContain('杭州9号线')
+    expect(wrapper.text()).not.toContain('杭州10号线')
+    expect(api.listSites).not.toHaveBeenCalled()
+  })
+  it('creates a new integer site from name only and confirmed active primary without legacy calls',async()=>{
+    setSiteContextMode('v2-product')
+    bind(siteA,launchA,'杭州9号线')
+    vi.mocked(integer.getIntegerRuntimeReady).mockResolvedValue({
+      model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',
+      site_id:siteA,launch_id:launchA,site_create_enabled:true,
+    })
+    const prompt=vi.spyOn(ElMessageBox,'prompt').mockResolvedValue({value:'测试新局点',action:'confirm'} as never)
+    vi.spyOn(ElMessageBox,'confirm').mockResolvedValueOnce('confirm' as never)
+    vi.mocked(integer.createIntegerProductSite).mockResolvedValue({site_id:siteA,launch_id:launchA,created_site_id:'9007199254740994',restart_required:true})
+    const wrapper=mountPanel({global:{directives:{loading:()=>undefined}}})
+    await flushPromises()
+    await wrapper.get('[data-testid="create-product-site"]').trigger('click')
+    await flushPromises()
+    expect(prompt).toHaveBeenCalledTimes(1)
+    expect(integer.createIntegerProductSite).toHaveBeenCalledWith(siteA,launchA,'测试新局点')
+    expect(api.createSite).not.toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain('9007199254740994')
+  })
+  it('renames the exact active V2 site through native API and refreshes its displayed label',async()=>{
+    setSiteContextMode('v2-product')
+    bind(siteA,launchA,'杭州9号线')
+    vi.mocked(integer.getIntegerRuntimeReady).mockResolvedValue({
+      model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',
+      site_id:siteA,launch_id:launchA,site_rename_enabled:true,
+    })
+    vi.spyOn(ElMessageBox,'prompt').mockResolvedValue({value:'杭州9号线维护局点',action:'confirm'} as never)
+    vi.spyOn(ElMessageBox,'confirm').mockResolvedValueOnce('confirm' as never)
+    vi.mocked(integer.renameIntegerProductSite).mockImplementation(async()=>{
+      vi.mocked(integer.getIntegerCatalogSiteProfile).mockResolvedValue({
+        site_id:siteA,launch_id:launchA,site_profile:{site_id:siteA,display_name:'杭州9号线维护局点',line_org_id:1},
+      })
+      return {site_id:siteA,launch_id:launchA,display_name:'杭州9号线维护局点'}
+    })
+    const wrapper=mountPanel({global:{directives:{loading:()=>undefined}}})
+    await flushPromises()
+    await wrapper.get('[data-testid="rename-product-site"]').trigger('click')
+    await flushPromises()
+    expect(integer.renameIntegerProductSite).toHaveBeenCalledWith(siteA,launchA,'杭州9号线','杭州9号线维护局点')
+    expect(wrapper.text()).toContain('杭州9号线维护局点')
+    expect(api.updateSite).not.toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain(siteA)
+  })
+  it('performs only an explicit scoped database health check and shows timeout/issue without claiming Raw completeness',async()=>{
+    setSiteContextMode('v2-product')
+    bind(siteA,launchA,'杭州9号线')
+    vi.mocked(integer.getIntegerRuntimeReady).mockResolvedValue({
+      model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',
+      site_id:siteA,launch_id:launchA,site_health_check_enabled:true,
+    })
+    vi.spyOn(ElMessageBox,'confirm').mockResolvedValueOnce('confirm' as never)
+    vi.mocked(integer.checkIntegerSiteDatabaseHealth).mockResolvedValue({site_id:siteA,launch_id:launchA,
+      scope:'SQLITE_STRUCTURE_AND_LOCAL_FOREIGN_KEYS_ONLY',checked_at:'2026-12-23T05:10:00Z',volume:{total_bytes:1048576,free_bytes:524288},databases:[
+        {domain:'static',bytes:4096,status:'OK'},{domain:'dynamic',bytes:4096,status:'OK'},
+        {domain:'tasks',bytes:8192,status:'ISSUES'},{domain:'history',bytes:8192,status:'TIMEOUT'},
+      ]})
+    const wrapper=mountPanel({global:{directives:{loading:()=>undefined}}})
+    await flushPromises()
+    expect(integer.checkIntegerSiteDatabaseHealth).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="check-product-databases"]').trigger('click')
+    await flushPromises()
+    expect(integer.checkIntegerSiteDatabaseHealth).toHaveBeenCalledWith(siteA,launchA,expect.any(AbortSignal))
+    const report=wrapper.get('[data-testid="product-db-health"]').text()
+    expect(report).toContain('发现结构或外键问题（未修复）')
+    expect(report).toContain('检查超时（未验收）')
+    expect(report).toContain('不是 Raw 或整站历史完整性验收')
+    expect(report).toContain('四库主文件合计：24.0 KB')
+    expect(report).toContain('整个卷，不是局点总占用')
+    expect(adapter.writeClipboardText).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="copy-product-db-health"]').trigger('click')
+    await flushPromises()
+    const saved=JSON.parse(adapter.writeClipboardText.mock.lastCall![0])
+    expect(saved.site_name).toBe('杭州9号线')
+    expect(saved.database_main_file_bytes).toBe(24576)
+    expect(saved.volume).toEqual({total_bytes:1048576,free_bytes:524288})
+    expect(saved.databases.map((row:{status:string})=>row.status)).toEqual(['OK','OK','ISSUES','TIMEOUT'])
+    expect(saved.site_id).toBeUndefined()
+    expect(saved.launch_id).toBeUndefined()
+    emitRuntimeState('starting')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="copy-product-db-health"]').exists()).toBe(false)
+    expect(api.auditSite).not.toHaveBeenCalled()
+  })
+  it('releases a health read on runtime rebind and never lets its old same-scope result overwrite a newer check',async()=>{
+    setSiteContextMode('v2-product')
+    bind(siteA,launchA,'杭州9号线')
+    vi.mocked(integer.getIntegerRuntimeReady).mockResolvedValue({
+      model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',
+      site_id:siteA,launch_id:launchA,site_health_check_enabled:true,
+    })
+    vi.spyOn(ElMessageBox,'confirm').mockResolvedValue('confirm' as never)
+    type Health=Awaited<ReturnType<typeof integer.checkIntegerSiteDatabaseHealth>>
+    const make=(bytes:number):Health=>({site_id:siteA,launch_id:launchA,
+      scope:'SQLITE_STRUCTURE_AND_LOCAL_FOREIGN_KEYS_ONLY',checked_at:'2026-12-23T05:10:00Z',volume:null,
+      databases:(['static','dynamic','tasks','history'] as const).map(domain=>({domain,bytes,status:'OK'}))})
+    let resolveOld!:(value:Health)=>void
+    let resolveNew!:(value:Health)=>void
+    vi.mocked(integer.checkIntegerSiteDatabaseHealth)
+      .mockImplementationOnce(()=>new Promise(resolve=>{resolveOld=resolve}))
+      .mockImplementationOnce(()=>new Promise(resolve=>{resolveNew=resolve}))
+    const wrapper=mountPanel({global:{directives:{loading:()=>undefined}}})
+    await flushPromises()
+    await wrapper.get('[data-testid="check-product-databases"]').trigger('click')
+    await flushPromises()
+    const stale=vi.mocked(integer.checkIntegerSiteDatabaseHealth).mock.lastCall?.[2]
+    expect(stale?.aborted).toBe(false)
+    expect(wrapper.get('[data-testid="check-product-databases"]').attributes('disabled')).toBeDefined()
+    emitRuntimeState('starting')
+    await flushPromises()
+    expect(stale?.aborted).toBe(true)
+    // The same scope can be exposed again; request identity, not ids alone, must decide.
+    emitRuntimeState('ready')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="check-product-databases"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-testid="check-product-databases"]').trigger('click')
+    await flushPromises()
+    const fresh=vi.mocked(integer.checkIntegerSiteDatabaseHealth).mock.lastCall?.[2]
+    expect(fresh?.aborted).toBe(false)
+    resolveOld(make(1024))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="product-db-health"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="check-product-databases"]').attributes('disabled')).toBeDefined()
+    resolveNew(make(2048))
+    await flushPromises()
+    expect(wrapper.get('[data-testid="product-db-health"]').text()).toContain('四库主文件合计：8.0 KB')
+    expect(wrapper.get('[data-testid="check-product-databases"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+  it('invalidates health confirmation before a request and aborts an outstanding read on unmount',async()=>{
+    setSiteContextMode('v2-product')
+    bind(siteA,launchA,'杭州9号线')
+    vi.mocked(integer.getIntegerRuntimeReady).mockResolvedValue({
+      model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',
+      site_id:siteA,launch_id:launchA,site_health_check_enabled:true,
+    })
+    let confirmOld!:(value:never)=>void
+    vi.spyOn(ElMessageBox,'confirm').mockImplementationOnce(()=>new Promise(resolve=>{confirmOld=resolve as (value:never)=>void}))
+    const wrapper=mountPanel({global:{directives:{loading:()=>undefined}}})
+    await flushPromises()
+    await wrapper.get('[data-testid="check-product-databases"]').trigger('click')
+    emitRuntimeState('starting')
+    await flushPromises()
+    emitRuntimeState('ready')
+    await flushPromises()
+    confirmOld('confirm' as never)
+    await flushPromises()
+    expect(integer.checkIntegerSiteDatabaseHealth).not.toHaveBeenCalled()
+    vi.spyOn(ElMessageBox,'confirm').mockResolvedValueOnce('confirm' as never)
+    vi.mocked(integer.checkIntegerSiteDatabaseHealth).mockImplementationOnce(()=>new Promise(()=>{}))
+    await wrapper.get('[data-testid="check-product-databases"]').trigger('click')
+    await flushPromises()
+    const signal=vi.mocked(integer.checkIntegerSiteDatabaseHealth).mock.lastCall?.[2]
+    expect(signal?.aborted).toBe(false)
+    wrapper.unmount()
+    expect(signal?.aborted).toBe(true)
+  })
+  it('disables refresh while rebinding and drops an old delayed profile even if its previous binding still exists', async () => {
+    setSiteContextMode('v2-product')
+    bind(siteA, launchA, '杭州9号线')
+    let resolveOld!: (value: Awaited<ReturnType<typeof integer.getIntegerCatalogSiteProfile>>) => void
+    vi.mocked(integer.getIntegerCatalogSiteProfile).mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve }))
+    const wrapper = mountPanel({ global: { directives: { loading: () => undefined } } })
+    await flushPromises()
+    const staleSignal = vi.mocked(integer.getIntegerCatalogSiteProfile).mock.lastCall?.[1]?.signal
+    const readyReadCount = vi.mocked(integer.getIntegerRuntimeReady).mock.calls.length
+    emitRuntimeState('starting')
+    await flushPromises()
+    expect(staleSignal?.aborted).toBe(true)
+    expect(wrapper.get('[data-testid="refresh-product-site"]').attributes('disabled')).toBeDefined()
+    // Exposed refresh via parent may still be called while the UI button is disabled.
+    await (wrapper.vm as unknown as { reload: () => Promise<void> }).reload()
+    resolveOld({ site_id: siteA, launch_id: launchA, site_profile: { site_id: siteA, display_name: '旧响应', line_org_id: 1 } })
+    await flushPromises()
+    expect(vi.mocked(integer.getIntegerRuntimeReady).mock.calls).toHaveLength(readyReadCount)
+    expect(wrapper.text()).not.toContain('旧响应')
+    expect(wrapper.text()).toContain('暂不可读取')
+    bind(siteB, launchB, '杭州10号线')
+    emitRuntimeState('ready')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="refresh-product-site"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).toContain('杭州10号线')
+    expect(wrapper.text()).not.toContain('旧响应')
+    expect(api.listSites).not.toHaveBeenCalled()
+  })
+
+  it('rejects a foreign response and stays in V2 mode if the binding disappears', async () => {
+    setSiteContextMode('v2-product')
+    bind(siteA, launchA, '杭州9号线')
+    vi.mocked(integer.getIntegerCatalogSiteProfile).mockResolvedValue({
+      site_id: siteB, launch_id: launchB, site_profile: { site_id: siteB, display_name: 'Foreign site', line_org_id: 1 },
+    })
+    const wrapper = mountPanel({ global: { directives: { loading: () => undefined } } })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('Foreign site')
+    expect(wrapper.text()).toContain('当前局点读取失败')
+    runtimeConfig.mockReturnValue({ hostType: 'electron' })
+    emitRuntimeState('ready')
+    await flushPromises()
+    expect(wrapper.text()).toContain('当前 V2 局点尚未就绪')
+    expect(api.listSites).not.toHaveBeenCalled()
+    expect(api.getDataRoot).not.toHaveBeenCalled()
   })
 })

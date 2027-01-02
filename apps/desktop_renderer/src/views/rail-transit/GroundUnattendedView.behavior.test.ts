@@ -92,7 +92,7 @@ vi.mock('vue-router', async (importOriginal) => {
   const actual = await importOriginal<typeof import('vue-router')>()
   return { ...actual, useRouter: () => ({ push: vi.fn() }) }
 })
-vi.mock('../../platform/runtime', () => ({ downloadBackendResource: api.downloadBackendResource }))
+vi.mock('../../platform/runtime', () => ({ downloadBackendResource: api.downloadBackendResource, getRuntimeConfig: () => ({ hostType: 'browser' }), onPlatformRuntimeStatusChanged: () => () => undefined }))
 vi.mock('../../components/ground-unattended/GroundPingChart.vue', async () => {
   const { defineComponent, h } = await import('vue')
   return { default: defineComponent(() => () => h('div', { class: 'ground-ping-chart' })) }
@@ -120,6 +120,8 @@ import { ApiRequestError } from '../../api/client'
 import { SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 import { setRendererFeaturesForTest } from '../../features'
 import { GROUND_TAB_FEATURES } from './groundFeatures'
+import { useGroundContext } from './useGroundUnattended'
+import type { GroundArchiveDetail } from '../../types/groundUnattended'
 
 const passthrough = defineComponent({
   inheritAttrs: false,
@@ -352,6 +354,8 @@ function mountPage(component = GroundUnattendedView) {
 beforeEach(() => {
   setRendererFeaturesForTest(Object.fromEntries([...Object.values(GROUND_TAB_FEATURES), 'capability.ground_unattended.quick_ping', 'capability.ground_unattended.history_export'].map((id) => [id, { visible: true, enabled: true }])))
   vi.clearAllMocks()
+  api.getGroundArchiveDetail.mockReset()
+  api.verifyGroundArchive.mockReset()
   api.deleteGroundRunHistory.mockResolvedValue({
     accepted: true,
     state: 'WAITING_WINDOW',
@@ -648,6 +652,38 @@ describe('Ground unattended page loading behavior', () => {
     expect(view.profile.syslog_server_ip).toBe('10.8.0.3')
     expect(view.startBlockedReason).toContain('当前不属于本机')
     wrapper.unmount()
+  })
+
+  it('updates the packet chart subtitle when automatic refresh is turned off or paused', async () => {
+    api.getGroundStatus.mockResolvedValue({ ...status(), state: 'RUNNING', service_state: 'RUNNING', active_run_id: 'run-active', active_run_state: 'RUNNING' })
+    api.getGroundPingSeries.mockResolvedValue(pingSeries([pingPoint('sample', '2026-07-30T08:00:02+08:00', 1)]))
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      const view = wrapper.vm as unknown as {
+        showPingSeries: (row: ReturnType<typeof pingTarget>) => Promise<void>
+        pingAutoRefresh: boolean
+        pingPaused: boolean
+      }
+      await view.showPingSeries(pingTarget())
+      await flushPromises()
+      const subtitle = () => wrapper.get('[window-id="ground-ping-series"]').attributes('subtitle')
+      expect(subtitle()).toContain('实时增量')
+      view.pingAutoRefresh = false
+      await wrapper.vm.$nextTick()
+      expect(subtitle()).toContain('自动刷新已关闭')
+      expect(subtitle()).not.toContain('实时增量')
+      view.pingAutoRefresh = true
+      view.pingPaused = true
+      await wrapper.vm.$nextTick()
+      expect(subtitle()).toContain('实时刷新已暂停')
+      view.pingPaused = false
+      await wrapper.vm.$nextTick()
+      expect(subtitle()).toContain('实时增量')
+      await view.showPingSeries(pingTarget({ run_id: 'run-historical' }))
+      await flushPromises()
+      expect(subtitle()).toContain('历史静态数据')
+    } finally { wrapper.unmount() }
   })
 
   it('merges incremental Ping samples without duplicates and sorts late samples', async () => {
@@ -1415,6 +1451,449 @@ describe('Ground unattended page loading behavior', () => {
     await flushPromises()
 
     expect(view.syslogAutoRefresh).toBe(false)
+    wrapper.unmount()
+  })
+
+  function archiveDetail(id: string, site = 'line-12'): GroundArchiveDetail {
+    return {
+      archive: {
+        archive_id: id, run_id: 'run-' + id, site_id: site, run_date: '2026-12-19',
+        actual_started_at: '', actual_ended_at: '', mainline_train_count: 0, ping_target_count: 0,
+        ping_sample_count: 0, covered_train_count: 0, session_count: 0, complete_session_count: 0,
+        partial_session_count: 0, syslog_record_count: 0, archive_size_bytes: 9,
+        sha256: 'previous-zip-sha', manifest_sha256: 'previous-manifest-sha', archive_status: 'READY',
+        file_count: 0, integrity_status: 'READY', retention_until: '', summary: {}, message: '',
+        created_at: '', updated_at: '',
+      },
+      files: [],
+      validation: {
+        status: 'READY', checked_at: '2026-12-19T12:00:00Z', archive_size_bytes: 9,
+        archive_sha256: 'previous-zip-sha', manifest_sha256: 'previous-manifest-sha',
+        file_count: 0, legacy_manifest: false, message: '上次 ZIP 校验通过',
+      },
+    }
+  }
+
+  function mountArchiveReplay() {
+    let activeSite = 'line-12'
+    const ArchiveDriver = defineComponent({
+      name: 'ArchivePage',
+      setup() {
+        const { showArchive } = useGroundContext()
+        return () => h('div', ['a', 'b'].map(id => h('button', {
+          'data-testid': 'open-archive-' + id,
+          onClick: () => showArchive(archiveDetail(id, activeSite).archive),
+        }, id)))
+      },
+    })
+    const DialogStub = defineComponent({
+      props: { modelValue: Boolean },
+      setup(props, { slots }) {
+        return () => props.modelValue ? h('section', { 'data-testid': 'archive-dialog' }, [
+          slots.default?.(), slots.footer?.(),
+        ]) : null
+      },
+    })
+    const ButtonStub = defineComponent({
+      inheritAttrs: false,
+      props: { disabled: Boolean, loading: Boolean },
+      setup(props, { slots }) {
+        const attrs = useAttrs()
+        return () => h('button', { ...attrs, disabled: props.disabled || props.loading }, slots.default?.())
+      },
+    })
+    const wrapper = mount(GroundUnattendedReplayView, {
+      global: { stubs: { ...stubs, ElDialog: DialogStub, ElButton: ButtonStub, ArchivePage: ArchiveDriver },
+        directives: { loading: {} } },
+    })
+    return { wrapper, siteChanged(site: string) {
+      activeSite = site
+      window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, { detail: { siteId: site } }))
+    } }
+  }
+
+  it.each([
+    [new ApiRequestError('ARCHIVE FAILURE', 409, 'ARCHIVE_INTEGRITY_FAILED'), '当前 ZIP 未通过完整性校验'],
+    [new ApiRequestError('OFFLINE', 0, 'NETWORK_ERROR'), '本次未能确认归档完整性'],
+  ])('separates catalog and current ZIP after a failed archive recheck: %s', async (reason, label) => {
+    api.getGroundArchiveDetail.mockResolvedValue(archiveDetail('a'))
+    api.verifyGroundArchive.mockRejectedValueOnce(reason).mockResolvedValueOnce(archiveDetail('a'))
+    const { wrapper } = mountArchiveReplay()
+    await flushPromises()
+    await wrapper.get('[data-testid="open-archive-a"]').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.get('[data-testid="archive-dialog"]')
+    const button = (text: string) => dialog.findAll('button').find(item => item.text() === text)!
+    expect(dialog.text()).toContain('上次 ZIP 校验通过')
+    await button('重新校验').trigger('click')
+    await flushPromises()
+    expect(dialog.get('[data-testid="ground-archive-verification"]').text()).toContain(label)
+    expect(dialog.get('[label="目录登记状态"]').text()).toBe('已登记')
+    expect(dialog.text()).not.toContain('上次 ZIP 校验通过')
+    expect(dialog.text()).toContain('run-a')
+    expect((button('下载原始 ZIP').element as HTMLButtonElement).disabled).toBe(true)
+    expect((button('下载 JSON').element as HTMLButtonElement).disabled).toBe(false)
+    await button('重新校验').trigger('click')
+    await flushPromises()
+    expect(dialog.find('[data-testid="ground-archive-verification"]').exists()).toBe(false)
+    expect(dialog.text()).toContain('上次 ZIP 校验通过')
+    expect((button('下载原始 ZIP').element as HTMLButtonElement).disabled).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each([false, true])('discards a late archive verification on a new selection (site change: %s)', async (changeSite) => {
+    api.getGroundArchiveDetail.mockResolvedValueOnce(archiveDetail('a'))
+      .mockResolvedValueOnce(archiveDetail('b', changeSite ? 'line-other' : 'line-12'))
+    let resolveCheck!: (detail: GroundArchiveDetail) => void
+    api.verifyGroundArchive.mockImplementation(() => new Promise(resolve => { resolveCheck = resolve }))
+    const { wrapper, siteChanged } = mountArchiveReplay()
+    await flushPromises()
+    await wrapper.get('[data-testid="open-archive-a"]').trigger('click')
+    await flushPromises()
+    const dialog = () => wrapper.get('[data-testid="archive-dialog"]')
+    await dialog().findAll('button').find(button => button.text() === '重新校验')!.trigger('click')
+    await flushPromises()
+    expect(dialog().text()).toContain('正在复核当前 ZIP')
+    if (changeSite) siteChanged('line-other')
+    await flushPromises()
+    await wrapper.get('[data-testid="open-archive-b"]').trigger('click')
+    await flushPromises()
+    expect(dialog().text()).toContain('run-b')
+    resolveCheck(archiveDetail('a'))
+    await flushPromises()
+    expect(dialog().text()).toContain('run-b')
+    expect(dialog().text()).not.toContain('run-a')
+    wrapper.unmount()
+  })
+
+  function scheduledFailure(kind = 'RAW_INCOMPLETE', overrides: Record<string, unknown> = {}) {
+    return {
+      operation_id: 'op-night', site_id: 'line-12', run_id: 'run-night',
+      operation_type: 'STOP_AND_ARCHIVE', operation_state: 'FAILED', operation_stage: 'FAILED',
+      stop_trigger: 'SCHEDULE_END', progress_percent: 100,
+      completed_at: new Date(Date.now() - 4 * 60 * 60 * 1_000).toISOString(),
+      archive_outcome: { kind }, result_summary: {},
+      ...overrides,
+    }
+  }
+
+  function nightStatus(overrides: Record<string, unknown> = {}) {
+    return { ...status(), latest_run_id: 'run-night', latest_operation_id: 'op-night', latest_operation_state: 'FAILED', ...overrides }
+  }
+
+  it.each(['RAW_INCOMPLETE', 'PROJECTION_DEFERRED'])('shows a same-run historical day-end %s after a cold page open', async (kind) => {
+    api.getGroundStatus.mockResolvedValue(nightStatus({ latest_archive_status: 'READY' }))
+    api.getGroundOperation.mockResolvedValue(scheduledFailure(kind))
+    api.listGroundRuns.mockResolvedValue({
+      items: [{ site_id: 'line-other', run_id: 'run-night', archive_status: 'READY', archive_id: 'another-site-ready' }],
+      total: 1,
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    const notice = wrapper.get('[data-testid="ground-archive-outcome"]')
+    expect(notice.text()).toContain('上次自动日终')
+    expect(notice.text()).toContain('不表示当前恢复状态')
+    expect(notice.text()).toContain('run-night')
+    expect(api.listGroundRuns).toHaveBeenCalledWith(expect.objectContaining({ signal: expect.anything() }), 1)
+    expect(api.stopAndArchiveGroundRun).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each(['too old', 'manual', 'different run', 'different site', 'same run READY', 'newer operation'])(
+    'does not resurrect a day-end notice for %s', async (scenario) => {
+      const overrides = scenario === 'too old'
+        ? { completed_at: new Date(Date.now() - 25 * 60 * 60 * 1_000).toISOString() }
+        : scenario === 'manual' ? { stop_trigger: 'USER_STOP_AND_ARCHIVE' }
+        : scenario === 'different run' ? { run_id: 'older-run' }
+        : scenario === 'different site' ? { site_id: 'line-old' }
+        : {}
+      const scenarioId = scenario === 'same run READY' ? 'op-ready-cold' : 'op-night'
+      api.getGroundStatus.mockResolvedValue(nightStatus({ latest_operation_id: scenario === 'newer operation' ? 'op-newer' : scenarioId }))
+      api.getGroundOperation.mockResolvedValue(scheduledFailure('RAW_INCOMPLETE', { ...overrides, operation_id: scenarioId }))
+      if (scenario === 'same run READY') {
+        api.listGroundRuns.mockResolvedValue({
+          items: [{ site_id: 'line-12', run_id: 'run-night', archive_id: 'ready-night', archive_status: 'READY' }],
+          total: 1,
+        })
+      }
+      const wrapper = mountPage()
+      await flushPromises()
+      expect(wrapper.find('[data-testid="ground-archive-outcome"]').exists()).toBe(false)
+      wrapper.unmount()
+    },
+  )
+
+  it('removes the historical notice when the same run later has a READY receipt', async () => {
+    api.getGroundStatus.mockResolvedValue(nightStatus({ latest_operation_id: 'op-ready-transition' }))
+    api.getGroundOperation.mockResolvedValue(scheduledFailure('RAW_INCOMPLETE', { operation_id: 'op-ready-transition' }))
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ground-archive-outcome"]').exists()).toBe(true)
+    api.listGroundRuns.mockResolvedValue({
+      items: [{ site_id: 'line-12', run_id: 'run-night', archive_status: 'READY', archive_id: 'ready-night' }],
+      total: 1,
+    })
+    const view = wrapper.vm as unknown as { loadOperation: () => Promise<void> }
+    await view.loadOperation()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ground-archive-outcome"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('remembers closing the scheduled notice across sites and page mounts without hiding another site', async () => {
+    let currentSite = 'line-12'
+    api.getGroundStatus.mockImplementation(async () => nightStatus({ site_id: currentSite, latest_operation_id: 'op-close-night' }))
+    api.getGroundOperation.mockImplementation(async () => scheduledFailure('RAW_INCOMPLETE', { site_id: currentSite, operation_id: 'op-close-night' }))
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ground-archive-outcome"]').exists()).toBe(true)
+    const view = wrapper.vm as unknown as { dismissOperation: () => void }
+    view.dismissOperation()
+
+    currentSite = 'line-10'
+    window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, { detail: { siteId: currentSite } }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ground-archive-outcome"]').exists()).toBe(true)
+
+    currentSite = 'line-12'
+    window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, { detail: { siteId: currentSite } }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ground-archive-outcome"]').exists()).toBe(false)
+    wrapper.unmount()
+
+    const reopened = mountPage()
+    await flushPromises()
+    expect(reopened.find('[data-testid="ground-archive-outcome"]').exists()).toBe(false)
+    reopened.unmount()
+  })
+
+  it.each([
+    ['PROJECTION_DEFERRED', '原文已保存，结构化解析待恢复', 'SYSLOG_PROJECTION_DEFERRED'],
+    ['RAW_INCOMPLETE', '原始记录有缺口或尚未确认', 'SYSLOG_RAW_INCOMPLETE'],
+  ])('keeps the stop warning separate from %s without echoing raw diagnostics', async (kind, text, syslogCode) => {
+    api.getGroundStatus.mockResolvedValue({
+      ...status(), latest_operation_id: 'op-mixed', latest_operation_state: 'FAILED',
+    })
+    api.getGroundOperation.mockResolvedValue({
+      operation_id: 'op-mixed', site_id: 'line-12', run_id: 'run-mixed',
+      operation_type: 'STOP_AND_ARCHIVE', operation_state: 'FAILED', operation_stage: 'FAILED',
+      completed_at: new Date().toISOString(), progress_percent: 100,
+      failure_code: 'AC_POLLER_STOP_TIMEOUT', failure_reason: 'private failure reason',
+      archive_outcome: { kind },
+      result_summary: { stop_failures: [
+        { component: 'ac_resident_poller', code: 'AC_POLLER_STOP_TIMEOUT', message: 'private poller diagnostic' },
+        { component: 'ac_resident_poller', code: 'AC_POLLER_STOP_TIMEOUT' },
+        { component: 'syslog', code: syslogCode },
+        { component: 'other', code: 'DEEP_COLLECTION_STOP_TIMEOUT' },
+        null,
+      ] },
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    const warning = wrapper.get('[data-testid="ground-additional-stop-warning"]')
+    expect(warning.text()).toContain('部分采集组件未确认安全停机')
+    expect(warning.findAll('li').map(item => item.text())).toEqual(['AC 常驻轮询未确认停止'])
+    expect(wrapper.get('[data-testid="ground-archive-outcome"]').text()).toContain(text)
+    expect(wrapper.text()).not.toContain('private poller diagnostic')
+    expect(wrapper.text()).not.toContain('private failure reason')
+    expect(wrapper.text()).not.toContain('归档目录已登记')
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['OWNERSHIP_CONFLICT', '归档被原文归属保护阻止'],
+    ['ZIP_FAILED', '归档 ZIP 生成或校验失败'],
+    ['PROJECTION_DEFERRED', '原文已保存，结构化解析待恢复'],
+    ['RAW_INCOMPLETE', '原始记录有缺口或尚未确认'],
+    ['READY', '归档目录已登记'],
+  ])('renders the persisted archive kind %s in the real stop panel', async (kind, text) => {
+    const operationState = kind === 'READY' ? 'COMPLETED' : 'FAILED'
+    api.getGroundStatus.mockResolvedValue({
+      ...status(), latest_operation_id: 'op-newer', latest_operation_state: operationState,
+    })
+    api.getGroundOperation.mockResolvedValue({
+      operation_id: 'op-newer', site_id: 'line-12', run_id: 'run-newer',
+      operation_type: 'STOP_AND_ARCHIVE', operation_state: operationState,
+      operation_stage: operationState, progress_percent: 100,
+      completed_at: new Date(Date.now() - (kind === 'OWNERSHIP_CONFLICT' ? 120_000 : 0)).toISOString(),
+      failure_code: kind === 'READY' ? '' : 'GROUND_UNATTENDED_ARCHIVE_FAILED',
+      archive_outcome: kind === 'OWNERSHIP_CONFLICT'
+        ? { kind, conflicting_run_ids: ['run-older', '/private/path', 'run-newer'] }
+        : { kind },
+      message: 'legacy message', failure_reason: 'do not surface arbitrary contents in typed notice',
+      result_summary: { raw_text: 'private raw test marker', path: '/private/path' },
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    const notice = wrapper.get('[data-testid="ground-archive-outcome"]')
+    expect(wrapper.find('[data-testid="ground-additional-stop-warning"]').exists()).toBe(false)
+    expect(notice.text()).toContain(text)
+    expect(notice.text()).toContain('run-newer')
+    expect(notice.text()).not.toContain('/private/path')
+    expect(notice.text()).not.toContain('private raw test marker')
+    if (kind === 'OWNERSHIP_CONFLICT') {
+      expect(notice.text()).toContain('run-older')
+      expect(notice.text()).toContain('未发布归档 ZIP')
+      expect(notice.text()).toContain('未自动清理')
+      expect(notice.text()).not.toContain('归档目录已登记')
+      const view = wrapper.vm as unknown as { dismissOperation: () => void; loadOperation: () => Promise<void> }
+      view.dismissOperation()
+      await view.loadOperation()
+      await flushPromises()
+      expect(wrapper.find('[data-testid="ground-archive-outcome"]').exists()).toBe(false)
+    }
+    expect(api.stopAndArchiveGroundRun).not.toHaveBeenCalled()
+    expect(api.downloadBackendResource).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('abandons an in-flight old-site ownership notice after switching sites', async () => {
+    function archivedConflict(operationId: string, siteId: string, runId: string) {
+      return {
+        operation_id: operationId, site_id: siteId, run_id: runId,
+        operation_type: 'STOP_AND_ARCHIVE', operation_state: 'FAILED', operation_stage: 'FAILED',
+        progress_percent: 100, completed_at: new Date(Date.now() - 120_000).toISOString(),
+        archive_outcome: { kind: 'OWNERSHIP_CONFLICT' },
+      }
+    }
+    api.getGroundStatus
+      .mockResolvedValueOnce({ ...status(), site_id: 'line-10', latest_operation_id: 'op-a', latest_operation_state: 'FAILED' })
+      .mockResolvedValue({ ...status(), site_id: 'line-12', latest_operation_id: 'op-b', latest_operation_state: 'FAILED' })
+    let settleOld!: (receipt: ReturnType<typeof archivedConflict>) => void
+    let oldSignal!: AbortSignal
+    api.getGroundOperation.mockImplementation((id: string, options: { signal: AbortSignal }) => {
+      if (id === 'op-b') return Promise.resolve(archivedConflict(id, 'line-12', 'run-new-site'))
+      oldSignal = options.signal
+      return new Promise(resolve => { settleOld = resolve })
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(oldSignal.aborted).toBe(false)
+    window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, {
+      detail: { siteId: 'line-12', displayName: '十二号线' },
+    }))
+    expect(oldSignal.aborted).toBe(true)
+    settleOld(archivedConflict('op-a', 'line-10', 'run-old-site'))
+    await flushPromises()
+    const notice = wrapper.get('[data-testid="ground-archive-outcome"]')
+    expect(notice.text()).toContain('run-new-site')
+    expect(notice.text()).not.toContain('run-old-site')
+    wrapper.unmount()
+  })
+
+  it('rejects a persisted ownership notice stamped with an unexpected site', async () => {
+    api.getGroundStatus.mockResolvedValue({
+      ...status(), site_id: 'line-12', latest_operation_id: 'same-id', latest_operation_state: 'FAILED',
+    })
+    api.getGroundOperation.mockResolvedValue({
+      operation_id: 'same-id', site_id: 'line-10', run_id: 'run-wrong-site',
+      operation_type: 'STOP_AND_ARCHIVE', operation_state: 'FAILED', operation_stage: 'FAILED',
+      progress_percent: 100, completed_at: new Date(Date.now() - 120_000).toISOString(),
+      archive_outcome: { kind: 'OWNERSHIP_CONFLICT' },
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(api.getGroundOperation).toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="ground-archive-outcome"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('invalidates a stop confirmation across A to B to A even with the same run ID', async () => {
+    api.getGroundStatus.mockResolvedValue({ ...status(), active_run_id: 'run-shared', state: 'RUNNING' })
+    let confirmStop!: (value: never) => void
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockImplementationOnce(
+      () => new Promise(resolve => { confirmStop = resolve }),
+    )
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      const view = wrapper.vm as unknown as { submitStop: (archive: boolean) => Promise<void> }
+      const pending = view.submitStop(true)
+      for (const siteId of ['line-10', 'line-12']) {
+        api.getGroundStatus.mockResolvedValue({ ...status(), site_id: siteId, active_run_id: 'run-shared', state: 'RUNNING' })
+        window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, { detail: { siteId } }))
+        await flushPromises()
+      }
+      confirmStop('confirm' as never)
+      await pending
+      expect(api.stopAndArchiveGroundRun).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+      confirm.mockRestore()
+    }
+  })
+
+  it('does not read or show a late stop receipt after switching sites', async () => {
+    api.getGroundStatus.mockResolvedValue({ ...status(), active_run_id: 'run-a', state: 'RUNNING' })
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const success = vi.spyOn(ElMessage, 'success').mockImplementation(() => undefined as never)
+    let finishStop!: (value: Record<string, unknown>) => void
+    api.stopGroundRun.mockImplementationOnce(() => new Promise(resolve => { finishStop = resolve }))
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      const view = wrapper.vm as unknown as { submitStop: (archive: boolean) => Promise<void>; action: string }
+      const pending = view.submitStop(false)
+      await flushPromises()
+      expect(api.stopGroundRun).toHaveBeenCalledExactlyOnceWith({ expected_site_id: 'line-12', expected_run_id: 'run-a' })
+      api.getGroundStatus.mockResolvedValue({ ...status(), site_id: 'line-10', active_run_id: 'run-b', state: 'RUNNING' })
+      window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, { detail: { siteId: 'line-10' } }))
+      await flushPromises()
+      finishStop({ accepted: true, operation_id: 'op-a', message: 'A 回执' })
+      await pending
+      expect(success).not.toHaveBeenCalled()
+      expect(api.getGroundOperation).not.toHaveBeenCalledWith('op-a')
+      expect(view.action).toBe('')
+    } finally {
+      wrapper.unmount()
+      confirm.mockRestore()
+      success.mockRestore()
+    }
+  })
+
+  it('warns when an existing normal stop is not switched to stop and archive', async () => {
+    api.getGroundStatus.mockResolvedValue({ ...status(), active_run_id: 'run-1', state: 'RUNNING' })
+    const message = '正在处理正常停止（不创建归档），未切换到本次请求的停止方式。'
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const warn = vi.spyOn(ElMessage, 'warning').mockImplementation(() => undefined as never)
+    const success = vi.spyOn(ElMessage, 'success').mockImplementation(() => undefined as never)
+    api.stopAndArchiveGroundRun.mockResolvedValueOnce({
+      accepted: true, state: 'STOPPING', run_id: 'run-1', operation_id: 'op-1',
+      existing_stop_mode: 'STOP', message,
+    })
+    api.getGroundOperation.mockResolvedValueOnce({
+      operation_id: 'op-1', run_id: 'run-1', operation_type: 'STOP', operation_state: 'PENDING',
+    })
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      const view = wrapper.vm as unknown as { submitStop: (archive: boolean) => Promise<void> }
+      await view.submitStop(true)
+      expect(api.stopAndArchiveGroundRun).toHaveBeenCalledTimes(1)
+      expect(api.getGroundOperation).toHaveBeenCalledWith('op-1')
+      expect(warn).toHaveBeenCalledWith(message)
+      expect(success).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+      confirm.mockRestore()
+      warn.mockRestore()
+      success.mockRestore()
+    }
+  })
+
+  it('keeps an older backend stop message when no archive category is present', async () => {
+    api.getGroundStatus.mockResolvedValue({ ...status(), latest_operation_id: 'old-api', latest_operation_state: 'FAILED' })
+    api.getGroundOperation.mockResolvedValue({
+      operation_id: 'old-api', run_id: 'f23-legacy', operation_type: 'STOP_AND_ARCHIVE',
+      operation_state: 'FAILED', operation_stage: 'FAILED', progress_percent: 100,
+      completed_at: new Date().toISOString(),
+      message: '旧版归档失败', failure_reason: '原始记录仍保留',
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.text()).toContain('旧版归档失败')
+    expect(wrapper.text()).toContain('原始记录仍保留')
+    expect(wrapper.find('[data-testid="ground-archive-outcome"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

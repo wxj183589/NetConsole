@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import uuid
+from collections.abc import Callable
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from pathlib import Path
 
+from netconsole.core.interprocess_lock import interprocess_file_lock
 from netconsole.core.paths import PathResolver
 from netconsole.core.runtime_environment import persistent_storage
 from netconsole.core.site_identity import (
@@ -86,41 +90,124 @@ class SiteManager:
         self.set_current_site_reference(site_name, site_id=site_id)
         return site
 
+    def trackside_publication_scope(self) -> tuple[str, str, str]:
+        """Read the physical site, stable identity, and transition token together."""
+        config = self._load_config()
+        return tuple(str(config.get(key) or "") for key in (
+            "current_site", "active_site_id", "trackside_site_activation",
+        ))
+
+    def active_pointer_lock(self):
+        # Outer lifecycle locks -> this pointer lock -> outgoing database.
+        # Trackside workers read the atomic pointer without taking this lock.
+        return interprocess_file_lock(self.paths.runtime_dir / "locks" / "site-pointer.lock")
+
     def set_current_site_reference(self, site_name: str, *, site_id: str = "") -> None:
         """Persist the physical compatibility pointer and its stable ID together."""
+        with self.active_pointer_lock():
+            self._set_current_site_reference(site_name, site_id=site_id)
+
+    def recover_current_site_reference(self, site_name: str, *, site_id: str) -> None:
+        """Switch at authorized cold startup after validating the registered target."""
+        with self.active_pointer_lock():
+            self._set_current_site_reference(site_name, site_id=site_id, allow_unreadable_outgoing=True)
+
+    def _set_current_site_reference(
+        self, site_name: str, *, site_id: str, allow_unreadable_outgoing: bool = False,
+    ) -> None:
+        from netconsole.core.database import Database
+        from netconsole.repositories.trackside_switch_publication import TracksideSwitchPublicationRepository
 
         site_name = self.validate_site_name(site_name)
-        config = self._load_config()
-        config["current_site"] = site_name
-        if site_id:
-            config["active_site_id"] = str(site_id).strip()
-        else:
-            # Direct legacy callers only know the physical directory.  Do not
-            # leave a stable ID from a previous switch pointing elsewhere.
-            config.pop("active_site_id", None)
-        recent_sites = [site_name]
-        for name in config.get("recent_sites", []):
-            if isinstance(name, str) and name != site_name and (self.paths.site_dir(name)).is_dir():
-                recent_sites.append(name)
-        config["recent_sites"] = recent_sites[:10]
-        self._save_config(config)
+        stable_id = str(site_id or "").strip()
 
-    def get_current_site(self) -> str:
+        def save(config: dict[str, object]) -> None:
+            if (config.get("current_site"), str(config.get("active_site_id") or "")) != (site_name, stable_id):
+                config["trackside_site_activation"] = uuid.uuid4().hex
+            config["current_site"] = site_name
+            if stable_id:
+                config["active_site_id"] = stable_id
+            else:
+                config.pop("active_site_id", None)
+            recent_sites = [site_name]
+            for name in config.get("recent_sites", []):
+                if isinstance(name, str) and name != site_name and (self.paths.site_dir(name)).is_dir():
+                    recent_sites.append(name)
+            config["recent_sites"] = recent_sites[:10]
+            self._save_config(config)
+
+        config = self._load_config()
+        outgoing = config.get("current_site")
+        if (
+            not isinstance(outgoing, str) or outgoing not in self.list_sites()
+            or (outgoing, str(config.get("active_site_id") or "")) == (site_name, stable_id)
+        ):
+            save(config)
+            return
+        path = self.paths.site_db_path(outgoing)
+        if not path.is_file():
+            save(config)
+            return
+        # Use the same write boundary as the outgoing site's worker. A worker
+        # either publishes before the reference changes or observes revocation.
+        with ExitStack() as stack:
+            try:
+                conn = stack.enter_context(closing(Database(path).connect()))
+                stack.enter_context(conn)
+                conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.DatabaseError as exc:
+                # A non-SQLite outgoing file cannot publish through this DB.
+                # Never treat a busy, inaccessible, or partially corrupt DB
+                # as equivalent to it, and do not catch publication failures.
+                if not allow_unreadable_outgoing or getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_NOTADB:
+                    raise
+                conn = None
+            current = self._load_config()
+            if (current.get("current_site"), current.get("active_site_id"), current.get("trackside_site_activation")) != (
+                outgoing, config.get("active_site_id"), config.get("trackside_site_activation"),
+            ):
+                raise RuntimeError("Current site changed before the site transition could finish")
+            if conn is not None:
+                TracksideSwitchPublicationRepository.invalidate_site_in_transaction(conn, outgoing)
+            save(current)
+
+    def get_current_site(self, *, before_selection: Callable[[str], None] | None = None) -> str:
         snapshot_site = self._read_only_snapshot_site()
         if snapshot_site:
+            if before_selection is not None:
+                before_selection(snapshot_site)
             return snapshot_site
         config = self._load_config()
         existing = self.list_sites()
         current_site = config.get("current_site")
         if isinstance(current_site, str) and current_site in existing:
+            if before_selection is not None:
+                before_selection(current_site)
             return current_site
+        with self.active_pointer_lock():
+            return self._select_current_site(before_selection)
+
+    def _select_current_site(self, before_selection: Callable[[str], None] | None) -> str:
+        # A different process may have published a selection while we waited.
+        config = self._load_config()
+        existing = self.list_sites()
+        current_site = config.get("current_site")
+        if isinstance(current_site, str) and current_site in existing:
+            if before_selection is not None:
+                before_selection(current_site)
+            return current_site
+        seed_demo = False
         if len(existing) == 1:
             current_site = existing[0]
         elif not existing or not persistent_storage():
             current_site = DEFAULT_SITE
-            self.ensure_demo_site()
+            seed_demo = True
         else:
             raise RuntimeError("当前数据根包含多个局点，但没有有效的当前局点配置")
+        if before_selection is not None:
+            before_selection(current_site)
+        if seed_demo:
+            self.ensure_demo_site()
         if current_site == DEFAULT_SITE and not persistent_storage() and not self.paths.site_db_path(DEFAULT_SITE).is_file():
             self.ensure_demo_site()
         config["current_site"] = current_site
@@ -213,16 +300,20 @@ class SiteManager:
         save_site_metadata(self.paths, site_name, metadata)
 
     def ensure_app_config(self) -> dict[str, object]:
-        config = self._load_config()
-        current_site = self.get_current_site()
-        normalized = {
-            "current_site": current_site,
-            "recent_sites": self._normalize_recent_sites(config.get("recent_sites", []), current_site),
-        }
-        if isinstance(config.get("active_site_id"), str) and config["active_site_id"].strip():
-            normalized["active_site_id"] = config["active_site_id"].strip()
-        self._save_config(normalized)
-        return normalized
+        with self.active_pointer_lock():
+            current_site = self.get_current_site()
+            config = self._load_config()
+            normalized = {
+                "current_site": current_site,
+                "recent_sites": self._normalize_recent_sites(config.get("recent_sites", []), current_site),
+            }
+            if config.get("current_site") == current_site:
+                for key in ("active_site_id", "trackside_site_activation"):
+                    value = config.get(key)
+                    if isinstance(value, str) and value.strip():
+                        normalized[key] = value.strip()
+            self._save_config(normalized)
+            return normalized
 
     def _load_config(self) -> dict[str, object]:
         self.paths.config_dir.mkdir(parents=True, exist_ok=True)

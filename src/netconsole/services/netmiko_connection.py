@@ -12,6 +12,10 @@ from typing import Any, Callable, Iterator, TypeVar
 
 from netconsole.core import app_logger
 from netconsole.core.paths import PathResolver
+from netconsole.models.connection_target import (
+    ConnectionTarget as ConnectionTarget,
+    H3C_DEFAULT_ENCODING as H3C_DEFAULT_ENCODING,
+)
 from netconsole.models.device import Device
 from netconsole.services.connection_manager import ConnectionManager
 from netconsole.services.device_command_profile_service import (
@@ -19,6 +23,15 @@ from netconsole.services.device_command_profile_service import (
     resolve_device_capability_commands,
 )
 from netconsole.services.host_key_trust_service import HostKeyTrustService
+from netconsole.services.netmiko_params import (
+    H3C_NETMIKO_DEVICE_TYPE as H3C_NETMIKO_DEVICE_TYPE,
+    H3C_TELNET_NETMIKO_DEVICE_TYPE as H3C_TELNET_NETMIKO_DEVICE_TYPE,
+    VENDOR_ENCODING_POLICY as VENDOR_ENCODING_POLICY,
+    ZTE_NETMIKO_DEVICE_TYPE as ZTE_NETMIKO_DEVICE_TYPE,
+    ZTE_TELNET_NETMIKO_DEVICE_TYPE as ZTE_TELNET_NETMIKO_DEVICE_TYPE,
+    build_netmiko_params as build_netmiko_params,
+    encoding_for_vendor as encoding_for_vendor,
+)
 from netconsole.services.ssh_tunnel import (
     TunnelConnectionError,
     TunnelManager,
@@ -37,10 +50,6 @@ logging.getLogger("paramiko").setLevel(logging.WARNING)
 logging.getLogger("paramiko.transport").setLevel(logging.CRITICAL)
 
 
-H3C_NETMIKO_DEVICE_TYPE = "hp_comware"
-H3C_TELNET_NETMIKO_DEVICE_TYPE = "hp_comware_telnet"
-ZTE_NETMIKO_DEVICE_TYPE = "zte_zxros"
-ZTE_TELNET_NETMIKO_DEVICE_TYPE = "zte_zxros_telnet"
 TELNET_NETMIKO_DEVICE_TYPES = frozenset(
     {
         H3C_TELNET_NETMIKO_DEVICE_TYPE,
@@ -72,7 +81,6 @@ def _transport_protocol(
     return "ssh"
 
 
-H3C_DEFAULT_ENCODING = "gb2312"
 H3C_FALLBACK_ENCODING = "utf-8"
 PROMPT_RE = re.compile(
     r"(?m)(<[^<>\r\n]+>|\[[^\[\]\r\n]+\]|[A-Za-z0-9_.:/()-]{1,128}[>#])\s*$"
@@ -93,12 +101,6 @@ INVALID_PROMPT_CANDIDATES = {
     "return",
     "password:",
     "the connection was closed by the remote host",
-}
-
-VENDOR_ENCODING_POLICY = {
-    "H3C": H3C_DEFAULT_ENCODING,
-    "Huawei": "utf-8",
-    "ZTE": "utf-8",
 }
 
 T = TypeVar("T")
@@ -491,25 +493,6 @@ class ConnectionCheckResult:
 
 
 @dataclass(frozen=True)
-class ConnectionTarget:
-    protocol: str
-    device_type: str
-    host: str
-    port: int
-    username: str
-    password: str
-    encoding: str = H3C_DEFAULT_ENCODING
-    method: str = "primary_direct"
-    via_tunnel: bool = False
-    tunnel: object | None = None
-    target_role: str = "primary"
-    tunnel_label: str = ""
-    host_key_host: str = ""
-    host_key_port: int = 0
-    host_key_fingerprint_sha256: str = ""
-
-
-@dataclass(frozen=True)
 class ConnectionAttemptLog:
     method: str
     host: str
@@ -591,7 +574,7 @@ def test_device_connection(
                     paths=paths,
                     site_id=site_id,
                 ):
-                    connection = ConnectHandler(**_netmiko_params(prepared))
+                    connection = ConnectHandler(**build_netmiko_params(prepared))
                 _report_connection_phase(
                     phase_callback,
                     "verifying_session",
@@ -730,7 +713,7 @@ def run_netmiko_with_retry(
                     paths=paths,
                     site_id=site_id,
                 ):
-                    connection = ConnectHandler(**_netmiko_params(prepared))
+                    connection = ConnectHandler(**build_netmiko_params(prepared))
                 result = operation(connection, prepared)
                 failures.append(ConnectionAttemptLog(prepared.method, prepared.host, prepared.port, True))
                 return result
@@ -777,7 +760,7 @@ def check_device_login_with_netmiko(
                     paths=paths,
                     site_id=site_id,
                 ):
-                    connection = ConnectHandler(**_netmiko_params(prepared))
+                    connection = ConnectHandler(**build_netmiko_params(prepared))
                 _safe_find_prompt(connection)
                 status = "telnet_ok" if prepared.protocol.casefold() == "telnet" else "ok"
                 detail = "Telnet 登录成功" if status == "telnet_ok" else "SSH 登录成功"
@@ -891,10 +874,6 @@ def connection_targets(device: Device) -> list[ConnectionTarget]:
                 )
             )
     return targets
-
-
-def build_netmiko_params(target: ConnectionTarget) -> dict[str, object]:
-    return _netmiko_params(target)
 
 
 def classify_connection_exception(exc: BaseException, protocol: str = "SSH") -> ConnectionErrorClassification:
@@ -1061,10 +1040,6 @@ def classify_connection_exception(exc: BaseException, protocol: str = "SSH") -> 
     )
 
 
-def encoding_for_vendor(vendor: str | None) -> str:
-    return VENDOR_ENCODING_POLICY.get(str(vendor or "H3C"), "utf-8")
-
-
 def safe_send_command(
     connection: Any,
     command: str,
@@ -1101,6 +1076,7 @@ def safe_send_command_with_paging(
     idle_timeout: int = 10,
     encoding: str = "utf-8",
     cancel_check: Callable[[], bool] | None = None,
+    retain_completed_on_cancel: bool = False,
 ) -> PagedCommandResult:
     if not hasattr(connection, "send_command_timing"):
         output = safe_send_command(
@@ -1123,7 +1099,7 @@ def safe_send_command_with_paging(
         return bool(cancel_check and cancel_check())
 
     def check_limits() -> None:
-        if cancelled():
+        if cancelled() and (not retain_completed_on_cancel or PAGER_PROMPT_RE.search(raw_chunks[-1])):
             _interrupt_device_command(connection, encoding)
             raise CommandCancelled("设备命令已取消")
         if monotonic() - started > command_timeout:
@@ -1283,29 +1259,6 @@ def sanitize_sensitive_text(text: str, device: Device | None = None) -> str:
     for secret in sorted({str(value) for value in secrets if value}, key=len, reverse=True):
         safe = safe.replace(secret, "***")
     return app_logger.sanitize_detail(safe)
-
-
-def _netmiko_params(target: ConnectionTarget) -> dict[str, object]:
-    params: dict[str, object] = {
-        "_netconsole_protocol": target.protocol,
-        "device_type": target.device_type,
-        "host": target.host,
-        "username": target.username,
-        "password": target.password,
-        "port": target.port,
-        "timeout": 10,
-        "conn_timeout": 5,
-        "auth_timeout": 8,
-        "banner_timeout": 8,
-        "encoding": target.encoding,
-        "session_log": None,
-        "global_delay_factor": 1,
-        "fast_cli": False,
-    }
-    if target.host_key_host:
-        params["_netconsole_host_key_host"] = target.host_key_host
-        params["_netconsole_host_key_port"] = target.host_key_port
-    return params
 
 
 def _is_auth_exception(exc: BaseException) -> bool:

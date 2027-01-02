@@ -1,5 +1,7 @@
 # 项目脚本
 
+[V2 交付](../docs/release/BUILD_AND_RELEASE.md)使用 Electron 工作区的产品命令。`testing/` 保存验收工具，`storage/` 保存诊断和历史处理工具。
+
 本目录按 `build/`、`dev/`、`maintenance/`、`quality/`、`architecture/` 和 `ui/` 分组保存构建、开发 smoke、维护与门禁脚本。脚本应从自身位置或统一项目根定位资源，不依赖调用者当前目录，也不实现 UI 业务。
 
 修改脚本后使用 `python -m scripts.<group>.<module>` 或项目规定的 PowerShell 入口验证；临时输出写入 `.local/`、`dist/` 或测试临时目录并按规则清理。

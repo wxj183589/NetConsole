@@ -16,6 +16,8 @@ from netconsole.models.api.ac_mesh_link import (
     AcMeshSnapshotPageDTO,
 )
 from netconsole.models.api.ac_mesh_link_archive import (
+    AcMeshArchiveApEvidenceDTO,
+    AcMeshArchiveVehicleApContextDTO,
     AcMeshLinkArchiveLinkDTO,
     AcMeshLinkArchiveLinkPageDTO,
     AcMeshLinkArchiveSnapshotPageDTO,
@@ -100,7 +102,8 @@ def archive_links(
     cursor: str = Query(default="", max_length=40),
 ) -> AcMeshLinkArchiveLinkPageDTO:
     def read() -> AcMeshLinkArchiveLinkPageDTO:
-        result = _archive_reader(request).list_links(
+        reader = _archive_reader(request)
+        result = reader.list_links(
             snapshot_id=snapshot_id,
             start_time=start_time,
             end_time=end_time,
@@ -113,6 +116,7 @@ def archive_links(
             cursor=cursor,
         )
         return AcMeshLinkArchiveLinkPageDTO(
+            site_id=reader.site_id,
             items=[item.__dict__ for item in result.items],
             total=result.total,
             page=result.page,
@@ -120,6 +124,38 @@ def archive_links(
             next_cursor=result.next_cursor,
         )
 
+    return _query(read)
+
+
+@router.get("/archive/links/{link_id}/ap-evidence", response_model=AcMeshArchiveApEvidenceDTO)
+def archive_ap_evidence(
+    request: Request, link_id: int, expected_site_id: str = Query(min_length=1, max_length=160),
+    snapshot_id: int = Query(ge=1), session_id: str = Query(min_length=1, max_length=160),
+) -> dict:
+    def read() -> dict:
+        reader = _archive_reader(request)
+        if reader.site_id != expected_site_id:
+            raise HTTPException(status_code=409, detail="归档局点已切换")
+        result = reader.read_ap_evidence(link_id, snapshot_id, session_id)
+        if result is None:
+            raise HTTPException(status_code=404, detail="未找到同一快照及会话的归档链路")
+        return result
+    return _query(read)
+
+
+@router.get("/archive/links/{link_id}/vehicle-ap-context", response_model=AcMeshArchiveVehicleApContextDTO)
+def archive_vehicle_ap_context(
+    request: Request, link_id: int, expected_site_id: str = Query(min_length=1, max_length=160),
+    snapshot_id: int = Query(ge=1), session_id: str = Query(min_length=1, max_length=160),
+) -> dict:
+    def read() -> dict:
+        reader = _archive_reader(request)
+        if reader.site_id != expected_site_id:
+            raise HTTPException(status_code=409, detail="归档局点已切换")
+        result = reader.read_vehicle_ap_context(link_id, snapshot_id, session_id)
+        if result is None:
+            raise HTTPException(status_code=404, detail="未找到同一快照及会话的归档链路")
+        return result
     return _query(read)
 
 

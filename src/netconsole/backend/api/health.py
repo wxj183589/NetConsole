@@ -15,6 +15,7 @@ def health(request: Request) -> HealthResponse:
     sites = request.app.state.site_application_service
     metadata = dict(getattr(request.app.state, "build_metadata", {}) or {})
     feature_gate = getattr(request.app.state, "feature_gate", None)
+    ground_switching = getattr(request.app.state, "ground_site_rebind_status", "") == "switching"
     return health_response(
         str(request.app.state.backend_build_id),
         data_root=str(request.app.state.paths.data_root),
@@ -38,8 +39,10 @@ def health(request: Request) -> HealthResponse:
         runtime_services_ready=bool(getattr(request.app.state, "runtime_services_ready", True)),
         runtime_services_error=str(getattr(request.app.state, "runtime_services_error", "")),
         performance_mode=str(getattr(request.app.state, "performance_mode", "standard")),
-        unattended_status=str(getattr(request.app.state, "unattended_status", "disabled")),
-        unattended_ready=bool(getattr(request.app.state, "unattended_ready", False)),
+        unattended_status="switching" if ground_switching else str(
+            getattr(request.app.state, "unattended_status", "disabled")
+        ),
+        unattended_ready=not ground_switching and bool(getattr(request.app.state, "unattended_ready", False)),
         unattended_error=str(getattr(request.app.state, "unattended_error", "")),
         history_status=str(getattr(request.app.state, "history_status", "idle")),
         history_pending=int(getattr(request.app.state, "history_pending", 0)),

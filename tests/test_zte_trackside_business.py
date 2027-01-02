@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from netconsole.models.device import Device
 from netconsole.services.trackside_ap_business import (
     build_trackside_ap_business_rows,
@@ -326,3 +328,41 @@ def test_trackside_zte_status_follows_configured_business_threshold() -> None:
     assert dom_unavailable["switch_device_optical_status"] == "abnormal"
     assert dom_unavailable["switch_optical_status"] == "normal"
     assert dom_unavailable["lldp_match_status"] == "SAMPLE_REQUIRED"
+
+
+@pytest.mark.parametrize("missing_times", [True, False])
+def test_h3c_trackside_does_not_compute_loss_from_dom_write_or_interface_times(missing_times) -> None:
+    switch = _h3c_switch()
+    resource = _resource("ap-1", "AP-01", "0011-2233-4455", "192.0.2.40")
+    interfaces = _interfaces()
+    optical = _optical(status="normal")
+    remote = _remote_dom("ap-1", "AP-01", "0011-2233-4455")
+    stamp = "2026-07-28T10:00:30+08:00"
+    interfaces["sw-zte-1"][0].update(updated_at=stamp, collect_run_uuid="same-switch-run")
+    optical["sw-zte-1"][0].update(updated_at=stamp, collect_run_uuid="same-switch-run")
+    remote["updated_at"] = stamp
+    resource["collected_at"] = stamp
+    resource["updated_at"] = stamp
+    if missing_times:
+        optical["sw-zte-1"][0].pop("collected_at")
+        remote.pop("collected_at")
+    else:
+        remote["collected_at"] = "2026-07-28T08:00:00+08:00"
+
+    row, = build_trackside_ap_business_rows(
+        [switch], interfaces, optical, [remote],
+        {"sw-zte-1": [{"local_interface": "xgei-0/1/1/2", "neighbor_mac": "00:11:22:33:44:55"}]},
+        [resource],
+    )
+
+    assert row["switch_rx_power"] == -11.9
+    assert row["ap_observed_rx_power"] == -8.4
+    assert row["local_sample_time"] == ("" if missing_times else "2026-07-28T10:00:00+08:00")
+    assert row["remote_sample_time"] == ("" if missing_times else "2026-07-28T08:00:00+08:00")
+    assert row["switch_optical_updated_at"] == stamp
+    assert row["switch_optical_collected_at"] == row["local_sample_time"]
+    assert row["ap_optical_collected_at"] == (None if missing_times else row["remote_sample_time"])
+    assert row["calculation_status"] == "STALE_SAMPLE"
+    assert row["sample_time_delta_seconds"] == (None if missing_times else 7200)
+    assert row["forward_loss_db"] is None
+    assert row["reverse_loss_db"] is None

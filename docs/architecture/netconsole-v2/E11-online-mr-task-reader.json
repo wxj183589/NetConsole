@@ -1,0 +1,293 @@
+{
+  "baseline_sha": "c4e47e7fce09dc107516c11f2daf1c3cdee33729",
+  "test_policy": "same physical synthetic root and complete HTTP/Service DTOs, no stripped fields. Existing per-session readonly reader control versus request-scoped connection only.",
+  "diagnostic_scope": "opens and sqlite_master enumerations, not reduction of total SQLite statements or production performance; cookie probe not SELECT. ABBA fixture samples, not percentile.",
+  "cases": {
+    "append": {
+      "body_sha256": "070ce7d2d2b71a69db4cc32dc3a8025a4c84ada14c2eb465781d02b93c556e28",
+      "metrics": {
+        "old": {
+          "cookie": 0,
+          "meta": 723,
+          "opens": 721,
+          "operation": 721,
+          "rows_projected": 721,
+          "schema": 721,
+          "task": 361,
+          "wall_ms_one_sample": 330.41
+        },
+        "one_reader": {
+          "cookie": 721,
+          "meta": 723,
+          "opens": 1,
+          "operation": 721,
+          "rows_projected": 721,
+          "schema": 1,
+          "task": 361,
+          "wall_ms_one_sample": 77.82
+        }
+      }
+    },
+    "default_http": {
+      "body_sha256": "37863aa230b6a48b47531d963007c419c25e5722be14550c1f56a87f2f575174",
+      "metrics": {
+        "old": {
+          "cookie": 0,
+          "meta": 722,
+          "opens": 720,
+          "operation": 720,
+          "rows_projected": 720,
+          "schema": 720,
+          "task": 361,
+          "wall_ms_one_sample": 754.09
+        },
+        "one_reader": {
+          "cookie": 720,
+          "meta": 722,
+          "opens": 1,
+          "operation": 720,
+          "rows_projected": 720,
+          "schema": 1,
+          "task": 361,
+          "wall_ms_one_sample": 92.76
+        }
+      }
+    },
+    "empty_matched": {
+      "body_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "metrics": {
+        "old": {
+          "cookie": 0,
+          "meta": 722,
+          "opens": 720,
+          "operation": 720,
+          "rows_projected": 720,
+          "schema": 720,
+          "task": 361,
+          "wall_ms_one_sample": 294.31
+        },
+        "one_reader": {
+          "cookie": 720,
+          "meta": 722,
+          "opens": 1,
+          "operation": 720,
+          "rows_projected": 720,
+          "schema": 1,
+          "task": 361,
+          "wall_ms_one_sample": 78.21
+        }
+      }
+    },
+    "filtered": {
+      "body_sha256": "0d8fb571bf58af8d10969246faf99e0460b62897eda3d384b6bf97184a11578f",
+      "metrics": {
+        "old": {
+          "cookie": 0,
+          "meta": 722,
+          "opens": 720,
+          "operation": 720,
+          "rows_projected": 720,
+          "schema": 720,
+          "task": 361,
+          "wall_ms_one_sample": 327.29
+        },
+        "one_reader": {
+          "cookie": 720,
+          "meta": 722,
+          "opens": 1,
+          "operation": 720,
+          "rows_projected": 720,
+          "schema": 1,
+          "task": 361,
+          "wall_ms_one_sample": 124.9
+        }
+      }
+    },
+    "limit_100": {
+      "body_sha256": "8a6ad3d81414b13ed94464423bd248487dd98f7c4a59d701bdeaf063f2eee386",
+      "metrics": {
+        "old": {
+          "cookie": 0,
+          "meta": 722,
+          "opens": 720,
+          "operation": 720,
+          "rows_projected": 720,
+          "schema": 720,
+          "task": 361,
+          "wall_ms_one_sample": 340.26
+        },
+        "one_reader": {
+          "cookie": 720,
+          "meta": 722,
+          "opens": 1,
+          "operation": 720,
+          "rows_projected": 720,
+          "schema": 1,
+          "task": 361,
+          "wall_ms_one_sample": 66.36
+        }
+      }
+    },
+    "missing_site_root": {
+      "body_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "metrics": {
+        "old": {
+          "cookie": 0,
+          "meta": 0,
+          "opens": 0,
+          "operation": 0,
+          "rows_projected": 0,
+          "schema": 0,
+          "task": 0,
+          "wall_ms_one_sample": 0.12
+        },
+        "one_reader": {
+          "cookie": 0,
+          "meta": 0,
+          "opens": 0,
+          "operation": 0,
+          "rows_projected": 0,
+          "schema": 0,
+          "task": 0,
+          "wall_ms_one_sample": 0.04
+        }
+      }
+    },
+    "missing_start_is_not_invented": {
+      "body_sha256": "72710e20e450f7db3e8addfa0eff50d084ae2ba7b30f793c92e03f1edac9f35b",
+      "metrics": {
+        "old": {
+          "cookie": 0,
+          "meta": 722,
+          "opens": 720,
+          "operation": 720,
+          "rows_projected": 720,
+          "schema": 720,
+          "task": 361,
+          "wall_ms_one_sample": 365.29
+        },
+        "one_reader": {
+          "cookie": 720,
+          "meta": 722,
+          "opens": 1,
+          "operation": 720,
+          "rows_projected": 720,
+          "schema": 1,
+          "task": 361,
+          "wall_ms_one_sample": 64.72
+        }
+      }
+    },
+    "second_page": {
+      "body_sha256": "86cc8786d7524f180a460c1ae9744924ade9539c6167dd925a477bbe95825843",
+      "metrics": {
+        "old": {
+          "cookie": 0,
+          "meta": 722,
+          "opens": 720,
+          "operation": 720,
+          "rows_projected": 720,
+          "schema": 720,
+          "task": 361,
+          "wall_ms_one_sample": 365.17
+        },
+        "one_reader": {
+          "cookie": 720,
+          "meta": 722,
+          "opens": 1,
+          "operation": 720,
+          "rows_projected": 720,
+          "schema": 1,
+          "task": 361,
+          "wall_ms_one_sample": 73.45
+        }
+      }
+    },
+    "task_update": {
+      "body_sha256": "44ed602c0df1d6fa4866298670d20e9d1a326a4e606e66f1ae019bc9e123dc66",
+      "metrics": {
+        "old": {
+          "cookie": 0,
+          "meta": 723,
+          "opens": 721,
+          "operation": 721,
+          "rows_projected": 721,
+          "schema": 721,
+          "task": 361,
+          "wall_ms_one_sample": 372.81
+        },
+        "one_reader": {
+          "cookie": 721,
+          "meta": 723,
+          "opens": 1,
+          "operation": 721,
+          "rows_projected": 721,
+          "schema": 1,
+          "task": 361,
+          "wall_ms_one_sample": 69.62
+        }
+      }
+    }
+  },
+  "abba_default_http": [
+    {
+      "policy": "old",
+      "wall_ms": 381.76,
+      "cpu_ms": 376.23
+    },
+    {
+      "policy": "one_reader",
+      "wall_ms": 83.4,
+      "cpu_ms": 83.31
+    },
+    {
+      "policy": "one_reader",
+      "wall_ms": 70.8,
+      "cpu_ms": 70.39
+    },
+    {
+      "policy": "old",
+      "wall_ms": 432.16,
+      "cpu_ms": 413.0
+    },
+    {
+      "policy": "old",
+      "wall_ms": 351.1,
+      "cpu_ms": 348.09
+    },
+    {
+      "policy": "one_reader",
+      "wall_ms": 75.92,
+      "cpu_ms": 75.44
+    },
+    {
+      "policy": "one_reader",
+      "wall_ms": 68.23,
+      "cpu_ms": 68.23
+    },
+    {
+      "policy": "old",
+      "wall_ms": 354.17,
+      "cpu_ms": 348.91
+    }
+  ],
+  "median_ms": {
+    "old": {
+      "wall_ms": 367.97,
+      "cpu_ms": 362.57
+    },
+    "one_reader": {
+      "wall_ms": 73.36,
+      "cpu_ms": 72.91
+    }
+  },
+  "test_validation": {
+    "synthetic_e11": 2,
+    "related_py_passed": 42,
+    "related_py_failed": 4,
+    "failure_boundary": "legacy create_app reports unsupported platform Linux x86_64 in iperf3 initialization before obtaining route response",
+    "renderer": 12,
+    "architecture": "12/12",
+    "ruff": "PASS"
+  }
+}

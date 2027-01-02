@@ -260,6 +260,7 @@ const importVisible = ref(false)
 const importFile = ref<File | null>(null)
 const importFileInput = ref<HTMLInputElement | null>(null)
 const importLoading = ref(false)
+let importPreviewGeneration = 0
 const importPreview = ref<DeviceImportPreview | null>(null)
 const importMatchStrategy = ref<DeviceImportMatchStrategy>('SITE_PRIMARY_IP')
 const importWriteMode = ref<DeviceImportWriteMode>('UPSERT')
@@ -757,6 +758,11 @@ async function initializeSiteContext(committedSiteId = ''): Promise<void> {
 
 function handleSiteContextChanged(event: Event): void {
   deviceOperationSiteGeneration++
+  deleteSubmitting.value = false
+  closeImportDialog()
+  writeVisible.value = false
+  clearWriteSecrets()
+  clearEditingProfileState()
   stopBatchRefreshPolling(true)
   batchRefreshSubmitting.value = false
   batchRefreshTargetCount.value = 0
@@ -1198,12 +1204,19 @@ const deviceContextMenuItems = computed<NcDataTableContextMenuItem<DeviceListIte
     disabled: !desktopHost.value || !isFeatureEnabled('capability.devices.desktop_actions'),
   },
   {
+    key: 'delete-device-check-optics',
+    label: '检查光模块历史后删除',
+    action: ({ row }) => void deleteDeviceRows([row], true),
+    disabled: deleteSubmitting.value || !isFeatureEnabled('capability.devices.write'),
+    danger: true,
+    separatorBefore: true,
+  },
+  {
     key: 'delete-device',
     label: '永久删除设备',
     action: ({ row }) => deleteRow(row),
     disabled: deleteSubmitting.value || !isFeatureEnabled('capability.devices.write'),
     danger: true,
-    separatorBefore: true,
   },
 ])
 
@@ -1493,17 +1506,27 @@ function deletePreviewText(rows: DeviceListItem[], token: DeviceDeleteToken): st
   return `将永久删除 ${rows.length} 台设备：${names}${remainder}\n${deleteHistoryText(token)}`
 }
 
-async function deleteDeviceRows(rows: DeviceListItem[]): Promise<void> {
+async function deleteDeviceRows(rows: DeviceListItem[], requireOpticalHistoryRetention = false): Promise<void> {
   if (!rows.length || deleteSubmitting.value) return
+  const operationSiteGeneration = deviceOperationSiteGeneration
+  const operationSiteId = activeSiteId.value
+  const operationActive = (): boolean => componentActive
+    && operationSiteGeneration === deviceOperationSiteGeneration
+    && operationSiteId === activeSiteId.value
   deleteSubmitting.value = true
   try {
     const deviceUuids = rows.map(row => row.device_uuid)
-    const token = await issueDeviceDeleteToken(deviceUuids)
+    const token = requireOpticalHistoryRetention
+      ? await issueDeviceDeleteToken(deviceUuids, true)
+      : await issueDeviceDeleteToken(deviceUuids)
+    if (!operationActive()) return
     const accepted = await confirm({
       type: 'DESTRUCTIVE',
-      title: rows.length === 1 ? '永久删除设备' : `永久删除 ${rows.length} 台设备`,
+      title: requireOpticalHistoryRetention ? '检查光模块历史后删除设备' : rows.length === 1 ? '永久删除设备' : `永久删除 ${rows.length} 台设备`,
       message: deletePreviewText(rows, token),
-      detail: '设备主体、当前凭据、当前分组关系、运行状态、实时关联及设备专属历史将永久删除；其他设备和共享任务数据保留。',
+      detail: requireOpticalHistoryRetention
+        ? '如设备档案仍有光模块历史，服务端会阻止删除，不会自动归档。此检查不保护 AC/FIT-AP、配置、任务等其他专属历史；确认后的删除不可撤回。'
+        : '设备主体、当前凭据、当前分组关系、运行状态、实时关联及设备专属历史将永久删除；其他设备和共享任务数据保留。',
       notice: '此操作不可恢复；活动任务或删除确认期间关联数据发生变化时，服务端会阻止删除。',
       confirmText: '确认永久删除',
       requireAcknowledgement: true,
@@ -1511,8 +1534,12 @@ async function deleteDeviceRows(rows: DeviceListItem[]): Promise<void> {
       width: 'min(720px, calc(100vw - 32px))',
     })
     if (!accepted) return
+    if (!operationActive()) return
     cancelDeviceListRequests()
-    const response = await deleteDevices(deviceUuids, token.confirmation_token)
+    const response = requireOpticalHistoryRetention
+      ? await deleteDevices(deviceUuids, token.confirmation_token, true)
+      : await deleteDevices(deviceUuids, token.confirmation_token)
+    if (!operationActive()) return
     deleteResults.value = deviceDeleteResultRows(rows, response)
     deleteResultsVisible.value = rows.length > 1 || deleteResults.value.some(item => item.status === 'failed')
     notifyDeviceInventoryChanged({ siteId: activeSiteId.value, deletedDeviceUuids: response.device_uuids.length ? response.device_uuids : deviceUuids })
@@ -1520,9 +1547,9 @@ async function deleteDeviceRows(rows: DeviceListItem[]): Promise<void> {
     if (failed) ElMessage.warning(`删除完成：成功 ${deleteResults.value.length - failed}，失败 ${failed}`)
     else ElMessage.success(rows.length === 1 ? '设备已永久删除' : `已删除 ${response.deleted} 台设备`)
   } catch (cause) {
-    ElMessage.error(errorMessage(cause, '设备删除失败'))
+    if (operationActive()) ElMessage.error(errorMessage(cause, '设备删除失败'))
   } finally {
-    deleteSubmitting.value = false
+    if (operationActive()) deleteSubmitting.value = false
   }
 }
 
@@ -1785,18 +1812,25 @@ async function saveBatchClassification(): Promise<void> {
 }
 
 async function runImportPreview(): Promise<void> {
-  if (!importFile.value) return
+  const file = importFile.value
+  if (!file) return
+  const generation = ++importPreviewGeneration
   importLoading.value = true
   try {
-    importPreview.value = await previewDeviceImport(
-      importFile.value,
+    const preview = await previewDeviceImport(
+      file,
       importMatchStrategy.value,
       importWriteMode.value,
     )
+    if (generation === importPreviewGeneration && importVisible.value && importFile.value === file) {
+      importPreview.value = preview
+    }
   } catch (cause) {
-    ElMessage.error(errorMessage(cause, 'CSV 预览失败'))
+    if (generation === importPreviewGeneration && importVisible.value && importFile.value === file) {
+      ElMessage.error(errorMessage(cause, 'CSV 预览失败'))
+    }
   } finally {
-    importLoading.value = false
+    if (generation === importPreviewGeneration) importLoading.value = false
   }
 }
 
@@ -1822,6 +1856,7 @@ function chooseImportFile(): void {
 }
 
 function openImportDialog(writeMode: DeviceImportWriteMode): void {
+  importPreviewGeneration++
   importWriteMode.value = writeMode
   importMatchStrategy.value = 'SITE_PRIMARY_IP'
   importActionFilter.value = 'ALL'
@@ -1830,6 +1865,7 @@ function openImportDialog(writeMode: DeviceImportWriteMode): void {
 }
 
 function invalidateImportPreview(): void {
+  importPreviewGeneration++
   importPreview.value = null
 }
 
@@ -1837,11 +1873,13 @@ function onImportFileChange(event: Event): void {
   const input = event.target as HTMLInputElement
   importFile.value = input.files?.[0] ?? null
   input.value = ''
+  importPreviewGeneration++
   importPreview.value = null
   if (importFile.value) void runImportPreview()
 }
 
 function closeImportDialog(): void {
+  importPreviewGeneration++
   importVisible.value = false
   importFile.value = null
   importPreview.value = null
@@ -2392,7 +2430,8 @@ function deviceListErrorMessage(cause: unknown): string {
                     <el-dropdown-item :disabled="!isFeatureEnabled('module.console')" @click="openInternalConsole(row)">内置控制台</el-dropdown-item>
                     <el-dropdown-item :disabled="!row.capabilities.ssh || row.work_scope_status !== 'included' || !isFeatureEnabled('capability.file_management.remote')" @click="openDeviceFileManager(row.device_uuid)">文件管理</el-dropdown-item>
                     <el-dropdown-item :disabled="!desktopHost || !isFeatureEnabled('capability.devices.desktop_actions')" @click="requestTerminal(row.device_uuid)">外部终端</el-dropdown-item>
-                    <el-dropdown-item divided class="device-delete-menu-item" :disabled="deleteSubmitting || !isFeatureEnabled('capability.devices.write')" @click="deleteRow(row)">永久删除设备</el-dropdown-item>
+                    <el-dropdown-item divided class="device-delete-menu-item" :disabled="deleteSubmitting || !isFeatureEnabled('capability.devices.write')" @click="deleteDeviceRows([row], true)">检查光模块历史后删除</el-dropdown-item>
+                    <el-dropdown-item class="device-delete-menu-item" :disabled="deleteSubmitting || !isFeatureEnabled('capability.devices.write')" @click="deleteRow(row)">永久删除设备</el-dropdown-item>
                   </el-dropdown-menu>
                 </template>
               </el-dropdown>
@@ -2775,102 +2814,13 @@ function deviceListErrorMessage(cause: unknown): string {
   </section>
 </template>
 
+<style scoped src="./deviceWorkspace.css"></style>
 <style scoped>
-.device-management {
-  --device-row-height: var(--nc-table-row-height);
-  --device-cell-padding: 0px;
-  --device-table-font: inherit;
-  --device-toolbar-gap: var(--nc-space-2);
-  --device-toolbar-padding: var(--nc-space-2);
-  --device-action-gap: 6px;
-  --device-glass-surface: color-mix(in srgb, var(--nc-bg-elevated) 90%, transparent);
-  --device-focus: var(--nc-text-active);
-}
-.device-management { display: flex; width: 100%; height: 100%; max-width: 2240px; min-width: 0; min-height: 0; flex-direction: column; margin: 0 auto; overflow: hidden; }
-.device-management[data-density="compact"] {
-  --device-row-height: var(--nc-table-row-height-compact);
-  --device-table-font: 13px;
-  --device-toolbar-gap: 6px;
-  --device-toolbar-padding: 5px;
-  --device-action-gap: 3px;
-}
-.device-management[data-density="comfortable"] {
-  --device-row-height: var(--nc-table-row-height-comfortable);
-  --device-cell-padding: 4px;
-  --device-table-font: 15px;
-  --device-toolbar-gap: 12px;
-  --device-toolbar-padding: 10px;
-  --device-action-gap: 8px;
-}
-.device-management :deep(:focus-visible) { outline: 2px solid var(--device-focus); outline-offset: -2px; }
-.device-workspace { display: flex; flex: 1; min-height: 0; gap: var(--nc-space-2); position: relative; container-type: inline-size; }
-.device-management { position: relative; }
-.device-detail-drawer { position: absolute; inset-block: 0; inset-inline-end: 0; z-index: 4; display: flex; min-width: 0; width: min(calc(var(--device-context-width) + 8px), calc(100% - 56px)); transition: width .18s ease; filter: drop-shadow(-10px 0 18px rgb(0 0 0 / 24%)); }
-.device-detail-drawer.is-compact { width: 48px; }
-.device-context { flex: 1; min-width: 0; width: auto; background: var(--nc-bg-elevated); box-shadow: var(--nc-shadow-floating); }
-.device-context-body { padding: var(--nc-space-4); overflow-wrap: anywhere; }
-.device-detail-section { padding-block: var(--nc-space-3); border-block-start: 1px solid var(--nc-divider); }
-.device-detail-section h3 { margin: 0 0 var(--nc-space-2); font-size: var(--nc-font-size-sm); }
-.device-detail-section dl { display: grid; grid-template-columns: minmax(64px, max-content) minmax(0, 1fr); gap: var(--nc-space-1) var(--nc-space-3); margin: 0; font-size: var(--nc-font-size-sm); }
-.device-detail-section dt { color: var(--nc-text-secondary); }
-.device-detail-section dd { margin: 0; }
-.device-address { font-family: var(--nc-font-family-mono); }
-.device-detail-actions { display: flex; flex-wrap: wrap; gap: var(--nc-space-2); margin-block: var(--nc-space-2); }
-.device-detail-actions :deep(.el-button) { margin: 0; }
-.device-context-glass:not(.compact) { background: var(--nc-bg-elevated); }
-@supports (backdrop-filter: blur(12px)) {
-  .device-context-glass:not(.compact) {
-    background: var(--device-glass-surface);
-    backdrop-filter: blur(12px);
-  }
-}
-@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
-  .device-context-glass:not(.compact) { background: var(--nc-bg-elevated); backdrop-filter: none; }
-}
-.device-detail-summary { display: flex; align-items: start; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
-.device-detail-summary h2 { flex: 1 1 140px; margin: 0; font-size: 18px; }
-.device-status-pill {
-  --pill-dot: var(--nc-text-secondary);
-  --pill-surface: var(--nc-status-info-bg);
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--pill-surface);
-  color: var(--nc-text-primary);
-  font-size: 12px;
-  line-height: 18px;
-  white-space: nowrap;
-}
-.device-status-pill::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--pill-dot); }
-.device-status-pill[data-tone="success"] { --pill-surface: var(--nc-status-success-bg); --pill-dot: var(--nc-success); }
-.device-status-pill[data-tone="warning"] { --pill-surface: var(--nc-status-warning-bg); --pill-dot: var(--nc-warning); }
-.device-status-pill[data-tone="danger"] { --pill-surface: var(--nc-status-danger-bg); --pill-dot: var(--nc-danger); }
-.device-workspace.is-narrow :deep(.device-groups) { flex-basis: min(var(--device-group-width), 25vw); min-width: 0; max-height: 65dvh; }
-.device-workspace.is-narrow :deep(.device-groups.is-collapsed) { flex-basis: 44px; }
-.device-list-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--nc-space-2); padding: var(--nc-space-2) var(--nc-space-3); margin-bottom: var(--nc-space-2); }
-.device-heading-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--nc-space-2); min-width: 0; }
-.action-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--device-toolbar-gap); }
-.action-bar :deep(.el-button), .filter-core-row :deep(.el-input__wrapper) { min-height: var(--nc-control-height); }
-.device-list-heading h1 { margin: 0; font-size: var(--nc-font-size-title); }
-.device-list-heading small { color: var(--nc-text-secondary); }
-.device-main { display: flex; flex: 1; min-width: 0; min-height: 0; flex-direction: column; }
 .page-heading, .detail-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
 .group-list { margin-top: 16px; max-height: 260px; overflow-y: auto; }
 .group-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--el-border-color-lighter); }
 .page-heading h1, .detail-heading h2, .detail-section h3 { margin: 0; }
-.page-heading p, .detail-heading p { margin: 5px 0 0; color: var(--nc-text-secondary); font-size: 13px; }
-.filters { display: grid; gap: 10px; padding: 14px; margin-bottom: 14px; }
-.filters--compact { padding: var(--nc-space-2) var(--nc-space-3); margin-bottom: var(--nc-space-2); }
-.filter-core-row { display: grid; min-width: 0; grid-template-columns: minmax(220px, 2fr) repeat(4, minmax(140px, 1fr)); align-items: center; gap: 8px; }
-.filter-core-row > * { min-width: 0; }
 .state-alert { margin-bottom: 14px; }
-.device-batch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--device-toolbar-gap); padding: var(--device-toolbar-padding) 12px; margin-bottom: 8px; }
-.device-batch-bar { background: var(--el-color-primary-light-9); }
-.device-batch-bar > span { font-weight: 600; }
-.device-batch-bar > small { color: var(--nc-text-secondary); }
-.device-batch-bar :deep(.el-button + .el-button) { margin-inline-start: 0; }
 .device-action-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; padding-inline-end: 8px; border-inline-end: 1px solid var(--el-border-color); }
 .device-action-group :deep(.el-button + .el-button) { margin-inline-start: 0; }
 .action-bar > span { margin-right: 4px; color: var(--nc-text-secondary); font-size: 13px; }
@@ -2895,16 +2845,6 @@ function deviceListErrorMessage(cause: unknown): string {
 .export-scope-options button { display: grid; gap: 4px; width: 100%; min-height: 62px; padding: 10px 12px; border: 1px solid var(--nc-border); border-radius: 6px; background: var(--nc-surface); color: var(--nc-text-primary); text-align: left; cursor: pointer; }
 .export-scope-options button.active { border-color: var(--el-color-primary); background: var(--el-color-primary-light-9); box-shadow: inset 3px 0 0 var(--el-color-primary); }
 .export-scope-options button span { color: var(--nc-text-secondary); font-size: 13px; }
-.table-card { display: flex; min-height: 0; flex: 1; flex-direction: column; padding: 0 0 12px; overflow: hidden; }
-.device-table-host { display: flex; min-height: 0; flex: 1; flex-direction: column; overflow: hidden; }
-.device-table-host > .el-empty { flex: 1; }
-.device-table-host :deep(.el-table__header th.el-table__cell) { height: 36px; }
-.device-table-host :deep(.el-table__body td.el-table__cell) { height: var(--device-row-height); padding-block: var(--device-cell-padding); font-size: var(--device-table-font); }
-.device-row-actions { display: flex; align-items: center; justify-content: center; gap: var(--device-action-gap); }
-.device-row-actions :deep(.el-button + .el-button) { margin-inline-start: 0; }
-.table-card :deep(.el-pagination) { justify-content: flex-end; flex-wrap: wrap; gap: var(--nc-space-1); padding: var(--nc-space-2) var(--nc-space-3) 0; }
-.table-card strong, .table-card small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.table-card small { margin-top: 4px; color: var(--nc-text-tertiary); }
 .detail-body { min-height: 240px; }
 .detail-section { margin-top: 22px; }
 .detail-section h3 { margin-bottom: 11px; font-size: 15px; }
@@ -2912,16 +2852,6 @@ function deviceListErrorMessage(cause: unknown): string {
 .command-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 12px; background: var(--nc-bg-muted); border-radius: 7px; }
 .command-row + .command-row { margin-top: 8px; }
 .command-row code { overflow-wrap: anywhere; }
-.device-write-form { max-height: 70vh; padding: 18px 4px 0; overflow-y: auto; }
-.write-footer, .write-test-actions { display: flex; align-items: center; gap: 8px; }
-.write-footer { justify-content: space-between; flex-wrap: wrap; }
-.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-.form-grid.two-columns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.form-section { padding: 14px; border: 1px solid var(--el-border-color-lighter); border-radius: 8px; }
-.form-section.full-width { margin-top: 14px; }
-.form-section summary { cursor: pointer; font-weight: 600; }
-.form-section[open] summary { margin-bottom: 14px; }
-.form-section h3, .form-section h4 { margin: 0 0 14px; }
 .terminal-settings-form { margin-top: 18px; }
 .field-warning { margin-left: 10px; color: var(--el-color-warning); font-size: 12px; }
 .import-summary { margin-top: 16px; overflow-wrap: anywhere; }
@@ -2932,5 +2862,4 @@ function deviceListErrorMessage(cause: unknown): string {
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 @media (max-width: 1500px) { .filter-core-row { grid-template-columns: minmax(220px, 2fr) repeat(2, minmax(150px, 1fr)); } }
 @media (max-width: 760px) {  .table-card { min-height: 55dvh; flex: none; } .filters, .form-grid, .form-grid.two-columns, .export-scope-summary, .batch-classification-form { grid-template-columns: 1fr; } .page-heading { align-items: flex-start; } }
-.device-detail-drawer { display: contents; }
 </style>

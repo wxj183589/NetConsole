@@ -50,7 +50,8 @@ class DeviceCredentialResolution:
 
 
 def ensure_device_credential_schema(connection: sqlite3.Connection) -> None:
-    connection.executescript(DEVICE_CREDENTIAL_STATE_SCHEMA)
+    # This schema is one DDL statement. executescript would commit the caller transaction.
+    connection.execute(DEVICE_CREDENTIAL_STATE_SCHEMA)
 
 
 def resolve_device_credentials(

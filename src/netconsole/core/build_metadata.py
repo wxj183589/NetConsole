@@ -11,6 +11,7 @@ from netconsole.core.version import APP_VERSION
 
 BUILD_METADATA_FILE = "build-metadata.json"
 UNKNOWN_BUILD_VALUE = "unknown"
+_MAX_INTERNAL_METADATA_BYTES = 16_384
 
 
 def current_build_metadata(project_root: Path) -> dict[str, Any]:
@@ -19,15 +20,23 @@ def current_build_metadata(project_root: Path) -> dict[str, Any]:
     return source_build_metadata(project_root)
 
 
-def read_embedded_build_metadata(app_root: Path) -> dict[str, Any]:
+def read_embedded_build_metadata(app_root: Path, *, internal_only: bool = False) -> dict[str, Any]:
     root = Path(app_root)
     candidates = (
         root / "_internal" / "netconsole" / "assets" / "runtime" / BUILD_METADATA_FILE,
         root / "netconsole" / "assets" / "runtime" / BUILD_METADATA_FILE,
     )
-    for path in candidates:
+    for path in candidates[:1] if internal_only else candidates:
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            if internal_only:
+                with path.open("rb") as metadata_file:
+                    data = metadata_file.read(_MAX_INTERNAL_METADATA_BYTES + 1)
+                if len(data) > _MAX_INTERNAL_METADATA_BYTES:
+                    return {}
+                contents = data.decode("utf-8")
+            else:
+                contents = path.read_text(encoding="utf-8")
+            payload = json.loads(contents)
         except (OSError, json.JSONDecodeError):
             continue
         if isinstance(payload, dict):

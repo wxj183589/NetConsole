@@ -7,8 +7,12 @@
     {
       "id": "electron-host",
       "required_paths": [
-        "apps/desktop_electron/src/main/index.ts",
-        "apps/desktop_electron/src/preload/index.ts"
+        "apps/desktop_electron/src/main/entry.ts",
+        "apps/desktop_electron/src/main/v2-product-entry.ts",
+        "apps/desktop_electron/src/main/persistent-catalog-entry.ts",
+        "apps/desktop_electron/src/preload/index.ts",
+        "apps/desktop_electron/src/preload/persistent-catalog.ts",
+        "apps/desktop_electron/src/preload/fit-ap-credential.ts"
       ]
     },
     {

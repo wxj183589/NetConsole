@@ -30,9 +30,15 @@ from scripts.build.build_metadata import (
     collect_build_metadata,
     encode_build_metadata,
 )
-from scripts.build.build_config import BuildConfig, load_config
+from scripts.build.build_config import BuildConfig, backend_build_version, load_config
 from scripts.build.check_runtime_deps import check_locked_environment
-from scripts.build.web_frontend_meta import validate_web_frontend_meta
+from scripts.build.web_frontend_meta import (
+    RENDERER_PROFILE_ENV,
+    renderer_build_command,
+    renderer_build_mode,
+    renderer_build_version,
+    validate_web_frontend_meta,
+)
 
 
 BACKENDS = ("pyinstaller",)
@@ -135,10 +141,8 @@ def validate_config(config: BuildConfig, *, editions: tuple[str, ...] = ()) -> N
         raise BuildError(
             "Missing required build input:\n" + "\n".join(str(path) for path in missing)
         )
-    if not config.app_version.startswith("v"):
-        raise BuildError(
-            f"APP_VERSION must keep the existing v prefix: {config.app_version}"
-        )
+    if config.app_version != backend_build_version():
+        raise BuildError(f"Backend version does not match the build profile: {config.app_version}")
 
 
 def install_dependencies(backend: str) -> None:
@@ -206,11 +210,18 @@ def build_desktop_renderer(
         release=False,
     )
     env[BUILD_METADATA_ENV] = encode_build_metadata(metadata)
-    run([pnpm, "build"], cwd=config.renderer_dir, env=env)
+    renderer_profile = env.get(RENDERER_PROFILE_ENV)
+    run(
+        renderer_build_command(pnpm, profile=renderer_profile),
+        cwd=config.renderer_dir,
+        env=env,
+    )
     try:
         validate_web_frontend_meta(
             config.renderer_dir / "dist",
-            expected_version=config.app_version,
+            expected_version=renderer_build_version(
+                config.app_version, profile=renderer_profile
+            ),
             expected_commit=str(metadata["git_commit_full"]),
             expected_build_time=str(metadata["build_time_utc"]),
             expected_dirty=bool(metadata["build_dirty"]),
@@ -503,6 +514,9 @@ def validate_release_fping(release_root: Path) -> None:
 
 def run_packaged_smoke(exe: Path, cwd: Path) -> None:
     with _temporary_smoke_data_root("netconsole-backend-smoke-") as data_root:
+        if renderer_build_mode() == "v2-product":
+            run_packaged_v2_smoke(exe, cwd, Path(data_root))
+            return
         for marker in (
             "NETCONSOLE_SMOKE_TEST",
             "NETCONSOLE_RUNTIME_SMOKE_TEST",
@@ -512,6 +526,60 @@ def run_packaged_smoke(exe: Path, cwd: Path) -> None:
             env[marker] = "1"
             run([str(exe)], cwd=cwd, env=env, timeout=30)
         run_packaged_release_contract(exe, cwd, data_root=Path(data_root))
+
+
+def run_packaged_v2_smoke(exe: Path, cwd: Path, data_root: Path) -> None:
+    env = _smoke_environment(data_root)
+    native_env = env | {
+        "NETCONSOLE_RUNTIME_MODE": "desktop-packaged",
+        "NETCONSOLE_STORAGE_MODE": "persistent",
+        "NETCONSOLE_DEV_REAL_DATA": "0",
+        "NETCONSOLE_ALLOW_PRODUCTION_WRITE": "0",
+    }
+
+    def probe(
+        command: str, status: int, marker: bytes = b"", *, native_pipe: bool = False
+    ) -> None:
+        try:
+            result = subprocess.run(
+                [str(exe), command],
+                cwd=cwd,
+                env=native_env if native_pipe else env,
+                # An empty object fails both managed protocols before reading any enrollment.
+                input=b"{}\n" if native_pipe else b"",
+                capture_output=True,
+                check=False,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise BuildError(f"V2 Backend smoke could not run {command}") from exc
+        if result.returncode != status or marker not in result.stdout + result.stderr:
+            raise BuildError(
+                f"V2 Backend smoke failed for {command}: exit={result.returncode}, "
+                f"stdout={result.stdout!r}, stderr={result.stderr!r}"
+            )
+
+    probe("--v2-product-child", 1, b'"event":"startup-blocked"', native_pipe=True)
+    probe("--v2-product-first-run", 1, b'"event":"failed"', native_pipe=True)
+    probe(
+        "--v2-quick-ping-prepare", 1,
+        b"NETCONSOLE_V2_QUICK_PING_PREPARATION_REQUIRES_LOCAL_OPERATOR",
+    )
+    probe("--v2-syslog-prepare", 1)
+    probe(
+        "--v2-syslog-settings-prepare", 1,
+        b"NETCONSOLE_V2_SYSLOG_SETTINGS_REQUIRES_LOCAL_OPERATOR",
+    )
+    probe(
+        "--v2-static-import-prepare", 1,
+        b"NETCONSOLE_V2_STATIC_IMPORT_PREPARE_REQUIRES_LOCAL_OPERATOR",
+    )
+    probe("--export-worker", 2, b"required: --job")
+    for command in (
+        "--electron-backend", "--migrate-data-root", "--background-worker", "--export-worker-job",
+    ):
+        probe(command, 2, b"NETCONSOLE_V2_BACKEND_REQUIRES_PRODUCT_COMMAND")
+    print("[OK] Frozen V2 Product and Setup admission, operator commands, and Export Worker dispatch")
 
 
 def run_packaged_release_contract(

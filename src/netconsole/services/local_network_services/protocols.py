@@ -52,13 +52,20 @@ class _BoundedThreads(socketserver.ThreadingMixIn):
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
-            self.shutdown_request(request)
+            try:
+                self.report_capacity_rejection(client_address)
+            finally:
+                self.shutdown_request(request)
             return
         try:
             super().process_request(request, client_address)
         except RuntimeError:
             self.slots.release()
             self.shutdown_request(request)
+
+    def report_capacity_rejection(self, client_address):
+        # Other bounded services retain their existing rejection behaviour.
+        pass
 
     def process_request_thread(self, request, client_address):
         try:
@@ -139,10 +146,18 @@ class SyslogUdpServer(UdpServer):
 
 
 class SyslogTcpHandler(socketserver.StreamRequestHandler):
+    exact_application_boundary = False
+
     def handle(self):
         peer = self.client_address[0]
         while not self.server.stopping.is_set():
-            frame = self._read_frame(peer)
+            try:
+                frame = self._read_frame(peer)
+            except OSError:
+                if not self.exact_application_boundary:
+                    raise
+                self.reject_frame(peer, "Syslog TCP receive failed")
+                return
             if frame is None:
                 return
             if frame:
@@ -151,8 +166,17 @@ class SyslogTcpHandler(socketserver.StreamRequestHandler):
     def deliver_frame(self, frame: bytes) -> None:
         self.server.log_syslog(frame, self.client_address[0])
 
+    def reject_frame(self, peer: str, reason: str) -> None:
+        self.server.log.warning("%s from %s", reason, peer)
+
     def _read_frame(self, peer: str) -> bytes | None:
-        first = self.rfile.read(1)
+        try:
+            first = self.rfile.read(1)
+        except TimeoutError:
+            if not self.exact_application_boundary:
+                raise
+            # Idle between messages is not a known lost frame.
+            return None
         if not first:
             return None
         if first == b"\n":
@@ -164,15 +188,17 @@ class SyslogTcpHandler(socketserver.StreamRequestHandler):
         while len(prefix) <= 10:
             character = self.rfile.read(1)
             if not character:
+                if self.exact_application_boundary:
+                    self.reject_frame(peer, "Syslog octet-counted frame prefix is truncated")
                 return None
             if character == b" ":
                 length = int(prefix)
                 if not 0 < length <= self.server.max_packet_size:
-                    self.server.log.warning("Syslog octet-counted frame size is invalid from %s", peer)
+                    self.reject_frame(peer, "Syslog octet-counted frame size is invalid")
                     return None
                 payload = self.rfile.read(length)
                 if len(payload) != length:
-                    self.server.log.warning("Syslog octet-counted frame is truncated from %s", peer)
+                    self.reject_frame(peer, "Syslog octet-counted frame is truncated")
                     return None
                 return payload
             if character.isdigit():
@@ -180,22 +206,43 @@ class SyslogTcpHandler(socketserver.StreamRequestHandler):
                 continue
             return self._read_line_frame(bytes(prefix) + character, peer)
 
-        self.server.log.warning("Syslog octet-counted frame length is invalid from %s", peer)
+        self.reject_frame(peer, "Syslog octet-counted frame length is invalid")
         return None
 
     def _read_line_frame(self, prefix: bytes, peer: str) -> bytes | None:
         frame = prefix
+        if self.exact_application_boundary:
+            # Allow one CRLF/LF delimiter above the actual payload byte limit.
+            # Remove exactly the terminator, not every trailing CR/LF byte.
+            remaining = self.server.max_packet_size + 2 - len(frame)
+            if not frame.endswith(b"\n") and remaining > 0:
+                frame += self.rfile.readline(remaining)
+            if not frame.endswith(b"\n"):
+                self.reject_frame(peer, "Syslog line frame is oversized or missing its terminator")
+                return None
+            payload = frame[:-2] if frame.endswith(b"\r\n") else frame[:-1]
+            if len(payload) > self.server.max_packet_size:
+                self.reject_frame(peer, "Syslog message exceeded size limit")
+                return None
+            return payload
         if not frame.endswith(b"\n"):
             remaining = self.server.max_packet_size + 1 - len(frame)
             frame += self.rfile.readline(max(0, remaining))
         if len(frame) > self.server.max_packet_size:
-            self.server.log.warning("Syslog message exceeded size limit from %s", peer)
+            self.reject_frame(peer, "Syslog message exceeded size limit")
             return None
         return frame.rstrip(b"\r\n")
 
 
+def _h3c_year_header(message):
+    """Recognize the evidenced extension before any public field clipping."""
+    return re.fullmatch(
+        r"([A-Z][a-z]{2}\s+\d{1,2}\s+\d\d:\d\d:\d\d)\s+([0-9]{4})\s+([^\s:]+)\s+"
+        r"(%%[0-9]{2}[A-Z][A-Z0-9_]*/[0-7]/[A-Z][A-Z0-9_]*):\s+(\S.*)", message,
+    )
 
-def parse_syslog_record(payload: bytes) -> dict[str, object]:
+
+def parse_syslog_record(payload: bytes, *, _pre_h3c_year=False) -> dict[str, object]:
     data = payload.rstrip(b"\x00\r\n")[:2048]
     raw = data.decode("utf-8", errors="replace")
     priority = 13
@@ -215,7 +262,15 @@ def parse_syslog_record(payload: bytes) -> dict[str, object]:
         if rfc3164:
             format_name = "rfc3164"
             timestamp, hostname, body = rfc3164.groups()
-            if ":" in body:
+            # A bare four-digit token is also a valid RFC3164 hostname.
+            # Extend only the evidenced H3C header, not arbitrary year-like text.
+            h3c = _h3c_year_header(message)
+            if _pre_h3c_year:
+                h3c = None
+            if h3c:
+                timestamp, year, hostname, app_name, body = h3c.groups()
+                timestamp += " " + year
+            if h3c is None and ":" in body:
                 app_name, body = (part.strip() for part in body.split(":", 1))
         else:
             hostname, _, body = message.partition(" ")

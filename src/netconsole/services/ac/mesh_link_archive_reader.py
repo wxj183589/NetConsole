@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import sqlite3
 from collections import OrderedDict
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 from netconsole.core.paths import PathResolver
+from netconsole.core.ap_identity.normalizers import EMPTY_VALUES, normalize_mac_key
 from netconsole.services.site_manager import SiteManager
 
 
@@ -25,6 +27,13 @@ _REQUIRED_COLUMNS = {
         "matched_station", "matched_ap_name", "match_method",
     },
 }
+
+
+_AP_EVIDENCE_FIELDS = (
+    "train_id", "car_end", "car_end_label", "ac_time", "identity_status", "identity_source",
+    "identity_entity_id", "identity_reason", "identity_revision", "matched_ap_mac", "matched_section",
+)
+_VEHICLE_CONTEXT_LIMIT = 100
 
 
 class AcMeshLinkArchiveError(ValueError):
@@ -139,8 +148,11 @@ class AcMeshLinkArchiveReader:
 
     def _raw_snapshot_count(self) -> int:
         revision = self._raw_root_revision()
-        if self._raw_count_cache is not None and self._raw_count_cache[0] == revision:
-            return self._raw_count_cache[1]
+        # The raw log lives below the snapshot directory. Updating that file
+        # does not change the snapshot root directory metadata on Windows, so
+        # a cached count keyed only by the root revision can hide newly
+        # materialized evidence. Rescan the bounded snapshot directory each
+        # time and use the cache only as diagnostic state.
         if revision == (0, 0):
             return 0
         count = sum(
@@ -162,19 +174,7 @@ class AcMeshLinkArchiveReader:
         return (stat_result.st_mtime_ns, stat_result.st_size)
 
     def _has_raw_snapshot(self) -> bool:
-        revision = self._raw_root_revision()
-        if self._raw_available_cache is not None and self._raw_available_cache[0] == revision:
-            return self._raw_available_cache[1]
-        if revision == (0, 0):
-            self._raw_available_cache = (revision, False)
-            return False
-        available = any(
-            path.is_dir() and not path.is_symlink()
-            and (path / "raw" / "mesh_link_raw.log").is_file()
-            for path in self.raw_root.iterdir()
-        )
-        self._raw_available_cache = (revision, available)
-        return available
+        return self._raw_snapshot_count() > 0
 
     def _ensure_archive_available(self) -> None:
         if not self.database_path.is_file() or self.database_path.is_symlink():
@@ -427,6 +427,88 @@ class AcMeshLinkArchiveReader:
             ).fetchone()
         return self._link(row) if row is not None else None
 
+    def read_ap_evidence(self, link_id: int, snapshot_id: int, session_id: str) -> dict | None:
+        """Inspect only this stored link, never resolve an archive against today's inventory."""
+        self._ensure_archive_available()
+        with closing(self._connect()) as connection:
+            columns = self._require_schema(connection)
+            row = self._ap_evidence_row(connection, columns, link_id, snapshot_id, session_id)
+        if row is None:
+            return None
+        return {
+            "site_id": self.site_id, "link_id": link_id, "snapshot_id": snapshot_id,
+            "session_id": session_id, **_project_ap_evidence(dict(row)),
+        }
+
+    @staticmethod
+    def _ap_evidence_row(connection, columns, link_id, snapshot_id, session_id):
+        # Only fixed column names may enter SQL; never fetch payload or unrelated columns.
+        selected = ", ".join("l." + key for key in _AP_EVIDENCE_FIELDS if key in columns)
+        return connection.execute(
+            f"""SELECT {selected}, s.ac_time AS snapshot_clock
+                FROM vehicle_mr_online_links AS l
+                JOIN vehicle_mr_online_snapshots AS s
+                 ON s.id = l.snapshot_id AND s.session_id = l.session_id
+                WHERE l.id = ? AND l.snapshot_id = ? AND l.session_id = ?""",
+            (link_id, snapshot_id, session_id),
+        ).fetchone()
+
+    def read_vehicle_ap_context(self, link_id: int, snapshot_id: int, session_id: str) -> dict | None:
+        """Bounded inspection of one train in the same AC sample, without a cross-source join."""
+        self._ensure_archive_available()
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN")
+            columns = self._require_schema(connection)
+            row = self._ap_evidence_row(connection, columns, link_id, snapshot_id, session_id)
+            if row is None:
+                return None
+            anchor = dict(row)
+            evidence = _project_ap_evidence(anchor)
+            scope = _stored_mapping(anchor, evidence)
+            if (not scope or not evidence["train_id"] or not evidence["ac_time"]
+                    or anchor["ac_time"] != anchor["snapshot_clock"]):
+                raise AcMeshLinkArchiveError("该归档行缺少可校验的车辆、AP、区间或同快照时钟证据")
+            selected = ", ".join(key for key in _AP_EVIDENCE_FIELDS if key in columns)
+            candidates = connection.execute(
+                f"""SELECT id, status, rssi, {selected}
+                    FROM vehicle_mr_online_links
+                    WHERE snapshot_id = ? AND session_id = ? AND train_id = ? COLLATE BINARY
+                      AND ac_time = ? COLLATE BINARY
+                    ORDER BY id LIMIT ?""",
+                (snapshot_id, session_id, anchor["train_id"], anchor["ac_time"], _VEHICLE_CONTEXT_LIMIT + 1),
+            ).fetchall()
+        # Inspect labels only within the already returned batch. Comparing the
+        # same AP at one stored identity revision is not an engineering join.
+        labels = {_section_label_identity(scope): {scope[-1]}}
+        observations = []
+        for row in candidates[:_VEHICLE_CONTEXT_LIMIT]:
+            candidate = dict(row)
+            projected = _project_ap_evidence(candidate)
+            mapping = _stored_mapping(candidate, projected)
+            if mapping:
+                labels.setdefault(_section_label_identity(mapping), set()).add(mapping[-1])
+            observations.append((candidate, projected, mapping))
+
+        items = [{
+            "link_id": candidate["id"],
+            "car_end_label": projected["car_end_label"],
+            "link_status": _evidence_text(candidate, "status"),
+            "rssi": candidate["rssi"] if type(candidate["rssi"]) is int else None,
+            "scope_status": "same_mapping" if mapping == scope else (
+                "other_mapping" if mapping else "unlocated"
+            ),
+            "section_label": mapping[-1] if mapping else None,
+            "section_label_status": _section_label_status(mapping, labels),
+            **({"ap_identity_status": "archive_match_without_label"}
+               if projected["resolution"] == "matched" and projected["section"] is None else {}),
+        } for candidate, projected, mapping in observations]
+        return {
+            "site_id": self.site_id, "link_id": link_id, "snapshot_id": snapshot_id,
+            "session_id": session_id, "source_type": AC_MESH_LINK_ARCHIVE,
+            **evidence, "items": items, "truncated": len(candidates) > _VEHICLE_CONTEXT_LIMIT,
+            "section_label_status": _section_label_status(scope, labels),
+        }
+
     def _link(self, row: sqlite3.Row | tuple[object, ...]) -> AcMeshLinkArchiveLink:
         values = list(row)
         return AcMeshLinkArchiveLink(
@@ -453,14 +535,19 @@ class AcMeshLinkArchiveReader:
         return connection
 
     @staticmethod
-    def _require_schema(connection: sqlite3.Connection) -> None:
+    def _require_schema(connection: sqlite3.Connection) -> set[str]:
+        link_columns: set[str] = set()
         for table, required in _REQUIRED_COLUMNS.items():
             columns = {str(row[1]) for row in connection.execute(f"PRAGMA table_info({table})")}
+            if table == _LINK_TABLE:
+                link_columns = columns
             missing = sorted(required - columns)
             if missing:
                 raise AcMeshLinkArchiveError(
                     f"SOURCE DATA UNAVAILABLE: {table} missing fields: {', '.join(missing)}"
                 )
+
+        return link_columns
 
     @staticmethod
     def _time_filter(column: str, start_time: str, end_time: str) -> tuple[str, list[object]]:
@@ -484,6 +571,58 @@ class AcMeshLinkArchiveReader:
     def _check_cancel(cancel: Callable[[], bool] | None) -> None:
         if cancel is not None and cancel():
             raise AcMeshLinkArchiveCancelled("AC Mesh-Link archive query cancelled")
+
+
+def _evidence_text(record: dict, key: str) -> str | None:
+    text = record.get(key)
+    return text.strip() if isinstance(text, str) and text.strip().casefold() not in EMPTY_VALUES else None
+
+
+def _project_ap_evidence(record: dict) -> dict:
+    status = _evidence_text(record, "identity_status")
+    source = _evidence_text(record, "identity_source")
+    entity = _evidence_text(record, "identity_entity_id")
+    raw_revision = record.get("identity_revision")
+    revision = raw_revision if type(raw_revision) is int and raw_revision > 0 else None
+    matched = bool(status == "matched" and entity and source and revision
+                   and normalize_mac_key(record.get("matched_ap_mac")) and not str(record.get("identity_reason") or "").strip())
+    resolution = "matched" if matched else (
+        status if status in {"ambiguous", "invalid", "unresolved"} else
+        "incomplete" if status else "not_recorded"
+    )
+    label = _evidence_text(record, "car_end_label")
+    expected = {"CT": "TC1", "CW": "TC2"}.get(_evidence_text(record, "car_end") or "")
+    side = label if label in {"TC1", "TC2"} and label == expected else None
+    return {
+        "ac_time": _evidence_text(record, "ac_time"), "train_id": _evidence_text(record, "train_id"),
+        "car_end_label": side, "resolution": resolution,
+        "entity_id": entity if matched else None,
+        # A historical label, not a stable engineering interval ID.
+        "section": _evidence_text(record, "matched_section") if matched else None,
+        "identity_source": source if matched else None, "identity_revision": revision,
+    }
+
+
+def _stored_mapping(record: dict, evidence: dict) -> tuple | None:
+    if evidence["resolution"] != "matched" or not evidence["section"]:
+        return None
+    return (
+        evidence["entity_id"], normalize_mac_key(record.get("matched_ap_mac")),
+        evidence["identity_source"], evidence["identity_revision"], evidence["section"],
+    )
+
+
+def _section_label_identity(mapping: tuple) -> tuple:
+    entity, physical_mac, _source, revision, _label = mapping
+    return entity, physical_mac, revision
+
+
+def _section_label_status(mapping: tuple | None, labels: dict[tuple, set[str]]) -> str:
+    if not mapping:
+        return "archive_label_missing"
+    if len(labels[_section_label_identity(mapping)]) > 1:
+        return "archive_labels_disagree"
+    return "archive_label_only"
 
 
 def _optional_int(value: object) -> int | None:

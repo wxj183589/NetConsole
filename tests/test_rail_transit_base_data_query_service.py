@@ -3,18 +3,33 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from netconsole.backend.api.rail_transit_base_data_router import router
 from netconsole.models.api.rail_transit_base_data import SectionDTO
+from netconsole.parsers.h3c.ac.mesh_link_parser import VehicleMrMeshLink, VehicleMrMeshParseResult
+from netconsole.repositories.device_repository import DeviceRepository
+from netconsole.services.ac.mesh_link_query_service import AcMeshLinkQueryService
+from netconsole.services.vehicle_mr_online import VehicleMrOnlineStore
 from netconsole.core.database import Database
 from netconsole.services.ap_identity import ApIdentityQueryService
 from netconsole.services.rail_transit.base_data_query_service import RailTransitBaseDataQueryService
 from netconsole.services.rail_transit.trackside_ap_location import (
     resolve_trackside_ap_location,
 )
+from netconsole.models.api.rail_transit_base_data import ImportPreviewRowDTO
+from netconsole.services.rail_transit.base_data_import_service import RailTransitBaseDataImportService
 from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
-from tests.support.rail_transit_base_data_fixture import build_rail_transit_base_data_fixture
+from tests.support.rail_transit_base_data_fixture import (
+    build_rail_transit_base_data_fixture,
+    insert_device_station_source_rows,
+)
 
 
 def _fingerprint(path: Path) -> tuple[str, int]:
@@ -61,6 +76,243 @@ def test_base_data_queries_relations_and_quality_are_read_only(tmp_path: Path) -
     codes = {item.code for item in issues.items}
     assert {"ap_mac_duplicate", "ap_mileage_invalid", "mr_train_unbound", "section_mileage_unavailable"} <= codes
     assert _fingerprint(db_path) == before
+
+
+def _write_mesh_snapshot(
+    store: VehicleMrOnlineStore, session_id: str, indices: range, *, sample_index: int = 1,
+) -> int:
+    links = [
+        VehicleMrMeshLink(
+            peer_name=f"MR-TEST-{index:03d}",
+            peer_mac=f"0A00-0000-{index:04X}",
+            local_ap_name="AP-Offline" if index in (0, 201) else "AP-Online",
+            local_mac="0000-0002-0001" if index in (0, 201) else "0000-0001-0001",
+            status="Forwarding",
+        )
+        for index in indices
+    ]
+    return store.persist_snapshot(session_id, sample_index, VehicleMrMeshParseResult(links=links), [], {}, 1)
+
+
+@pytest.mark.parametrize("consumer", ["relations", "ap_runtime"])
+def test_base_data_reads_one_mesh_snapshot_during_publication_and_retention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, consumer: str,
+) -> None:
+    paths, db_path = build_rail_transit_base_data_fixture(tmp_path)
+    database = Database(db_path)
+    with closing(database.connect()) as conn, conn:
+        conn.execute("UPDATE ap_extension_points SET ap_name = 'AP-Offline' WHERE ap_name = 'AP-Section'")
+    ApIdentityQueryService(database).rebuild_index("mesh_snapshot_test")
+    controller = next(device for device in DeviceRepository(database).list() if device.device_uuid == "ac-1")
+    store = VehicleMrOnlineStore(paths, "demo")
+    session_id = store.create_session(controller, 60)
+    with closing(store.connect()) as conn:
+        assert conn.execute("PRAGMA journal_mode = WAL").fetchone()[0] == "wal"
+    old_id = _write_mesh_snapshot(store, session_id, range(1, 202))
+    with closing(store.connect()) as conn, conn:
+        for table in ("vehicle_mr_online_snapshots", "vehicle_mr_online_links"):
+            conn.execute(f"UPDATE {table} SET created_at = '2000-01-01 00:00:00'")
+
+    mesh_query = AcMeshLinkQueryService(paths)
+    fetch_snapshot_row = mesh_query._snapshot_row
+    selected_ids = []
+
+    def publish_next_snapshot(conn, snapshot_id):
+        row = fetch_snapshot_row(conn, snapshot_id)
+        assert conn.in_transaction
+        selected_ids.append(int(row["id"]))
+        assert _write_mesh_snapshot(store, session_id, range(201), sample_index=2) > old_id
+        assert store.cleanup_history() == 202
+        return row
+
+    monkeypatch.setattr(mesh_query, "_snapshot_row", publish_next_snapshot)
+    service = RailTransitBaseDataQueryService(paths, mesh_query=mesh_query)
+    if consumer == "relations":
+        tail = service.list_relations("demo", page=2, page_size=200)
+        assert tail.total == 201
+        assert [row.mr_name for row in tail.items] == ["MR-TEST-201"]
+    else:
+        old_ap = next(ap for ap in service.list_ap_status_items("demo") if ap.name == "AP-Offline")
+        assert old_ap.runtime.mesh_status == "online"
+        assert old_ap.runtime.mesh_related_name == "MR-TEST-201"
+    assert selected_ids == [old_id]
+    with closing(store.connect()) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM vehicle_mr_online_links WHERE snapshot_id = ?", (old_id,)).fetchone()[0] == 0
+    latest = RailTransitBaseDataQueryService(paths)
+    assert [row.mr_name for row in latest.list_relations("demo", page_size=1).items] == ["MR-TEST-000"]
+    latest_ap = next(ap for ap in latest.list_ap_status_items("demo") if ap.name == "AP-Offline")
+    assert latest_ap.runtime.mesh_related_name == "MR-TEST-000"
+
+
+def test_base_data_relations_http_distinguishes_empty_snapshot_from_mesh_db_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths, db_path = build_rail_transit_base_data_fixture(tmp_path)
+    controller = next(device for device in DeviceRepository(Database(db_path)).list() if device.device_uuid == "ac-1")
+    store = VehicleMrOnlineStore(paths, "demo")
+    session_id = store.create_session(controller, 60)
+    _write_mesh_snapshot(store, session_id, range(0))
+    mesh_query = AcMeshLinkQueryService(paths)
+    connect = mesh_query._connect
+
+    def connect_without_wait(path):
+        conn = connect(path)
+        conn.execute("PRAGMA busy_timeout = 0")
+        return conn
+
+    monkeypatch.setattr(mesh_query, "_connect", connect_without_wait)
+    service = RailTransitBaseDataQueryService(paths, mesh_query=mesh_query)
+    app = FastAPI()
+    app.state.paths = paths
+    app.state.rail_transit_base_data_query_service = service
+    app.include_router(router, prefix="/api")
+    url = "/api/rail-transit/base-data/relations?site_id=demo"
+    with TestClient(app) as client, closing(store.connect()) as lock:
+        empty = client.get(url)
+        assert empty.status_code == 200
+        assert empty.json() == {"items": [], "total": 0, "page": 1, "page_size": 50}
+        _write_mesh_snapshot(store, session_id, range(1, 2), sample_index=2)
+        assert lock.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        lock.execute("BEGIN EXCLUSIVE")
+        try:
+            failed = client.get(url)
+            assert failed.status_code == 503
+            assert failed.json() == {"detail": "轨道交通基础资料数据库暂时不可读"}
+            aps = service.list_ap_status_items("demo")
+            assert aps and all(ap.runtime.mesh_status == "unknown" for ap in aps)
+        finally:
+            lock.rollback()
+        recovered = client.get(url)
+        assert recovered.status_code == 200
+        assert [row["mr_name"] for row in recovered.json()["items"]] == ["MR-TEST-001"]
+        with lock:
+            lock.execute("DROP TABLE vehicle_mr_online_links")
+        failed = client.get(url)
+        assert failed.status_code == 503
+        assert failed.json() == {"detail": "轨道交通基础资料数据库暂时不可读"}
+
+
+def test_edit_snapshot_uses_rail_device_scope_and_station_binding_authority(
+    tmp_path: Path,
+) -> None:
+    paths, db_path = build_rail_transit_base_data_fixture(tmp_path)
+    now = "2026-12-06T12:00:00+08:00"
+    with Database(db_path).connect() as connection:
+        group_id = connection.execute(
+            "INSERT INTO device_groups (site_id, name, sort_order, created_at, updated_at) "
+            "VALUES ('demo', '车站', 9, ?, ?)",
+            (now, now),
+        ).lastrowid
+        connection.execute(
+            """
+            INSERT INTO ap_extension_points(
+                site_id, belong_type, station_id, station_name, ap_point_code,
+                raw_payload_json, source_file, created_at, updated_at
+            ) VALUES ('demo', '__base_station__', 'station:source-a', '车站A', '-', ?, ?, ?, ?)
+            """,
+            (
+                json.dumps(
+                    {
+                        "node_uid": "node:source-a",
+                        "code": "01",
+                        "sort_order": 1,
+                        "node_type": "station",
+                        "path_code": "MAIN",
+                        "participates_in_direction": True,
+                        "enabled": True,
+                        "source_kind": "device_station_field",
+                        "source_station_value": "01-车站A",
+                    },
+                    ensure_ascii=False,
+                ),
+                "device-source-test",
+                now,
+                now,
+            ),
+        )
+        insert_device_station_source_rows(
+            connection,
+            [
+                ("station-source-included", "来源设备在用", "SOURCE-IN", "01-车站A", "station:source-a", group_id, "10.90.0.1"),
+                ("station-source-excluded", "来源设备停用", "SOURCE-OUT", "01-车站A", "station:source-a", group_id, "10.90.0.2"),
+            ],
+            now,
+        )
+        connection.execute(
+            "UPDATE devices SET work_scope_status='excluded' "
+            "WHERE device_uuid='station-source-excluded'"
+        )
+        connection.commit()
+
+    snapshot = RailTransitBaseDataQueryService(paths).get_edit_snapshot(
+        "demo", scope="stations"
+    )
+    station = next(item for item in snapshot["stations"] if item.id == "station:source-a")
+
+    assert station.source_device_count == 1
+    assert station.source_sync_status == "matched"
+    assert snapshot["device_station_bindings"] == [
+        {
+            "device_id": "station-source-included",
+            "station_id": "station:source-a",
+            "source": "migration",
+        },
+        {
+            "device_id": "station-source-excluded",
+            "station_id": "station:source-a",
+            "source": "migration",
+        },
+    ]
+
+
+def test_base_data_reads_and_import_matching_are_scoped_to_requested_site(
+    tmp_path: Path,
+) -> None:
+    paths, db_path = build_rail_transit_base_data_fixture(tmp_path)
+    now = "2026-12-07T12:00:00+08:00"
+    with Database(db_path).connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO ap_extension_points(
+                site_id, belong_type, station_name, ap_point_code,
+                ap_name, ap_mac_norm, ap_mac_display, source_file,
+                created_at, updated_at
+            ) VALUES ('other', 'station', '其他局点', 'OTHER-001',
+                      'AP-Other-Scope', '001122334455', '0011-2233-4455',
+                      'other.xlsx', ?, ?)
+            """,
+            (now, now),
+        )
+        connection.execute(
+            """
+            INSERT INTO device_groups(site_id, name, sort_order, created_at, updated_at)
+            VALUES ('other', '车站', 99, ?, ?)
+            """,
+            (now, now),
+        )
+        connection.commit()
+
+    query = RailTransitBaseDataQueryService(paths)
+    assert all(item.name != "AP-Other-Scope" for item in query.list_ap_location_items("demo"))
+    assert all(
+        row.get("ap_name") != "AP-Other-Scope"
+        for row in query.repository.list_ap_records("demo")
+    )
+    snapshot = query.get_edit_snapshot("demo", scope="stations")
+    assert all(item.name != "AP-Other-Scope" for item in snapshot["trackside_aps"])
+
+    plan = RailTransitBaseDataImportService(paths).build_merge_plan(
+        site_id="demo",
+        source_file_name="demo.xlsx",
+        source_file_sha256="a" * 64,
+        rows=[
+            ImportPreviewRowDTO(
+                row_number=1,
+                values={"ap_point_code": "DEMO-001", "ap_mac_norm": "001122334455"},
+            )
+        ],
+    )
+    assert plan.items[0].result == "CREATE"
 
 
 def test_infrastructure_projects_bidirectional_sections_as_one_stable_interval(tmp_path: Path) -> None:
@@ -559,14 +811,8 @@ def test_trackside_ap_runtime_uses_unique_mac_and_marks_ambiguous_matches(tmp_pa
         ) -> dict[str, dict[str, object]]:
             return {}
 
-        def list_current_links(
-            self,
-            _site_id: str,
-            *,
-            page: int,
-            page_size: int,
-        ) -> SimpleNamespace:
-            return SimpleNamespace(items=[])
+        def list_all_current_links(self, _site_id: str) -> list[SimpleNamespace]:
+            return []
 
     service = RailTransitBaseDataQueryService(paths, ac_query=FakeAcQuery(), mesh_query=EmptyMeshQuery())  # type: ignore[arg-type]
     items = service.list_aps("demo", page_size=200).items
@@ -670,7 +916,7 @@ def test_ap_list_pages_before_runtime_and_never_calls_full_scans(
             self.calls.append(list(macs))
             return {}
 
-        def list_current_links(self, *_args, **_kwargs) -> SimpleNamespace:
+        def list_all_current_links(self, _site_id: str) -> list[SimpleNamespace]:
             raise AssertionError("AP 列表不得构建全量 MESH 链路")
 
     ac_query = PageAcQuery()

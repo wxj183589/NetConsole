@@ -448,6 +448,11 @@ def test_parse_lldp_brief_merges_wrapped_port_id() -> None:
     assert neighbor["neighbor_sysname"] == "HZDT-TEST-01"
 
 
+def test_empty_zte_lldp_responses_are_not_confirmed_absence() -> None:
+    assert parse_lldp_brief("").status == "PARSE_FAILED"
+    assert parse_lldp_entries("   ").status == "PARSE_FAILED"
+
+
 def test_parse_lldp_entry_unfolds_description_and_extracts_details() -> None:
     parsed = parse_lldp_entries(_fixture("hzdt10_show_lldp_entry.txt"))
 

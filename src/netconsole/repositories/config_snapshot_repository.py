@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import closing
+from dataclasses import dataclass, replace
 from datetime import datetime
 from collections.abc import Iterable
 
@@ -33,29 +34,30 @@ class ConfigSnapshotRepository:
             conn.commit()
 
     def create(self, snapshot: ConfigSnapshot) -> ConfigSnapshot:
-        created_at = snapshot.created_at or datetime.now().isoformat(timespec="seconds")
-        with self.database.connect() as conn:
-            cursor = conn.execute(
-                """
-                INSERT INTO config_snapshots (
-                    device_id, device_uuid, timestamp, type, file_path, hash,
-                    raw_log_path, error_message, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    snapshot.device_id,
-                    snapshot.device_uuid,
-                    snapshot.timestamp,
-                    snapshot.type,
-                    snapshot.file_path,
-                    snapshot.hash,
-                    snapshot.raw_log_path,
-                    snapshot.error_message,
-                    created_at,
-                ),
-            )
-            conn.commit()
-            return self.get(int(cursor.lastrowid))
+        return self.create_many([snapshot])[0]
+
+    def create_many(self, snapshots: list[ConfigSnapshot]) -> list[ConfigSnapshot]:
+        if not snapshots:
+            return []
+        inserted = []
+        with closing(self.database.connect()) as conn, conn:
+            for snapshot in snapshots:
+                created_at = snapshot.created_at or datetime.now().isoformat(timespec="seconds")
+                cursor = conn.execute(
+                    """
+                    INSERT INTO config_snapshots (
+                        device_id, device_uuid, timestamp, type, file_path, hash,
+                        raw_log_path, error_message, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        snapshot.device_id, snapshot.device_uuid, snapshot.timestamp,
+                        snapshot.type, snapshot.file_path, snapshot.hash,
+                        snapshot.raw_log_path, snapshot.error_message, created_at,
+                    ),
+                )
+                inserted.append(replace(snapshot, id=int(cursor.lastrowid), created_at=created_at))
+        return inserted
 
     def get(self, snapshot_id: int) -> ConfigSnapshot:
         with self.database.connect() as conn:

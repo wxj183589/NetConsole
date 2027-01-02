@@ -27,7 +27,7 @@ from netconsole.services.device_command_profile_service import (
 from netconsole.services.job_center.job_context import JobContext
 from netconsole.services.job_center.local_process_adapter import LocalProcessAdapter
 from netconsole.services.job_center.task_application_service import TaskApplicationService
-from netconsole.services.netmiko_connection import sanitize_sensitive_text
+from netconsole.services.netmiko_connection import connection_targets, sanitize_sensitive_text
 
 
 DEVICE_HEALTH_CHECK_TASK_TYPE = "device_health_check"
@@ -122,13 +122,25 @@ class DeviceHealthCheckApplicationService:
                 platform_facts=platform_facts,
                 paths=self.paths,
             )
+            target = next(iter(connection_targets(device)), None)
+            target_available = target is not None
+            if support.supported and not target_available:
+                reason_code = "NO_CONNECTION_TARGET"
+                reason_message = "当前设备没有可用的主备采集地址，本次已跳过。"
+            else:
+                reason_code = str(support.reason_code or "")
+                reason_message = str(support.reason_message or "")
             plan: dict[str, object] = {
                 "device_uuid": device_uuid,
                 "device_name": str(device.name or ""),
                 "primary_address": str(device.primary_address or ""),
-                "supported": bool(support.supported),
-                "reason_code": str(support.reason_code or ""),
-                "reason_message": str(support.reason_message or ""),
+                "target_address": str(target.host or "") if target is not None else "",
+                "target_role": str(target.target_role or "") if target is not None else "",
+                "target_protocol": str(target.protocol or "") if target is not None else "",
+                "target_port": int(target.port or 0) if target is not None else 0,
+                "supported": bool(support.supported and target_available),
+                "reason_code": reason_code,
+                "reason_message": reason_message,
                 "platform_vendor": platform_facts.vendor,
                 "platform_role": platform_facts.role,
                 "platform": platform_facts.platform,
@@ -201,6 +213,17 @@ def run_device_health_check(context: JobContext) -> dict[str, object]:
         device = devices.get_by_uuid(device_uuid)
         if device is None:
             return _failed_result(plan, "设备不存在")
+        planned_target = str(plan.get("target_address") or "").strip()
+        if planned_target:
+            target = next(iter(connection_targets(device)), None)
+            if (
+                target is None
+                or str(target.host or "").strip() != planned_target
+                or str(target.target_role or "") != str(plan.get("target_role") or "")
+                or str(target.protocol or "") != str(plan.get("target_protocol") or "")
+                or int(target.port or 0) != int(plan.get("target_port") or 0)
+            ):
+                return _failed_result(plan, "提交时采集目标与执行时不一致，已拒绝连接")
         platform_facts = identify_device_platform(
             vendor=device.vendor_key,
             device_type=device.device_type,
@@ -255,6 +278,10 @@ def run_device_health_check(context: JobContext) -> dict[str, object]:
             "device_uuid": device_uuid,
             "device_name": str(device.name or ""),
             "primary_address": str(device.primary_address or ""),
+            "target_address": str(plan.get("target_address") or ""),
+            "target_role": str(plan.get("target_role") or ""),
+            "target_protocol": str(plan.get("target_protocol") or ""),
+            "target_port": int(plan.get("target_port") or 0),
             "status": status,
             "health_state": "OBSERVED" if collected.success else "UNKNOWN",
             "profile_id": profile.profile_id,
@@ -313,6 +340,10 @@ def _unsupported_result(plan: dict[str, object]) -> dict[str, object]:
         "device_uuid": str(plan.get("device_uuid") or ""),
         "device_name": str(plan.get("device_name") or ""),
         "primary_address": str(plan.get("primary_address") or ""),
+        "target_address": str(plan.get("target_address") or ""),
+        "target_role": str(plan.get("target_role") or ""),
+        "target_protocol": str(plan.get("target_protocol") or ""),
+        "target_port": int(plan.get("target_port") or 0),
         "status": "NOT_SUPPORTED",
         "health_state": "UNKNOWN",
         "profile_id": "",
@@ -327,6 +358,10 @@ def _failed_result(plan: dict[str, object], message: str) -> dict[str, object]:
         "device_uuid": str(plan.get("device_uuid") or ""),
         "device_name": str(plan.get("device_name") or ""),
         "primary_address": str(plan.get("primary_address") or ""),
+        "target_address": str(plan.get("target_address") or ""),
+        "target_role": str(plan.get("target_role") or ""),
+        "target_protocol": str(plan.get("target_protocol") or ""),
+        "target_port": int(plan.get("target_port") or 0),
         "status": "FAILED",
         "health_state": "UNKNOWN",
         "profile_id": str(plan.get("profile_id") or ""),

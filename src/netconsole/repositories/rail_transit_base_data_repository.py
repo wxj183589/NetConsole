@@ -230,10 +230,12 @@ class RailTransitBaseDataRepository:
         fields = ("id", *AP_MERGE_FIELDS, "created_at", "updated_at", "import_batch_id")
         with closing(self._read_connection(path)) as connection:
             self._require_table(connection)
-            columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(ap_extension_points)")}
-            selected = [field for field in fields if field in columns]
-            sql = ", ".join(f'"{field}"' for field in selected)
-            return [dict(row) for row in connection.execute(f"SELECT {sql} FROM ap_extension_points")]
+            return self._select_existing_columns(
+                connection,
+                "ap_extension_points",
+                fields,
+                site_id=site_id,
+            )
 
     def read_edit_snapshot(
         self,
@@ -263,6 +265,7 @@ class RailTransitBaseDataRepository:
             "protocol",
             "port",
             "remark",
+            "work_scope_status",
             "created_at",
             "updated_at",
         )
@@ -292,15 +295,25 @@ class RailTransitBaseDataRepository:
                     raise sqlite3.DatabaseError("base_data_revision metadata missing")
                 database_counter = str(revision_row["value"] or "0")
                 ap_rows = (
-                    self._select_existing_columns(connection, "ap_extension_points", ap_fields)
+                    self._select_existing_columns(
+                        connection,
+                        "ap_extension_points",
+                        ap_fields,
+                        site_id=site_id,
+                    )
                     if needs_ap_rows else []
                 )
                 device_rows = (
-                    self._select_existing_columns(connection, "devices", device_fields)
+                    self._select_device_engineering_rows(connection, device_fields)
                     if needs_device_rows else []
                 )
                 group_rows = (
-                    self._select_existing_columns(connection, "device_groups", ("id", "name"))
+                    self._select_existing_columns(
+                        connection,
+                        "device_groups",
+                        ("id", "name"),
+                        site_id=site_id,
+                    )
                     if needs_device_rows else []
                 )
                 plan_rows = (
@@ -310,6 +323,7 @@ class RailTransitBaseDataRepository:
                         plan_fields,
                         where="mode = ?",
                         parameters=("unified",),
+                        site_id=site_id,
                     )
                     if needs_plan_rows else []
                 )
@@ -357,6 +371,7 @@ class RailTransitBaseDataRepository:
         *,
         where: str = "",
         parameters: tuple[Any, ...] = (),
+        site_id: str | None = None,
     ) -> list[dict[str, Any]]:
         exists = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
@@ -373,9 +388,52 @@ class RailTransitBaseDataRepository:
             return []
         selected_sql = ", ".join(f'"{field}"' for field in selected)
         sql = f'SELECT {selected_sql} FROM "{table}"'
+        query_parameters = list(parameters)
+        if site_id is not None and "site_id" in columns:
+            where = f"({where}) AND site_id = ?" if where else "site_id = ?"
+            query_parameters.append(site_id)
         if where:
             sql = f"{sql} WHERE {where}"
-        return [dict(row) for row in connection.execute(sql, parameters)]
+        return [dict(row) for row in connection.execute(sql, tuple(query_parameters))]
+
+    @staticmethod
+    def _select_device_engineering_rows(
+        connection: sqlite3.Connection,
+        fields: Iterable[str],
+    ) -> list[dict[str, Any]]:
+        """Read device identity and rail engineering fields from one authority.
+
+        The edit snapshot feeds station-source counts and device bindings.  A
+        direct read from ``devices`` misses values maintained in
+        ``rail_device_engineering`` (notably ``station`` and ``station_id``),
+        while also making the collection scope easy to default incorrectly.
+        Use the same compatibility projection as the operational rail queries
+        so the snapshot cannot disagree with the current device identity.
+        """
+
+        device_source = device_engineering_read_source(connection)
+        available = {
+            str(row[1]) for row in connection.execute('PRAGMA table_info("devices")')
+        }
+        # The engineering projection always supplies these aliases, even for
+        # legacy databases whose ``devices`` table no longer owns the fields.
+        engineering_aliases = {"station", "station_id", "project_phase"}
+        has_engineering_projection = device_source != "devices"
+        selected = [
+            field
+            for field in fields
+            if field in available
+            or (has_engineering_projection and field in engineering_aliases)
+        ]
+        if not selected:
+            return []
+        selected_sql = ", ".join(f'"{field}"' for field in selected)
+        return [
+            dict(row)
+            for row in connection.execute(
+                f"SELECT {selected_sql} FROM {device_source}"
+            )
+        ]
 
     def station_reference_summary(
         self,
@@ -1625,6 +1683,7 @@ class RailTransitBaseDataRepository:
             raise RailTransitBaseDataConstraintError("设备站点绑定格式无效")
         updated = 0
         seen: set[str] = set()
+        normalized_bindings: list[tuple[str, str]] = []
         for raw in bindings:
             if not isinstance(raw, Mapping):
                 raise RailTransitBaseDataConstraintError("设备站点绑定格式无效")
@@ -1633,6 +1692,50 @@ class RailTransitBaseDataRepository:
             if not device_id or device_id in seen:
                 raise RailTransitBaseDataConstraintError("设备站点绑定包含重复或空设备 ID")
             seen.add(device_id)
+            station = connection.execute(
+                """
+                SELECT station_name, raw_payload_json FROM ap_extension_points
+                WHERE belong_type = '__base_station__' AND station_id = ?
+                LIMIT 1
+                """,
+                (station_id,),
+            ).fetchone()
+            if station is None:
+                raise RailTransitBaseDataConstraintError(
+                    "设备绑定引用的 station_id 不存在"
+                )
+            normalized_bindings.append((device_id, station_id))
+
+        # replace receives the complete edit-draft snapshot. Clear prior
+        # bindings to this site's stations that are absent from that snapshot.
+        station_ids = {
+            str(row[0] or "")
+            for row in connection.execute(
+                """
+                SELECT station_id FROM ap_extension_points
+                WHERE belong_type = '__base_station__' AND site_id = ?
+                """,
+                (site_id,),
+            ).fetchall()
+            if str(row[0] or "")
+        }
+        selected_devices = {device_id for device_id, _ in normalized_bindings}
+        if station_ids:
+            placeholders = ", ".join("?" for _ in station_ids)
+            existing = connection.execute(
+                f"SELECT device_uuid FROM {device_engineering_read_source(connection)} "
+                f"WHERE station_id IN ({placeholders})",
+                tuple(sorted(station_ids)),
+            ).fetchall()
+            for row in existing:
+                device_uuid = str(row[0] or "")
+                if device_uuid and device_uuid not in selected_devices:
+                    save_device_engineering(
+                        connection, device_uuid, site_id, station_id="", station_name=""
+                    )
+                    updated += 1
+
+        for device_id, station_id in normalized_bindings:
             station = connection.execute(
                 """
                 SELECT station_name, raw_payload_json FROM ap_extension_points

@@ -41,7 +41,7 @@ describe('history V2 compact workspace layout contract', () => {
   })
 
   it('invalidates in-flight work and clears page timers when the History view is disposed', () => {
-    expect(source).toMatch(/onBeforeUnmount\(\(\) => \{\s+pageDisposed = true\s+queryRequest\.cancel\(\)\s+mrSessionRequest\?\.abort\(\)\s+fleetTargetsRequest\?\.abort\(\)\s+stopLivePolling\(\)\s+stopReplay\(\)\s+\}\)/)
+    expect(source).toMatch(/onBeforeUnmount\(\(\) => \{\s+pageDisposed = true\s+nativeImportedQuickPingRequest\?\.abort\(\)\s+queryRequest\.cancel\(\)\s+mrSessionRequest\?\.abort\(\)\s+fleetTargetsRequest\?\.abort\(\)\s+stopLivePolling\(\)\s+stopReplay\(\)\s+\}\)/)
     expect(source).toContain('function stopLivePolling(): void')
     expect(source).toContain('function stopReplay(): void')
     expect(source).toContain('if (currentRequest.isCurrent()) loading.value = false')
@@ -62,12 +62,40 @@ describe('history V2 compact workspace layout contract', () => {
     expect(source).toContain('<HistoryV2TimeNavigator v-if="result"')
   })
 
+  it('exposes V1 imported Quick Ping summaries as a separate read-only source', () => {
+    expect(source).toContain('value="imported-v1"')
+    expect(source).toContain('result?.imported_quick_ping_facts?.length')
+    expect(source).toContain('aria-label="V1 Quick Ping 运行汇总"')
+    expect(source).toContain('aria-label="V1 Quick Ping 目标摘要"')
+  })
+
   it('keeps archive identity bound to the active site instead of HZL10', () => {
     expect(source).toContain('activeSiteContext.value?.siteId')
     expect(source).toContain('watch([() => activeSiteContext.value?.siteId, () => activeSiteContext.value?.revision, siteContextState]')
     expect(source).toMatch(/queryRequest\.cancel\(\)\s+mrSessionRequest\?\.abort\(\)\s+fleetTargetsRequest\?\.abort\(\)\s+if \(state === 'switching'\) \{/)
     expect(source).toContain('const end = new Date()')
     expect(source).not.toContain('hzl10')
+  })
+
+  it('exposes the mature native Syslog history only in the verified V2 History workspace', () => {
+    expect(source).toContain('v-model="nativeHistoryTab"')
+    expect(source).toContain(`:disabled="item.key !== 'ground' && item.key !== 'mr-archive' && item.key !== 'syslog'"`)
+    expect(source).toContain(`<GroundNativeHistoryPlayback v-else-if="item.key === 'syslog' && nativeHistoryTab === 'syslog'" syslog-only />`)
+  })
+
+  it('keeps native probe and imported Quick Ping consumers reachable from the V2 History source selector', () => {
+    const nativeTemplate = source.match(/<el-tabs v-if="nativeProduct"[\s\S]*?<\/el-tabs>/)?.[0] || ''
+    expect(nativeTemplate).toContain('v-model="nativeGroundSource"')
+    expect(nativeTemplate).toContain('value="native-probes"')
+    expect(nativeTemplate).toContain("<GroundNativeHistoryPlayback v-else-if=\"nativeGroundSource === 'native-probes'\" />")
+    expect(nativeTemplate).toContain('value="imported-v1"')
+    expect(nativeTemplate).toContain('aria-label="Imported Quick Ping run summaries"')
+    expect(nativeTemplate).toContain('aria-label="Imported Quick Ping target summaries"')
+    expect(nativeTemplate).toContain('aria-label="Imported Quick Ping events"')
+    expect(source).toContain("createHistoryV2Adapter('ground', 'imported-v1').query(query, controller.signal)")
+    expect(source).toContain('site_id: scope.siteId')
+    expect(source).toContain('start_time: startTime')
+    expect(source).toContain('end_time: endTime')
   })
 
   it('uses compact tab and page spacing without reducing track height', () => {

@@ -10,7 +10,16 @@ from netconsole.core.ping.fping_v5_runner import check_fping_v5_available, resol
 from netconsole.core.ping.fping_v5_stats import FpingV5Stats
 from netconsole.models.online_mr_models import FpingConfig
 from netconsole.services.network_tools.iperf_runner import IperfClientConfig
-from netconsole.services.online_mr.event_bus import EVENT_FPING_V5_SAMPLE, EVENT_IPERF3_ERROR, EVENT_IPERF3_SAMPLE, OnlineMrEvent, OnlineMrEventBus
+from netconsole.services.online_mr.event_bus import (
+    EVENT_BUSY_SAMPLE,
+    EVENT_FPING_V5_SAMPLE,
+    EVENT_IPERF3_ERROR,
+    EVENT_IPERF3_SAMPLE,
+    EVENT_MESH_SAMPLE,
+    EVENT_STATS_SAMPLE,
+    OnlineMrEvent,
+    OnlineMrEventBus,
+)
 from netconsole.services.online_mr.db.event_db_writer import OnlineMrEventDbWriter
 from netconsole.services.online_mr.diagnosis_engine import OnlineMrDiagnosisEngine
 from netconsole.services.online_mr.parser.event_parser_engine import EventParserEngine
@@ -322,6 +331,62 @@ def test_diagnosis_engine_scores_fping_and_iperf() -> None:
     assert engine.module_scores["iperf"] == 80.0
     assert engine.score < 100.0
     assert engine.issues[0].issue_type == "PING_LOSS"
+
+
+def test_diagnosis_engine_preserves_explicit_zero_metrics() -> None:
+    engine = OnlineMrDiagnosisEngine()
+    timestamp = datetime(2026, 6, 27, 10, 0, 0)
+
+    engine.on_event(
+        OnlineMrEvent(
+            timestamp=timestamp,
+            session_id="s1",
+            device_id=7,
+            source="ssh",
+            module="mesh",
+            event_type=EVENT_MESH_SAMPLE,
+            payload={"mr_rssi": 0, "local_rssi": 40},
+        )
+    )
+    engine.on_event(
+        OnlineMrEvent(
+            timestamp=timestamp,
+            session_id="s1",
+            device_id=7,
+            source="ssh",
+            module="busy",
+            event_type=EVENT_BUSY_SAMPLE,
+            payload={"tx_busy": 0, "rx_busy": 80},
+        )
+    )
+    engine.on_event(
+        OnlineMrEvent(
+            timestamp=timestamp,
+            session_id="s1",
+            device_id=7,
+            source="ssh",
+            module="stats",
+            event_type=EVENT_STATS_SAMPLE,
+            payload={"score": 0},
+        )
+    )
+    engine.on_event(
+        OnlineMrEvent(
+            timestamp=timestamp,
+            session_id="s1",
+            device_id=7,
+            source="iperf3",
+            module="iperf",
+            event_type=EVENT_IPERF3_SAMPLE,
+            payload={"throughput_score": 0, "throughput_mbps": 80},
+        )
+    )
+
+    assert engine.module_scores["mesh"] == 0.0
+    assert engine.module_scores["busy"] == 100.0
+    assert engine.module_scores["stats"] == 0.0
+    assert engine.module_scores["iperf"] == 0.0
+    assert any(issue.issue_type == "WEAK_SIGNAL" for issue in engine.issues)
 
 
 def test_sliding_window_buffer_trims_old_events() -> None:

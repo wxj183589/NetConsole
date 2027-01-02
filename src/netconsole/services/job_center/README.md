@@ -2,7 +2,7 @@
 
 本目录实现后台 Job 的模型、注册表、运行器、查询、取消、事件和 Worker/进程协议。设备、采集、Traffic 等长耗时任务必须通过这里或明确的兼容边界执行。
 
-主要入口为 `job_registry.py`、`job_runner.py`、`task_application_service.py` 和 `worker_protocol.py`；`legacy_tasks.py` 仍是兼容层，不能写成全部迁移完成。修改生命周期时运行 Job Center、Web API 和取消测试。
+主要入口为 `job_registry.py`、`job_runner.py`、`task_application_service.py` 和 `worker_protocol.py`；V2 正式任务必须从 Job Registry 进入，旧版任务分发入口已移除。修改生命周期时运行 Job Center、Web API 和取消测试。
 
 ## 用途与边界
 
@@ -14,7 +14,7 @@
 
 ## 依赖关系
 
-Job Center 由 Application/API 调用，依赖 Service、Repository、LocalProcessAdapter、Export/Agent/Traffic handler；`legacy_tasks.py` 是兼容层，不代表全部已迁移。
+Job Center 由 Application/API 调用，依赖 Service、Repository、LocalProcessAdapter、Export/Agent/Traffic handler；新增能力不得回接已退役的旧任务分发入口。
 
 ## 数据与状态
 

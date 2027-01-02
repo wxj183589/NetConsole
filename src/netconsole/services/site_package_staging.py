@@ -37,6 +37,43 @@ _INTERNAL_STAGING_PREFIXES = (
 _OPERATION_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
+def is_site_database_relative_path(relative: Path) -> bool:
+    """Reserve the site's database directory, including SQLite sidecars."""
+    return bool(relative.parts and relative.parts[0].casefold() == "db")
+
+
+def _verified_raw_only_sync_import(payload: dict[str, object]) -> bool:
+    # v1 predates protected Raw-only file admission; never infer DB ownership
+    # from that journal's mode alone.
+    return payload.get("schema_version") == 2 and payload.get("raw_only") is True
+
+
+def _unknown_sync_database_outcome(payload: dict[str, object], *, before_database: bool = False) -> bool:
+    return (
+        payload["state"] == "APPLYING"
+        and not _verified_raw_only_sync_import(payload)
+        and not (before_database and payload["schema_version"] in {2, 3})
+    )
+
+
+# Local transaction receipts are never copied into a portable site package.
+def strip_local_sync_receipts(connection: sqlite3.Connection) -> None:
+    connection.execute("DROP TABLE IF EXISTS netconsole_sync_commit_receipt")
+
+
+def write_local_sync_receipt(
+    connection: sqlite3.Connection, receipt: tuple[str, str, str], role: str,
+) -> None:
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS netconsole_sync_commit_receipt ("
+        "operation_id TEXT PRIMARY KEY, package_sha256 TEXT NOT NULL, "
+        "site_uuid TEXT NOT NULL, role TEXT NOT NULL)"
+    )
+    connection.execute(
+        "INSERT INTO netconsole_sync_commit_receipt VALUES (?, ?, ?, ?)", (*receipt, role),
+    )
+
+
 @dataclass
 class SitePackageStagingRecovery:
     removed_internal_entries: int = 0
@@ -46,13 +83,14 @@ class SitePackageStagingRecovery:
     completed_site_imports: int = 0
     restored_sync_imports: int = 0
     completed_sync_imports: int = 0
+    pending_sync_imports: int = 0
     rolled_back_lightweight_assets: int = 0
     completed_lightweight_assets: int = 0
     failures: list[dict[str, str]] = field(default_factory=list)
 
     @property
     def status(self) -> str:
-        return "PASS" if not self.failures else "PARTIAL"
+        return "PARTIAL" if self.failures or self.pending_sync_imports else "PASS"
 
     def to_dict(self) -> dict[str, object]:
         return {"status": self.status, **asdict(self)}
@@ -312,7 +350,13 @@ class SitePackageStagingLifecycle:
         tasks_existed: bool,
         metadata_existed: bool,
         audit_path: Path,
+        staged_asset_phase: bool = False,
+        receipt_site_uuid: str | None = None,
     ) -> Path:
+        if staged_asset_phase and (os.name != "posix" or raw_only):
+            raise ValueError("durable Site Sync asset phase requires structured POSIX import")
+        if receipt_site_uuid is not None and (raw_only or not self._valid_receipt_site_uuid(receipt_site_uuid)):
+            raise ValueError("invalid structured sync receipt scope")
         normalized_operation = operation_id.replace("-", "")
         if not _OPERATION_ID_RE.fullmatch(normalized_operation):
             raise ValueError("invalid Site Sync import operation id")
@@ -321,10 +365,10 @@ class SitePackageStagingLifecycle:
         recovery = Path(recovery).resolve()
         audit_path = Path(audit_path).resolve()
         self._validate_sync_import_paths(target, recovery, audit_path)
-        self._write_journal(
+        self._write_sync_import_journal(
             journal,
             {
-                "schema_version": 1,
+                "schema_version": 3 if staged_asset_phase else 2,
                 "operation_id": normalized_operation,
                 "state": "PREPARING",
                 "created_at_utc": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -335,6 +379,7 @@ class SitePackageStagingLifecycle:
                 "package_sha256": str(package_sha256),
                 "base_revision": int(base_revision),
                 "raw_only": bool(raw_only),
+                **({"receipt_site_uuid": receipt_site_uuid} if receipt_site_uuid is not None else {}),
                 "devices_existed": bool(devices_existed),
                 "tasks_existed": bool(tasks_existed),
                 "metadata_existed": bool(metadata_existed),
@@ -350,15 +395,24 @@ class SitePackageStagingLifecycle:
         *,
         applied_revision: int | None = None,
     ) -> None:
-        if state not in {"PREPARED", "APPLYING", "APPLIED"}:
+        if state not in {"PREPARED", "ASSETS_APPLYING", "APPLYING", "APPLIED"}:
             raise ValueError("invalid Site Sync import state")
         path, payload = self._validated_sync_import_journal(Path(journal))
         del path
+        if payload["schema_version"] == 3:
+            previous = {
+                "PREPARED": "PREPARING", "ASSETS_APPLYING": "PREPARED",
+                "APPLYING": "ASSETS_APPLYING", "APPLIED": "APPLYING",
+            }
+            if payload["state"] != previous[state]:
+                raise ValueError("invalid durable Site Sync stage transition")
+        elif state == "ASSETS_APPLYING":
+            raise ValueError("Site Sync journal version does not support the asset phase")
         payload["state"] = state
         if applied_revision is not None:
             payload["applied_revision"] = int(applied_revision)
         payload["updated_at_utc"] = datetime.now(UTC).isoformat(timespec="seconds")
-        self._write_journal(Path(journal), payload)
+        self._write_sync_import_journal(Path(journal), payload)
 
     def record_sync_import_created_path(self, journal: Path, created: Path) -> None:
         target, payload = self._validated_sync_import_journal(Path(journal))
@@ -369,6 +423,8 @@ class SitePackageStagingLifecycle:
             raise ValueError("Site Sync created path escaped target") from exc
         if not relative or relative.startswith("../"):
             raise ValueError("invalid Site Sync created path")
+        if (_verified_raw_only_sync_import(payload) or payload["schema_version"] == 3) and is_site_database_relative_path(Path(relative)):
+            raise ValueError("Site Sync asset phase cannot register a database path")
         created_paths = payload.get("created_paths")
         if not isinstance(created_paths, list):
             raise ValueError("invalid Site Sync created path journal")
@@ -377,11 +433,164 @@ class SitePackageStagingLifecycle:
             payload["updated_at_utc"] = datetime.now(UTC).isoformat(
                 timespec="seconds"
             )
-            self._write_journal(Path(journal), payload)
+            self._write_sync_import_journal(Path(journal), payload)
 
-    def reconcile_sync_import(self, journal: Path) -> str:
+    def record_sync_finalization_evidence(
+        self, journal: Path, site_uuid: str, *, audit_bytes: bytes, metadata_bytes: bytes,
+    ) -> None:
+        """Bind exact authored bytes before publishing the operation's audit."""
+        target, payload = self._validated_sync_import_journal(journal)
+        if (
+            payload["state"] != "APPLYING" or payload.get("raw_only") is not False or payload["created_paths"]
+            or payload.get("receipt_site_uuid") != site_uuid
+        ):
+            raise ValueError("Sync return is outside asset-free finalization scope")
+        audit_path = Path(str(payload["audit_path"]))
+        if os.path.lexists(audit_path):
+            raise ValueError("Sync return audit path already exists")
+        if len(audit_bytes) > 256 * 1024:
+            raise ValueError("oversized sync finalization evidence")
+        metadata_hash, _ = self._sync_final_file(target / "site_meta.json")
+        if metadata_hash != hashlib.sha256(metadata_bytes).hexdigest():
+            raise ValueError("Sync return metadata changed before audit publication")
+        payload["finalization"] = {
+            "site_uuid": site_uuid,
+            "audit_sha256": hashlib.sha256(audit_bytes).hexdigest(),
+            "metadata_sha256": metadata_hash,
+        }
+        self._write_sync_import_journal(journal, payload)
+
+    @staticmethod
+    def _sync_final_file(path: Path) -> tuple[str, dict]:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        attributes = path.lstat()
+        if not stat.S_ISREG(attributes.st_mode) or (
+            getattr(attributes, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError("invalid sync finalization evidence file")
+        with os.fdopen(os.open(path, flags), "rb") as handle:
+            data = handle.read(256 * 1024 + 1)
+        if len(data) > 256 * 1024:
+            raise ValueError("oversized sync finalization evidence")
+        payload = json.loads(data.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("invalid sync finalization evidence")
+        return hashlib.sha256(data).hexdigest(), payload
+
+    def _can_finalize_structured_sync(self, target: Path, payload: dict[str, object]) -> int | None:
+        evidence = payload.get("finalization")
+        if (
+            not isinstance(evidence, dict) or payload.get("raw_only") is not False
+            or payload.get("schema_version") not in {2, 3} or payload.get("created_paths") != []
+        ):
+            return None
+        site_uuid = evidence.get("site_uuid")
+        if not self._valid_receipt_site_uuid(site_uuid) or payload.get("receipt_site_uuid", site_uuid) != site_uuid:
+            return None
+        operation_id = str(payload["operation_id"])
+        package_sha = str(payload["package_sha256"])
+        try:
+            audit_hash, audit = self._sync_final_file(Path(str(payload["audit_path"])))
+            metadata_hash, metadata = self._sync_final_file(target / "site_meta.json")
+            revision = metadata.get("revision")
+            result = audit.get("result")
+            if (
+                audit_hash != evidence.get("audit_sha256") or metadata_hash != evidence.get("metadata_sha256")
+                or type(revision) is not int or revision < 1 or revision != audit.get("applied_revision")
+                or audit.get("raw_only") is not False or audit.get("format") != "netconsole-site-sync-import"
+                or audit.get("package_id") != payload.get("package_id") or audit.get("package_sha256") != package_sha
+                or audit.get("site_uuid") != site_uuid or audit.get("base_revision") != payload.get("base_revision")
+                or str(audit.get("import_id") or "").replace("-", "") != operation_id
+                or not isinstance(result, dict) or result.get("import_id") != audit.get("import_id")
+            ):
+                return None
+            for role in ("devices", "tasks"):
+                database = target / "db" / (role + ".db")
+                _check_lightweight_path(database, target)
+                with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+                    row = connection.execute(
+                        "SELECT role FROM netconsole_sync_commit_receipt "
+                        "WHERE operation_id=? AND package_sha256=? AND site_uuid=?",
+                        (operation_id, package_sha, site_uuid),
+                    ).fetchone()
+                    if row != (role,):
+                        return None
+        except (OSError, ValueError, UnicodeError, sqlite3.Error):
+            return None
+        return revision
+
+    @staticmethod
+    def _valid_receipt_site_uuid(value: object) -> bool:
+        if not isinstance(value, str):
+            return False
+        try:
+            # Site packages historically use a site- namespace prefix.
+            literal = value.removeprefix('site-')
+            identity = uuid.UUID(literal)
+            return literal in {identity.hex, str(identity)}
+        except ValueError:
+            return False
+
+    def _pending_receipt_stage(self, target: Path, payload: dict[str, object]) -> str:
+        site_uuid = payload.get("receipt_site_uuid")
+        if not self._valid_receipt_site_uuid(site_uuid) or payload.get("raw_only") is not False:
+            return "UNKNOWN"
+        matched = []
+        for role in ("devices", "tasks"):
+            database = target / "db" / (role + ".db")
+            try:
+                _check_lightweight_path(database, target)
+                with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+                    exists = connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='netconsole_sync_commit_receipt'"
+                    ).fetchone()
+                    row = connection.execute(
+                        "SELECT package_sha256, site_uuid, role FROM netconsole_sync_commit_receipt WHERE operation_id=?",
+                        (payload["operation_id"],),
+                    ).fetchone() if exists is not None else None
+            except (OSError, ValueError, sqlite3.Error):
+                return "UNKNOWN"
+            if row is not None and row != (payload["package_sha256"], site_uuid, role):
+                return "UNKNOWN"
+            matched.append(row is not None)
+        if matched == [True, True]:
+            return "DATABASES_CONFIRMED_FINALIZATION_UNCONFIRMED"
+        if matched == [True, False]:
+            return "DEVICES_CONFIRMED_TASKS_UNCONFIRMED"
+        if matched == [False, True]:
+            # The importer writes devices first. This is evidence of a task
+            # commit, not proof that device changes were never committed.
+            return "TASKS_CONFIRMED_DEVICES_UNCONFIRMED"
+        return "UNKNOWN"
+
+    def _pending_structured_sync_journals(self, site: Path) -> Iterator[dict[str, object]]:
+        for journal in self.sync_import_journal_dir.glob("*.json"):
+            try:
+                owner, payload = self._validated_sync_import_journal(journal)
+            except (OSError, ValueError, UnicodeError):
+                # Unvalidated metadata is not an authority over any site.
+                continue
+            if owner == site and _unknown_sync_database_outcome(payload):
+                yield payload
+
+    def pending_structured_sync_stage(self, target: Path) -> str | None:
+        """After package/site leases; absence of a receipt is not proof of non-commit."""
+        site = target.resolve()
+        pending_operations = self._pending_structured_sync_journals(site)
+        pending = next(pending_operations, None)
+        if pending is None:
+            return None
+        if next(pending_operations, None) is not None:
+            return "UNKNOWN"
+        return self._pending_receipt_stage(site, pending)
+
+    def has_pending_structured_sync_import(self, target: Path) -> bool:
+        """Read-only preview hint; not a write admission or recovery decision."""
+        return next(self._pending_structured_sync_journals(target.resolve()), None) is not None
+
+    def reconcile_sync_import(self, journal: Path, *, before_database: bool = False) -> str:
         result = SitePackageStagingRecovery()
-        outcome = self._recover_one_sync_import(Path(journal), result)
+        outcome = self._recover_one_sync_import(Path(journal), result, before_database=before_database)
         if result.failures:
             raise ValueError("Site Sync import recovery failed")
         return outcome
@@ -409,6 +618,17 @@ class SitePackageStagingLifecycle:
         }
         self._write_journal(journal, payload)
         return journal
+
+    @staticmethod
+    def _write_sync_import_journal(journal: Path, payload: dict[str, object]) -> None:
+        SitePackageStagingLifecycle._write_journal(journal, payload)
+        if payload["schema_version"] == 3:
+            for directory in (journal.parent, journal.parent.parent):
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
 
     @staticmethod
     def _write_journal(journal: Path, payload: dict[str, object]) -> None:
@@ -528,11 +748,29 @@ class SitePackageStagingLifecycle:
         self,
         journal: Path,
         result: SitePackageStagingRecovery,
+        *,
+        before_database: bool = False,
     ) -> str:
         target, payload = self._validated_sync_import_journal(journal)
         recovery = Path(str(payload["recovery_path"])).resolve()
         audit_path = Path(str(payload["audit_path"])).resolve()
         state = str(payload.get("state") or "")
+        if _unknown_sync_database_outcome(payload, before_database=before_database):
+            # An independent writer may have committed after our snapshot.
+            # Preserve the whole evidence set without replacing either live database.
+            revision = self._can_finalize_structured_sync(target, payload)
+            if revision is None:
+                result.pending_sync_imports += 1
+                return "PENDING_REVIEW"
+            self.mark_sync_import(journal, "APPLIED", applied_revision=revision)
+            payload["applied_revision"] = revision
+            state = "APPLIED"
+        # Only the live importer can attest that a failed intent update or
+        # rejected pre-write check never made database changes. Startup must
+        # treat APPLYING as potentially written.
+        assets_only = state == "ASSETS_APPLYING" or (
+            before_database and payload["schema_version"] in {2, 3} and state == "APPLYING"
+        )
         if state == "APPLIED":
             audit = json.loads(audit_path.read_text(encoding="utf-8"))
             metadata_path = target / "site_meta.json"
@@ -555,29 +793,17 @@ class SitePackageStagingLifecycle:
             result.completed_sync_imports += 1
             outcome = "COMMITTED"
         else:
-            if state == "APPLYING":
-                devices_backup = recovery / "db" / "devices.db"
-                if not devices_backup.is_file():
-                    raise ValueError("Site Sync devices rollback snapshot is missing")
-                _restore_sqlite_snapshot(
-                    devices_backup, target / "db" / "devices.db"
-                )
-                tasks_backup = recovery / "db" / "tasks.db"
-                tasks_target = target / "db" / "tasks.db"
-                if bool(payload.get("tasks_existed")):
-                    if not tasks_backup.is_file():
-                        raise ValueError("Site Sync tasks rollback snapshot is missing")
-                    _restore_sqlite_snapshot(tasks_backup, tasks_target)
-                else:
-                    tasks_target.unlink(missing_ok=True)
-                metadata_backup = recovery / "site_meta.json"
-                metadata_target = target / "site_meta.json"
-                if bool(payload.get("metadata_existed")):
-                    if not metadata_backup.is_file():
-                        raise ValueError("Site Sync metadata rollback snapshot is missing")
-                    shutil.copy2(metadata_backup, metadata_target)
-                else:
-                    metadata_target.unlink(missing_ok=True)
+            if state == "APPLYING" or assets_only:
+                self._verify_sync_non_database_assets(target, payload)
+                if not assets_only:
+                    metadata_backup = recovery / "site_meta.json"
+                    metadata_target = target / "site_meta.json"
+                    if bool(payload.get("metadata_existed")):
+                        if not metadata_backup.is_file():
+                            raise ValueError("Site Sync metadata rollback snapshot is missing")
+                        shutil.copy2(metadata_backup, metadata_target)
+                    else:
+                        metadata_target.unlink(missing_ok=True)
                 created_paths = payload.get("created_paths")
                 if not isinstance(created_paths, list):
                     raise ValueError("invalid Site Sync created paths")
@@ -595,7 +821,8 @@ class SitePackageStagingLifecycle:
                     except ValueError as exc:
                         raise ValueError("Site Sync created path escaped target") from exc
                     _remove_sync_created_path(created, target)
-                audit_path.unlink(missing_ok=True)
+                if not assets_only:
+                    audit_path.unlink(missing_ok=True)
                 result.restored_sync_imports += 1
             if recovery.exists():
                 if recovery.is_symlink() or not recovery.is_dir():
@@ -606,23 +833,41 @@ class SitePackageStagingLifecycle:
         result.removed_journals += 1
         return outcome
 
+    @staticmethod
+    def _verify_sync_non_database_assets(target: Path, payload: dict[str, object]) -> None:
+        created_paths = payload.get("created_paths")
+        if not isinstance(created_paths, list):
+            raise ValueError("invalid Site Sync created paths")
+        for relative in created_paths:
+            if not isinstance(relative, str):
+                raise ValueError("invalid Site Sync created path")
+            path = Path(relative)
+            if not path.parts or path.is_absolute() or ".." in path.parts:
+                raise ValueError("invalid Site Sync created path")
+            actual = (target / path).resolve().relative_to(target)
+            if is_site_database_relative_path(path) or is_site_database_relative_path(actual):
+                raise ValueError("Site Sync asset journal includes a database path")
+
     def _validated_sync_import_journal(
         self, journal: Path
     ) -> tuple[Path, dict[str, object]]:
         payload = json.loads(Path(journal).read_text(encoding="utf-8"))
-        if not isinstance(payload, dict) or payload.get("schema_version") != 1:
+        if not isinstance(payload, dict) or type(payload.get("schema_version")) is not int or payload["schema_version"] not in {1, 2, 3}:
             raise ValueError("invalid Site Sync import journal")
+        if (
+            (payload["schema_version"] == 2 and type(payload.get("raw_only")) is not bool)
+            or (payload["schema_version"] == 3 and payload.get("raw_only") is not False)
+        ):
+            raise ValueError("invalid Site Sync import mode")
         operation_id = str(payload.get("operation_id") or "")
         if not _OPERATION_ID_RE.fullmatch(operation_id):
             raise ValueError("invalid Site Sync import operation id")
         if Path(journal).name != f"{operation_id}.json":
             raise ValueError("Site Sync journal name does not match operation id")
-        if str(payload.get("state") or "") not in {
-            "PREPARING",
-            "PREPARED",
-            "APPLYING",
-            "APPLIED",
-        }:
+        allowed_states = {"PREPARING", "PREPARED", "APPLYING", "APPLIED"}
+        if payload["schema_version"] == 3:
+            allowed_states.add("ASSETS_APPLYING")
+        if str(payload.get("state") or "") not in allowed_states:
             raise ValueError("invalid Site Sync import state")
         package_sha256 = str(payload.get("package_sha256") or "")
         if not re.fullmatch(r"[0-9a-f]{64}", package_sha256):
@@ -877,29 +1122,6 @@ def _check_lightweight_path(path: Path, root: Path) -> None:
         if candidate == path and not stat.S_ISREG(attributes.st_mode):
             raise ValueError("lightweight transaction path must be a regular file")
     raise ValueError("lightweight transaction path escaped sites root")
-
-
-def _restore_sqlite_snapshot(source: Path, target: Path) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.restore")
-    try:
-        shutil.copy2(source, temporary)
-        with temporary.open("r+b") as handle:
-            os.fsync(handle.fileno())
-        connection = sqlite3.connect(
-            f"{temporary.resolve().as_uri()}?mode=ro", uri=True, timeout=30.0
-        )
-        try:
-            row = connection.execute("PRAGMA quick_check").fetchone()
-            if not row or str(row[0]).casefold() != "ok":
-                raise ValueError("Site Sync rollback snapshot quick_check failed")
-        finally:
-            connection.close()
-        for suffix in ("-wal", "-shm", "-journal"):
-            target.with_name(target.name + suffix).unlink(missing_ok=True)
-        _replace_with_retry(temporary, target)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def _remove_sync_created_path(path: Path, target_root: Path) -> None:

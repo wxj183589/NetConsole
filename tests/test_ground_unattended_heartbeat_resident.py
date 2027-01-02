@@ -621,3 +621,46 @@ def test_400_mr_concurrent_callbacks_preserve_counts_and_loss(resident, dual, ca
     }
     with capsys.disabled():
         print("R2_2_CALLBACK_METRICS " + json.dumps(metrics, sort_keys=True))
+
+
+@pytest.mark.parametrize("reenable", [False, True])
+def test_disable_retries_terminal_snapshot_before_handoff(resident, monkeypatch, reenable):
+    owner = resident
+    owner._tick()
+    target = next(iter(owner._heartbeat_fleet_targets().values()))
+    owner._on_fleet_ping_sample(target, sample(target.target_ip))
+    config = owner.repository.get_heartbeat_config()
+    config.enabled = False
+    owner.repository.save_heartbeat_config(config)
+    stop = owner.fleet_ping.stop
+    persist = owner.repository.upsert_heartbeat_snapshots
+    stops, writes = [], []
+    failing = True
+
+    def stop_once(*args, **kwargs):
+        stops.append(True)
+        return stop(*args, **kwargs)
+
+    def persist_terminal(*args, **kwargs):
+        writes.append(failing)
+        if failing:
+            raise sqlite3.OperationalError("synthetic terminal snapshot failure")
+        return persist(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner.fleet_ping, "stop", stop_once)
+        patch.setattr(owner.repository, "upsert_heartbeat_snapshots", persist_terminal)
+        with pytest.raises(sqlite3.OperationalError, match="synthetic terminal"):
+            owner._tick()
+        config.enabled = reenable
+        owner.repository.save_heartbeat_config(config)
+        with pytest.raises(sqlite3.OperationalError, match="synthetic terminal"):
+            owner._tick()
+        assert len(stops) == 1 and writes == [True, True]
+        assert owner._runtime_state != "DISABLED"
+        assert not owner._fleet_started
+        failing = False
+        owner._tick()
+        assert len(stops) == 1 and writes[:3] == [True, True, False]
+        assert owner._fleet_started == reenable
+        assert (owner._runtime_state == "DISABLED") == (not reenable)

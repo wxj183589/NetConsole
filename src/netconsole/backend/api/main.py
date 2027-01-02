@@ -11,10 +11,10 @@ import stat
 import sys
 import uuid
 from contextlib import asynccontextmanager, closing
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
-from http.cookies import SimpleCookie
 from pathlib import Path
+from threading import Lock
 from time import perf_counter
 from typing import Any, Callable, NoReturn
 from urllib.parse import parse_qs
@@ -25,6 +25,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from netconsole.backend.desktop_session import (
+    DESKTOP_SESSION_COOKIE as DESKTOP_SESSION_COOKIE,
+    DESKTOP_SESSION_HEADER as DESKTOP_SESSION_HEADER,
+    DesktopSessionMiddleware as DesktopSessionMiddleware,
+)
+from netconsole.application.rail_transit.v2_windows_local_heartbeat_history import WindowsLocalHeartbeatOwner
+from netconsole.application.rail_transit.v2_windows_local_quick_ping import WindowsLocalQuickPingOwner
+from netconsole.application.rail_transit.v2_windows_local_syslog_crash import WindowsLocalSyslogCrashOwner
 from netconsole.application.ac.web_application_service import AcWebApplicationService
 from netconsole.application.desktop import DesktopActionResolver, DesktopActionService
 from netconsole.application.device_detail import DeviceDetailApplicationService
@@ -49,6 +57,7 @@ from netconsole.core.database import Database
 from netconsole.core.build_metadata import current_build_metadata
 from netconsole.services.field_diagnostic_bundle import safe_runtime_health
 from netconsole.core.paths import PathResolver
+from netconsole.core.site_identity import DEFAULT_SITE
 from netconsole.services.ac.mesh_link_archive_reader import AcMeshLinkArchiveReader
 from netconsole.core.performance_profiling import (
     begin_request_profile,
@@ -56,11 +65,12 @@ from netconsole.core.performance_profiling import (
 )
 from netconsole.core.feature_flags import FeatureGate
 from netconsole.core.resources import package_resource_path
+from netconsole.core.legacy_startup_environment import prepare_startup_environment
 from netconsole.core.runtime_environment import (
     data_environment,
     desktop_storage_mode,
     is_packaged_runtime,
-    prepare_startup_environment,
+    reject_legacy_desktop_on_v2_root,
 )
 from netconsole.core.runtime_mode import DataEnvironmentInfo, DataEnvironmentMode, RuntimeMode
 from netconsole.core.runtime_profile import (
@@ -73,7 +83,9 @@ from netconsole.services.site_manager import SiteManager
 from netconsole.core.version import APP_NAME, APP_VERSION
 from netconsole.infrastructure.desktop import LocalDesktopAdapter, UnavailableDesktopAdapter
 from netconsole.models.api.common import ErrorDetail, ErrorResponse
+from netconsole.models.api.device_detail import DeviceOverviewDTO
 from netconsole.repositories.device_detail_repository import DeviceDetailRepository
+from netconsole.repositories.task_repository import TaskRepository
 from netconsole.repositories.device_fact_repository import DeviceFactRepository
 from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.repositories.ac_repository import AcRepository
@@ -107,8 +119,12 @@ from netconsole.services.online_mr.errors import OnlineMrWebControlError
 from netconsole.services.online_mr.query_service import OnlineMrQueryService
 from netconsole.services.online_mr.web_control_service import OnlineMrWebControlService
 from netconsole.repositories.ground_unattended_repository import GroundUnattendedRepository
+from netconsole.application.rail_transit.v2_ground_wiring import GroundV2Wiring
+from netconsole.services.v2_product_repository import WindowsDetachedBindingReader
+from netconsole.services.v2_ground_run_registry import GroundTerminalRunReader
 from netconsole.services.ground_unattended.application_service import (
     GroundUnattendedApplicationService,
+    GroundV2ModePorts,
 )
 from netconsole.services.ground_unattended.supervisor import GroundUnattendedSupervisor
 from netconsole.services.rail_transit.base_data_query_service import RailTransitBaseDataQueryService
@@ -120,9 +136,6 @@ from netconsole.services.rail_transit.import_preview_service import RailTransitI
 from netconsole.services.rail_transit.station_source_discovery_service import StationSourceDiscoveryService
 from netconsole.services.rail_transit.station_template_service import StationTemplateService
 from netconsole.services.rail_transit.mesh_analysis_query_service import MeshAnalysisQueryService
-from netconsole.services.rail_transit.legacy_mesh_v1_application_service import (
-    LegacyMeshV1ApplicationService,
-)
 from netconsole.services.rail_transit.train_communication_query_service import TrainCommunicationQueryService
 from netconsole.services.rail_transit.trackside_ap_business_query_service import TracksideApBusinessQueryService
 from netconsole.services.rail_transit.trackside_ap_issues import TracksideIssueService
@@ -132,7 +145,6 @@ from netconsole.services.traffic.application_service import TrafficTestApplicati
 from netconsole.services.traffic.errors import TrafficErrorCode, TrafficTestError
 from netconsole.services.traffic.web_application_service import TrafficWebApplicationService
 from netconsole.services.settings_application_service import SettingsApplicationService
-from netconsole.services.database_upgrade.management_service import DatabaseUpgradeManagementService
 from netconsole.services.database_upgrade.journal import (
     record_startup_recovery_block,
     recover_incomplete_upgrades,
@@ -168,8 +180,6 @@ from netconsole.services.terminal_workspace import TerminalSessionManager
 
 _ABSOLUTE_PATH_RE = re.compile(r"(?i)(?:file://[^\s\"']+|[a-z]:[\\/][^\s\"']+|\\\\[^\\/\s]+[\\/][^\s\"']+)")
 _SECRET_RE = re.compile(r"(?i)(token\s*[:=]\s*)[^\s,;]+")
-DESKTOP_SESSION_COOKIE = "netconsole_desktop_session"
-DESKTOP_SESSION_HEADER = "x-netconsole-session"
 _DESKTOP_DEFERRED_RUNTIME_DELAY_SECONDS = 1.0
 _COLLECT_RUN_RECOVERY_GRACE_SECONDS = 5 * 60 + 1
 _COLLECT_RUN_RECOVERY_RETRY_SECONDS = 60.0
@@ -180,51 +190,6 @@ def _unattended_run_active(repository: GroundUnattendedRepository | None) -> boo
     """Maintenance pauses only for a persisted active unattended run."""
 
     return bool(repository is not None and repository.get_active_run())
-
-
-class DesktopSessionMiddleware:
-    def __init__(self, app, *, token: str) -> None:
-        self.app = app
-        self.token = token
-
-    async def __call__(self, scope, receive, send) -> None:
-        if scope["type"] not in {"http", "websocket"} or scope.get("path") == "/__desktop_session":
-            await self.app(scope, receive, send)
-            return
-        headers = {key.lower(): value for key, value in scope.get("headers", [])}
-        supplied_header = headers.get(DESKTOP_SESSION_HEADER.encode("ascii"), b"").decode(
-            "ascii", errors="ignore"
-        )
-        cookie = SimpleCookie()
-        cookie.load(headers.get(b"cookie", b"").decode("latin-1"))
-        supplied = cookie.get(DESKTOP_SESSION_COOKIE)
-        header_authenticated = bool(supplied_header) and secrets.compare_digest(
-            supplied_header, self.token
-        )
-        cookie_authenticated = supplied is not None and secrets.compare_digest(
-            supplied.value, self.token
-        )
-        if header_authenticated or cookie_authenticated:
-            scope.setdefault("state", {})["desktop_session_authenticated"] = True
-            await self.app(scope, receive, send)
-            return
-        if scope["type"] == "websocket":
-            await send({"type": "websocket.close", "code": 4401, "reason": "desktop session required"})
-            return
-        content = (
-            {
-                "ok": False,
-                "error": {
-                    "code": "ONLINE_MR_WEB_AUTH_REQUIRED",
-                    "message": "当前请求缺少主程序短期 WebHost 会话",
-                    "details": {},
-                },
-            }
-            if str(scope.get("path") or "").startswith("/api/rail-transit/online-mr-control")
-            else {"detail": "desktop session required"}
-        )
-        response = JSONResponse(status_code=401, content=content)
-        await response(scope, receive, send)
 
 
 class DesktopShutdownAdmissionMiddleware:
@@ -390,6 +355,8 @@ class PerformanceProfilingMiddleware:
                     ),
                 )
             end_request_profile(token)
+
+
 def create_app(
     runtime_mode: RuntimeMode = RuntimeMode.SERVER,
     *,
@@ -413,8 +380,148 @@ def create_app(
     development_runtime_label: str = "development",
     development_frontend_mode: str = "dist",
     startup_stage: Callable[[str], None] | None = None,
+    ground_v2_wiring: GroundV2Wiring | None = None,
+    ground_v2_terminal_reader: GroundTerminalRunReader | None = None,
+    local_test_heartbeat_owner: WindowsLocalHeartbeatOwner | None = None,
+    local_test_syslog_crash_owner: WindowsLocalSyslogCrashOwner | None = None,
+    local_test_quick_ping_owner: WindowsLocalQuickPingOwner | None = None,
+    local_test_detached_binding: WindowsDetachedBindingReader | None = None,
+    ac_history_single_ap_reader: bool = False,
+    trackside_online_age_clock: Callable[[], datetime] | None = None,
 ) -> FastAPI:
-    paths = paths or PathResolver()
+    # Guard injected roots before TEST owners can claim them.
+    reject_legacy_desktop_on_v2_root(getattr(paths, "data_root", None))
+    if local_test_detached_binding is not None:
+        if (
+            type(local_test_detached_binding) is not WindowsDetachedBindingReader
+            or runtime_mode is not RuntimeMode.TEST or type(paths) is not PathResolver
+            or type(desktop_session_token) is not str
+            or re.fullmatch(r"[A-Za-z0-9_-]{32,256}", desktop_session_token) is None
+            or ground_v2_wiring is not None or ground_v2_terminal_reader is not None
+            or local_test_quick_ping_owner is not None or local_test_heartbeat_owner is not None
+            or local_test_syslog_crash_owner is not None or development_api_enabled
+        ):
+            raise ValueError("detached binding requires a session-protected TEST app")
+        local_test_detached_binding.require_app_scope(paths)
+        from netconsole.backend.api.v2_product_repository_router import binding_router
+
+        # Do not start legacy bootstrap, migration, background services, or
+        # expose unrelated product routes in the single-authority TEST app.
+        binding_app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+        binding_app.state.v2_detached_binding_reader = local_test_detached_binding
+        binding_app.add_middleware(DesktopSessionMiddleware, token=desktop_session_token)
+        binding_app.include_router(binding_router, prefix="/api")
+        return binding_app
+    if type(ac_history_single_ap_reader) is not bool:
+        raise ValueError("explicit boolean FIT-AP history reader policy required")
+    if ac_history_single_ap_reader and runtime_mode is not RuntimeMode.TEST:
+        raise ValueError("FIT-AP history candidate requires the TEST product factory")
+    if trackside_online_age_clock is not None and (
+        not callable(trackside_online_age_clock)
+        or runtime_mode is not RuntimeMode.TEST
+        or os.environ.get("NETCONSOLE_RUNTIME_MODE") != RuntimeMode.TEST.value
+        or os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") != "0"
+        or os.environ.get("NETCONSOLE_COLLECTION_MODE") != "disabled"
+        or os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1"
+    ):
+        raise ValueError("trackside request age candidate requires isolated TEST with collection disabled")
+    if local_test_quick_ping_owner is not None:
+        if (
+            type(local_test_quick_ping_owner) is not WindowsLocalQuickPingOwner
+            or runtime_mode is not RuntimeMode.TEST or type(paths) is not PathResolver
+            or type(desktop_session_token) is not str
+            or re.fullmatch(r"[A-Za-z0-9_-]{32,256}", desktop_session_token) is None
+            or ground_v2_wiring is not None or ground_v2_terminal_reader is not None
+            or local_test_heartbeat_owner is not None or local_test_syslog_crash_owner is not None
+        ):
+            raise ValueError("local Quick Ping requires a session-protected TEST app")
+        local_test_quick_ping_owner.claim(runtime_mode, paths.data_root)
+        if paths.data_environment.mode is not DataEnvironmentMode.TEST:
+            local_test_quick_ping_owner.close()
+            raise ValueError("local Quick Ping requires a TEST data environment")
+    if local_test_syslog_crash_owner is not None:
+        if (
+            type(local_test_syslog_crash_owner) is not WindowsLocalSyslogCrashOwner
+            or runtime_mode is not RuntimeMode.TEST or type(paths) is not PathResolver
+            or type(desktop_session_token) is not str
+            or re.fullmatch(r"[A-Za-z0-9_-]{32,256}", desktop_session_token) is None
+            or ground_v2_wiring is not None or ground_v2_terminal_reader is not None
+            or local_test_heartbeat_owner is not None
+        ):
+            raise ValueError("local Syslog crash evidence requires a session-protected TEST app")
+        local_test_syslog_crash_owner.claim(runtime_mode, paths.data_root)
+        if paths.data_environment.mode is not DataEnvironmentMode.TEST:
+            local_test_syslog_crash_owner.close()
+            raise ValueError("local Syslog crash evidence requires a TEST data environment")
+    if local_test_heartbeat_owner is not None:
+        if (
+            type(local_test_heartbeat_owner) is not WindowsLocalHeartbeatOwner
+            or runtime_mode is not RuntimeMode.TEST
+            or type(desktop_session_token) is not str
+            or re.fullmatch(r"[A-Za-z0-9_-]{32,256}", desktop_session_token) is None
+            or ground_v2_wiring is not None or ground_v2_terminal_reader is not None
+            or type(paths) is not PathResolver
+        ):
+            raise ValueError("the local Heartbeat owner requires a session-protected TEST app")
+        local_test_heartbeat_owner.claim(runtime_mode, paths.data_root)
+        if paths.data_environment.mode is not DataEnvironmentMode.TEST:
+            local_test_heartbeat_owner.close()
+            raise ValueError("the local Heartbeat owner requires a TEST data environment")
+    if paths is None:
+        paths = PathResolver()
+        reject_legacy_desktop_on_v2_root(paths.data_root)
+    if trackside_online_age_clock is not None:
+        from netconsole.core.runtime_environment import test_data_root_base
+
+        test_runs = test_data_root_base() / "_runs"
+        if (
+            paths.data_environment.mode is not DataEnvironmentMode.TEST
+            or paths.data_root == test_runs
+            or not paths.data_root.is_relative_to(test_runs)
+        ):
+            raise ValueError("trackside request age candidate requires an isolated TEST DataRoot")
+    ac_history_candidate = (
+        AcManagementQueryService(paths, history_single_ap_reader=True)
+        if ac_history_single_ap_reader else None
+    )
+    from netconsole.services.v2_device_overview_static import device_overview_static_from_environment
+    from netconsole.services.v2_product_repository import product_reader_from_environment
+
+    v2_reader = product_reader_from_environment(runtime_mode, paths)
+    v2_static_overview = device_overview_static_from_environment(paths, v2_reader)
+    if ground_v2_wiring is not None and (
+        type(ground_v2_wiring) is not GroundV2Wiring
+        or runtime_mode is not RuntimeMode.TEST
+        or v2_reader is None
+        or v2_reader.site != ground_v2_wiring.authority_site
+        or os.environ.get("NETCONSOLE_COLLECTION_MODE", "").strip().casefold() != "disabled"
+    ):
+        raise ValueError("Ground V2 wiring requires the matching isolated V2 repository and disabled legacy collection")
+    writer_feature_gate: FeatureGate | None = None
+    require_writer_site: Callable[[str], None] | None = None
+    if ground_v2_wiring is not None and any(
+        callable(port) for port in (ground_v2_wiring.capture, ground_v2_wiring.capture_plan, ground_v2_wiring.standard)
+    ):
+        writer_feature_gate = FeatureGate(paths.app_root, runtime_path=paths.runtime_dir)
+        if not writer_feature_gate.is_enabled("module.ground_unattended"):
+            raise ValueError("Ground V2 writer requires the enabled Ground module")
+        writer_site = ground_v2_wiring.legacy_site
+
+        def require_matching_site(site: str) -> None:
+            if writer_site != site:
+                raise ValueError("Ground V2 writer requires the matching active site")
+
+        require_writer_site = require_matching_site
+    if ground_v2_terminal_reader is not None:
+        if (
+            type(ground_v2_terminal_reader) is not GroundTerminalRunReader
+            or ground_v2_wiring is not None
+            or runtime_mode is not RuntimeMode.TEST
+            or v2_reader is None or v2_reader.site != ground_v2_terminal_reader.pin.authority_site
+            or paths.data_root != ground_v2_terminal_reader.active_data_root
+        ):
+            raise ValueError("Ground terminal status requires the matching isolated V2 repository and no runner")
+        ground_v2_terminal_reader.require_environment()
     if runtime_mode is not RuntimeMode.TEST and hasattr(paths, "data_root"):
         prepare_startup_environment(paths.data_root)
     if hasattr(paths, "app_log_path"):
@@ -426,7 +533,7 @@ def create_app(
             if runtime_mode is RuntimeMode.TEST
             else data_environment(getattr(paths, "data_root"))
         )
-    collection_disabled = (
+    collection_disabled = v2_reader is not None or (
         os.environ.get("NETCONSOLE_COLLECTION_MODE", "").strip().casefold()
         == "disabled"
     )
@@ -476,7 +583,7 @@ def create_app(
     _emit_startup_stage(startup_stage, "upgrade_recovery_complete")
     _emit_startup_stage(startup_stage, "active_site_resolving")
     with startup_profile().stage("backend.active_site_resolve"):
-        site_name = _current_site_name(paths, startup_stage=startup_stage)
+        site_name = _current_site_name(paths, startup_stage=startup_stage, before_initialize=require_writer_site)
     _emit_startup_stage(startup_stage, "active_site_resolved")
     _emit_startup_stage(startup_stage, "application_services_initializing")
     defer_runtime_start = bool(runtime_mode is RuntimeMode.DESKTOP and desktop_session_token)
@@ -522,7 +629,9 @@ def create_app(
             ),
         )
     _emit_startup_stage(startup_stage, "feature_services_initializing")
-    feature_gate = FeatureGate(paths.app_root, runtime_path=paths.runtime_dir)
+    feature_gate = writer_feature_gate if writer_feature_gate is not None else FeatureGate(
+        paths.app_root, runtime_path=paths.runtime_dir,
+    )
     ground_unattended_feature_enabled = feature_gate.is_enabled("module.ground_unattended")
     if (
         ground_unattended_feature_enabled
@@ -551,7 +660,7 @@ def create_app(
         artifact_store=web_artifact_store,
         desktop_action_service=desktop_action_service,
     )
-    ac_management_query_service = AcManagementQueryService(paths)
+    ac_management_query_service = ac_history_candidate or AcManagementQueryService(paths)
     online_mr_query_service = OnlineMrQueryService(paths)
     synthetic_online_mr_source = None
     if (
@@ -598,19 +707,37 @@ def create_app(
     )
     trackside_ap_business_query_service = TracksideApBusinessQueryService(paths)
     trackside_ap_wps_sync_service = TracksideApWpsSyncService(paths)
-    device_detail_application_service = DeviceDetailApplicationService(
-        DeviceDetailQueryService(
-            device_detail_gateway,
-            task_service,
-            device_operation_service,
-            paths=paths,
-            config_reader=config_collection_service,
+    def detail_query(gateway: DeviceDetailRepository) -> DeviceDetailQueryService:
+        return DeviceDetailQueryService(
+            gateway, task_service, device_operation_service,
+            paths=paths, config_reader=config_collection_service,
             business_reader=trackside_ap_business_query_service,
             ac_business_reader=ac_management_query_service,
             online_mr_reader=online_mr_query_service,
             rail_context_query=rail_transit_base_data_query_service,
-        ),
-        device_operation_service,
+        )
+
+    candidate_overview = None
+    if v2_static_overview is not None:
+        pinned_gateway = DeviceDetailRepository(
+            paths, site_name=v2_static_overview.directory, read_only=True
+        )
+        pinned_query = detail_query(pinned_gateway)
+        pinned_tasks = TaskRepository(
+            paths.site_tasks_db_path(v2_static_overview.directory), read_only=True
+        )
+
+        def candidate_overview(device_uuid: str) -> DeviceOverviewDTO:
+            v2_static_overview.require_active_scope()
+            return pinned_query.overview(
+                device_uuid, static_display=v2_static_overview.display_for,
+                read_only_tasks=pinned_tasks,
+                read_only_config_count=pinned_gateway.count_config_snapshots,
+            )
+
+    device_detail_application_service = DeviceDetailApplicationService(
+        detail_query(device_detail_gateway), device_operation_service,
+        overview_candidate=candidate_overview,
     )
     file_management_service = FileManagementApplicationService(
         paths,
@@ -688,6 +815,12 @@ def create_app(
                     ap_identity_query_service=ap_identity_query,
                     task_service=task_service,
                 )
+            mode_ports = ground_v2_wiring.ports(target_site_name) if ground_v2_wiring else None
+            if ground_v2_terminal_reader is not None and target_site_name == ground_v2_terminal_reader.pin.site:
+                mode_ports = GroundV2ModePorts(
+                    terminal_status=ground_v2_terminal_reader.status,
+                    terminal_status_mode=ground_v2_terminal_reader.pin.mode,
+                )
             with startup_profile().stage("ground.application_service_initialize"):
                 application_service = GroundUnattendedApplicationService(
                     paths,
@@ -700,16 +833,24 @@ def create_app(
                     process_adapter=web_process_adapter,
                     ap_identity_query_service=ap_identity_query,
                     task_service=task_service,
+                    v2_mode_ports=mode_ports,
+                    # The pinned V2 repository disables legacy acquisition even
+                    # without NETCONSOLE_COLLECTION_MODE in the process environment.
+                    legacy_collection_blocked=v2_reader is not None,
                 )
             return repository, supervisor, application_service
         except Exception:
             if supervisor is not None:
-                supervisor.close()
+                supervisor.close(record_run_checkpoint=False)
             raise
+
+    ground_site_lock = Lock()
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        async def start_unattended_services() -> bool:
+        def start_bound_unattended_services() -> bool:
+            if app.state.ground_site_rebind_status == "blocked":
+                return False
             if not ground_unattended_feature_enabled:
                 return True
             if ground_unattended_supervisor is None:
@@ -737,8 +878,8 @@ def create_app(
                 return True
             try:
                 app.state.heartbeat_supervisor = ground_unattended_supervisor.heartbeat
-                await asyncio.to_thread(ground_unattended_supervisor.heartbeat.start)
-                await asyncio.to_thread(ground_unattended_supervisor.start)
+                ground_unattended_supervisor.heartbeat.start()
+                ground_unattended_supervisor.start()
                 app.state.unattended_ready = True
                 app.state.unattended_status = "ready"
                 app.state.unattended_error = ""
@@ -753,6 +894,13 @@ def create_app(
                     f"{_safe_error_message(str(exc))}",
                 )
                 return False
+
+        def start_unattended_under_site_lock() -> bool:
+            with ground_site_lock:
+                return start_bound_unattended_services()
+
+        async def start_unattended_services() -> bool:
+            return await asyncio.to_thread(start_unattended_under_site_lock)
 
         async def start_site_ssh_relay() -> None:
             """Restore the active site's persisted Relay without changing config."""
@@ -947,8 +1095,16 @@ def create_app(
                     app.state.runtime_services_error = app.state.unattended_error or "unavailable"
             if not collection_disabled and app.state.device_task_application_service is not None:
                 device_schedule_task = asyncio.create_task(dispatch_device_schedules())
+            if local_test_quick_ping_owner is not None:
+                local_test_quick_ping_owner.start()
             yield
         finally:
+            if local_test_quick_ping_owner is not None:
+                local_test_quick_ping_owner.close()
+            if local_test_syslog_crash_owner is not None:
+                local_test_syslog_crash_owner.close()
+            if local_test_heartbeat_owner is not None:
+                local_test_heartbeat_owner.close()
             shutdown_requested_at = getattr(app.state, "shutdown_requested_at", None) or perf_counter()
             app.state.shutdown_requested_at = shutdown_requested_at
 
@@ -1032,6 +1188,14 @@ def create_app(
                     "collect_run_recovery",
                     lambda: asyncio.gather(collect_run_recovery_task, return_exceptions=True),
                 )
+            if ground_v2_wiring is not None:
+                try:
+                    await shutdown_component("ground_v2_runs", lambda: asyncio.to_thread(ground_v2_wiring.close))
+                except Exception as exc:
+                    app_logger.log_error(
+                        "WEB_LIFESPAN_STOP_FAILED",
+                        f"component=ground_v2_runs error={exc.__class__.__name__}",
+                    )
             if ground_unattended_supervisor is not None:
                 try:
                     await shutdown_component(
@@ -1183,6 +1347,27 @@ def create_app(
     app.state.development_runtime_label = str(development_runtime_label)
     app.state.development_frontend_mode = str(development_frontend_mode)
     app.state.desktop_session_protected = bool(desktop_session_token)
+    if local_test_heartbeat_owner is not None:
+        local_test_heartbeat_owner.bind_active_pointer()
+    app.state.local_test_heartbeat_owner = local_test_heartbeat_owner
+    if local_test_quick_ping_owner is not None:
+        local_test_quick_ping_owner.bind_active_pointer()
+        app.state.local_test_quick_ping_owner = local_test_quick_ping_owner
+    if local_test_syslog_crash_owner is not None:
+        local_test_syslog_crash_owner.bind_active_pointer(site_name)
+
+        @app.get("/api/v2/test/syslog/crash-evidence", include_in_schema=False)
+        def read_local_syslog_crash_evidence(request: Request) -> JSONResponse:
+            if request.url.query:
+                return JSONResponse({"detail": "unexpected query"}, status_code=422)
+            try:
+                result = asdict(local_test_syslog_crash_owner.read())
+            except (OSError, ValueError):
+                return JSONResponse(
+                    {"detail": "Syslog crash evidence unavailable"}, status_code=503,
+                    headers={"Cache-Control": "no-store"},
+                )
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
     app.state.accepting_work = True
     app.state.restart_admission = RestartAdmission()
     app.add_middleware(
@@ -1234,7 +1419,9 @@ def create_app(
     _emit_startup_stage(startup_stage, "platform_services_initializing")
     app.state.storage_audit_service = StorageAuditService(paths.data_root)
     app.state.local_network_services = LocalNetworkServiceManager(
-        paths.runtime_dir / "local_network_services", iperf_path=find_iperf_tool(paths)
+        paths.runtime_dir / "local_network_services",
+        # The bundled executable is Windows-only; it is optional in isolated backend tests.
+        iperf_path=None if runtime_mode is RuntimeMode.TEST and sys.platform != "win32" else find_iperf_tool(paths),
     )
     app.state.build_metadata = current_build_metadata(paths.app_root)
     app.state.backend_build_id = backend_build_id(paths.app_root)
@@ -1251,7 +1438,6 @@ def create_app(
     app.state.site_process_adapter = web_process_adapter
     app.state.web_artifact_store = web_artifact_store
     app.state.desktop_action_service = desktop_action_service
-    app.state.database_upgrade_management_service = DatabaseUpgradeManagementService(paths)
     app.state.feature_gate = feature_gate
     settings_application_service = SettingsApplicationService(paths, feature_gate, site_name)
     runtime_self_check_service = RuntimeSelfCheckService(
@@ -1335,7 +1521,6 @@ def create_app(
         paths,
         base_query=app.state.rail_transit_base_data_query_service,
     )
-    app.state.legacy_mesh_v1_application_service = LegacyMeshV1ApplicationService(paths)
     if rail_base_data_write_feature_enabled is None:
         rail_base_data_write_feature_enabled = feature_gate.is_enabled(WRITE_FEATURE_ID)
     if rail_base_data_desktop_write_enabled is None:
@@ -1432,6 +1617,8 @@ def create_app(
         vehicle_mr_online_query_service=app.state.vehicle_mr_online_query_service,
         artifact_store=web_artifact_store,
         runtime_concurrency_limit=capability_policy.trackside_ap_concurrency_limit,
+        trackside_online_age_clock=trackside_online_age_clock,
+        legacy_trackside_collection_blocked=v2_reader is not None,
     )
     app.state.mesh_bundle_application_service = MeshBundleApplicationService(
         paths,
@@ -1482,88 +1669,153 @@ def create_app(
 
     system_maintenance_service.runtime_snapshot_provider = diagnostic_runtime_snapshot
 
+    ground_restart_pending = False
+    app.state.ground_site_rebind_status = ""
+
+    def bind_ground_site(target: str) -> None:
+        nonlocal ground_unattended_repository, ground_unattended_supervisor, ground_restart_pending
+
+        if not ground_unattended_feature_enabled:
+            return
+        if app.state.ground_site_rebind_status == "blocked":
+            raise RuntimeError("Ground site handoff requires a backend restart")
+        old_supervisor = ground_unattended_supervisor
+        if target == site_name and old_supervisor is not None and not ground_restart_pending:
+            return
+        old_service = app.state.ground_unattended_application_service
+        restoring_old_site = target == site_name and ground_restart_pending
+        should_start = not collection_disabled and (
+            ground_restart_pending or bool(app.state.unattended_ready)
+            or (old_supervisor is not None and old_supervisor.running)
+        )
+        prior_status = str(app.state.unattended_status)
+
+        def publish(repository, supervisor, service) -> None:
+            nonlocal ground_unattended_repository, ground_unattended_supervisor
+            ground_unattended_repository, ground_unattended_supervisor = repository, supervisor
+            app.state.ground_unattended_repository = repository
+            app.state.ground_unattended_supervisor = supervisor
+            app.state.heartbeat_supervisor = supervisor.heartbeat if supervisor is not None else None
+            app.state.ground_unattended_application_service = service
+
+        def stop(service, supervisor, *, record_run_checkpoint: bool = True) -> bool:
+            ok = True
+            components = []
+            if service is not None:
+                components.append(("application", service.close))
+            if supervisor is not None:
+                components.extend((
+                    ("heartbeat", supervisor.heartbeat.close),
+                    ("ground", lambda: supervisor.close(record_run_checkpoint=record_run_checkpoint)),
+                ))
+            for name, close in components:
+                try:
+                    close()
+                except Exception as exc:
+                    ok = False
+                    app_logger.log_error("GROUND_SITE_DRAIN_FAILED", f"component={name} error={type(exc).__name__}")
+            return ok
+
+        def fail(code: str, *, blocked: bool = False) -> None:
+            app.state.unattended_ready = False
+            app.state.unattended_status = "failed"
+            app.state.unattended_error = code
+            if blocked:
+                app.state.ground_site_rebind_status = "blocked"
+
+        app.state.unattended_ready = False
+        app.state.unattended_status = "switching"
+        if not stop(old_service, old_supervisor):
+            # Drain may be incomplete. Keep the old binding for process shutdown,
+            # not for further requests, and do not even build the target.
+            fail("GROUND_SITE_OLD_DRAIN_FAILED", blocked=True)
+            raise RuntimeError("Old Ground workers did not stop before site handoff")
+
+        publish(None, None, None)
+        ground_restart_pending = should_start
+        try:
+            candidate = build_ground_runtime(target)
+        except Exception:
+            fail("GROUND_SITE_RESTORE_BUILD_FAILED" if restoring_old_site else "GROUND_SITE_BUILD_FAILED")
+            raise
+        _, supervisor, service = candidate
+        ground_start_attempted = False
+        try:
+            if should_start:
+                supervisor.heartbeat.start()
+                ground_start_attempted = True
+                supervisor.start()
+        except Exception:
+            stopped = stop(service, supervisor, record_run_checkpoint=ground_start_attempted)
+            if not stopped:
+                # Retain the possibly active target for process shutdown, but
+                # fence it from the old site's requests and rollback starts.
+                publish(*candidate)
+            if restoring_old_site:
+                code = "GROUND_SITE_RESTORE_START_FAILED" if stopped else "GROUND_SITE_RESTORE_DRAIN_FAILED"
+            else:
+                code = "GROUND_SITE_NEW_START_FAILED" if stopped else "GROUND_SITE_NEW_DRAIN_FAILED"
+            fail(code, blocked=not stopped)
+            raise
+
+        publish(*candidate)
+        ground_restart_pending = False
+        app.state.ground_unattended_startup_error = ""
+        app.state.unattended_error = ""
+        app.state.unattended_ready = should_start or collection_disabled
+        app.state.unattended_status = "ready" if should_start else "playback_only" if collection_disabled else prior_status
+
     def rebind_runtime_site(target_site_name: str) -> None:
         """在 Backend 进程内切换所有持有 Site-scoped 状态的服务。"""
 
-        nonlocal ground_unattended_repository, ground_unattended_supervisor, site_name
+        nonlocal site_name
 
+        if local_test_quick_ping_owner is not None:
+            local_test_quick_ping_owner.close()
+        if local_test_syslog_crash_owner is not None:
+            local_test_syslog_crash_owner.close()
+        if local_test_heartbeat_owner is not None:
+            local_test_heartbeat_owner.close()
         target = str(target_site_name or "demo")
-        old_ground_supervisor = ground_unattended_supervisor
-        old_ground_application_service = getattr(
-            app.state, "ground_unattended_application_service", None
-        )
-        old_ground_started = bool(
-            not collection_disabled
-            and (
-                getattr(app.state, "unattended_ready", False)
-                or (old_ground_supervisor is not None and old_ground_supervisor.running)
+        # Fence Ground before rebinding auxiliary services. Their site pointer
+        # may already be new while Ground still holds the old runtime.
+        if ground_unattended_feature_enabled and app.state.ground_site_rebind_status != "blocked":
+            app.state.ground_site_rebind_status = "switching"
+        try:
+            rebind = getattr(task_service, "rebind_site", None)
+            if callable(rebind):
+                rebind(target)
+            else:
+                task_service.site_name = target
+            rebind = getattr(device_management_service, "rebind_site", None)
+            if callable(rebind):
+                rebind(target)
+            rebind = getattr(traffic_service, "rebind_site", None)
+            if callable(rebind):
+                rebind(target)
+            app.state.network_tools_service.rebind_site(target)
+            rebind = getattr(file_management_service, "rebind_site", None)
+            if callable(rebind):
+                rebind(target)
+            rebind = getattr(online_mr_application_service, "rebind_site", None)
+            if callable(rebind):
+                rebind(target)
+            settings_application_service.site_name = target
+            runtime_self_check_service.site_name = target
+            desktop_action_service.resolver.replace_directory_group(
+                "config_snapshots:",
+                {f"config_snapshots:{target}": paths.config_center_snapshots_root(target)},
             )
-        )
-        old_unattended_status = str(getattr(app.state, "unattended_status", "starting"))
-        rebind = getattr(task_service, "rebind_site", None)
-        if callable(rebind):
-            rebind(target)
-        else:
-            task_service.site_name = target
-        rebind = getattr(device_management_service, "rebind_site", None)
-        if callable(rebind):
-            rebind(target)
-        rebind = getattr(traffic_service, "rebind_site", None)
-        if callable(rebind):
-            rebind(target)
-        app.state.network_tools_service.rebind_site(target)
-        rebind = getattr(file_management_service, "rebind_site", None)
-        if callable(rebind):
-            rebind(target)
-        rebind = getattr(online_mr_application_service, "rebind_site", None)
-        if callable(rebind):
-            rebind(target)
-        settings_application_service.site_name = target
-        runtime_self_check_service.site_name = target
-        desktop_action_service.resolver.replace_directory_group(
-            "config_snapshots:",
-            {f"config_snapshots:{target}": paths.config_center_snapshots_root(target)},
-        )
-        desktop_action_service.resolver.replace_directory_group(
-            "config_exports:",
-            {f"config_exports:{target}": paths.config_center_outputs_dir(target)},
-        )
-        if ground_unattended_feature_enabled:
-            (
-                target_ground_repository,
-                target_ground_supervisor,
-                target_ground_application_service,
-            ) = build_ground_runtime(target)
-            try:
-                if old_ground_started:
-                    target_ground_supervisor.heartbeat.start()
-                    target_ground_supervisor.start()
-                if old_ground_application_service is not None:
-                    old_ground_application_service.close()
-                if old_ground_supervisor is not None:
-                    old_ground_supervisor.heartbeat.close()
-                    old_ground_supervisor.close()
-            except Exception:
-                target_ground_supervisor.heartbeat.close()
-                target_ground_supervisor.close()
-                raise
-            ground_unattended_repository = target_ground_repository
-            ground_unattended_supervisor = target_ground_supervisor
-            app.state.ground_unattended_repository = target_ground_repository
-            app.state.ground_unattended_supervisor = target_ground_supervisor
-            app.state.heartbeat_supervisor = target_ground_supervisor.heartbeat
-            app.state.ground_unattended_application_service = target_ground_application_service
-            app.state.ground_unattended_startup_error = ""
-            app.state.unattended_error = ""
-            app.state.unattended_ready = old_ground_started
-            app.state.unattended_status = (
-                "ready"
-                if old_ground_started
-                else "playback_only"
-                if collection_disabled
-                else old_unattended_status
+            desktop_action_service.resolver.replace_directory_group(
+                "config_exports:",
+                {f"config_exports:{target}": paths.config_center_outputs_dir(target)},
             )
-        site_name = target
+            with ground_site_lock:
+                bind_ground_site(target)
+                site_name = target
+        finally:
+            if app.state.ground_site_rebind_status == "switching":
+                app.state.ground_site_rebind_status = ""
         app_logger.log_info("SITE_RUNTIME_REBOUND", f"site_name={target}")
         try:
             close_site_jump_sessions(paths=paths)
@@ -1637,6 +1889,11 @@ def create_app(
     _emit_startup_stage(startup_stage, "routers_registering")
     app.include_router(api_router)
     app.include_router(ws_router)
+    if v2_reader is not None:
+        from netconsole.backend.api.v2_product_repository_router import router as v2_repository_router
+
+        app.state.v2_repository_reader = v2_reader
+        app.include_router(v2_repository_router, prefix="/api")
     if synthetic_online_mr_source is not None:
         from netconsole.backend.api.online_mr_synthetic_test_router import router as synthetic_online_mr_router
 
@@ -2464,6 +2721,7 @@ def _current_site_name(
     paths: PathResolver,
     *,
     startup_stage: Callable[[str], None] | None = None,
+    before_initialize: Callable[[str], None] | None = None,
 ) -> str:
     environment = getattr(paths, "data_environment", None)
     registry = SiteRegistryRepository(paths)
@@ -2475,6 +2733,8 @@ def _current_site_name(
             except SiteStorageError:
                 selected = ""
             if selected and paths.site_dir(selected).is_dir():
+                if before_initialize is not None:
+                    before_initialize(selected)
                 _initialize_active_site_database(
                     paths,
                     selected,
@@ -2482,6 +2742,8 @@ def _current_site_name(
                 )
                 return selected
         startup_context = _production_startup_site(paths, preferred or None)
+        if before_initialize is not None:
+            before_initialize(startup_context.site_name)
         _initialize_active_site_database(
             paths,
             startup_context.site_name,
@@ -2495,9 +2757,12 @@ def _current_site_name(
     )
     preferred = str(os.environ.get("NETCONSOLE_ACTIVE_SITE_ID") or "").strip()
     if _paths_are_production(paths) or persisted_development:
+        authorized_switch = str(os.environ.get("NETCONSOLE_ACTIVE_SITE_MODE") or "").strip().casefold() == "authorized_switch"
         startup_context = None
         try:
             startup_context = _production_startup_site(paths, preferred or None)
+            if before_initialize is not None:
+                before_initialize(startup_context.site_name)
             _initialize_active_site_database(
                 paths,
                 startup_context.site_name,
@@ -2506,22 +2771,30 @@ def _current_site_name(
             )
         except ActiveSiteStartupError as exc:
             if (
-                str(os.environ.get("NETCONSOLE_ACTIVE_SITE_MODE") or "").strip().casefold() != "authorized_switch"
+                not authorized_switch
                 and exc.code not in {"ACTIVE_SITE_REGISTRY_INVALID", "ACTIVE_SITE_CONFIG_INVALID"}
             ):
                 exc.recovery_sites = _registered_startup_recovery_sites(
                     paths, failed_site_id=startup_context.site_id if startup_context else None
                 )
             raise
-        SiteManager(paths).set_current_site_reference(
-            startup_context.site_name,
-            site_id=startup_context.site_id,
-        )
+        manager = SiteManager(paths)
+        if preferred and authorized_switch:
+            manager.recover_current_site_reference(startup_context.site_name, site_id=startup_context.site_id)
+        else:
+            manager.set_current_site_reference(startup_context.site_name, site_id=startup_context.site_id)
         return startup_context.site_name
     if preferred:
         try:
             selected = registry.resolve_directory_name(preferred)
-            if paths.site_dir(selected).is_dir():
+            if not paths.site_dir(selected).is_dir():
+                selected = ""
+        except (SiteStorageError, ValueError):
+            selected = ""
+        if selected:
+            if before_initialize is not None:
+                before_initialize(selected)
+            try:
                 # Electron/bootstrap owns the stable identity at startup. Keep
                 # the legacy physical pointer in sync for older services while
                 # retaining the stable ID as the active-context fact.
@@ -2530,11 +2803,13 @@ def _current_site_name(
                 )
                 _initialize_active_site_database(paths, selected, startup_stage=startup_stage)
                 return selected
-        except (SiteStorageError, ValueError):
-            pass
+            except (SiteStorageError, ValueError):
+                pass
     if not any(path.is_dir() and not path.is_symlink() for path in paths.sites_dir.glob("*")):
+        if before_initialize is not None:
+            before_initialize(DEFAULT_SITE)
         DemoSiteSeedService(paths).seed()
-    selected = SiteManager(paths).get_current_site()
+    selected = SiteManager(paths).get_current_site(before_selection=before_initialize)
     _initialize_active_site_database(paths, selected, startup_stage=startup_stage)
     return selected
 
@@ -2673,7 +2948,7 @@ def _collect_run_recovery_busy(task_service: object) -> bool:
             return True
         return any(
             int(snapshot.get(field, 0) or 0) > 0
-            for field in ("active_tasks", "active_workers")
+            for field in ("active_tasks", "active_workers", "process_budget_active")
         )
     except Exception as exc:
         app_logger.log_warning(

@@ -5,11 +5,11 @@ import ipaddress
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Protocol, TypeVar
 
 from netconsole.core.paths import PathResolver
 from netconsole.core.resources import package_resource_path
 from netconsole.core.runtime_environment import app_root as default_app_root
-from netconsole.models.device import Device, normalize_device_vendor_text
 from netconsole.models.device_detail import (
     DeviceCapability,
     DevicePlatformFacts,
@@ -125,6 +125,7 @@ H3C_COMWARE_V7_WIRELESS_CONTROLLER_FAMILY = (
 )
 H3C_COMWARE_SUPPORTED_MAJORS = frozenset({"V7", "V9"})
 H3C_COMWARE_WIRELESS_MAJORS = frozenset({"V5", "V7", "V9"})
+DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID = "config.save_force"
 
 
 @dataclass(frozen=True)
@@ -162,6 +163,18 @@ class H3cCapability:
     @property
     def candidates(self) -> tuple[str, ...]:
         return tuple(dict.fromkeys((*self.commands, *self.fallback_commands)))
+
+
+@dataclass(frozen=True)
+class DeviceControlledWriteCapability:
+    profile_id: str
+    capability_id: str
+    vendor: str
+    role: str
+    platform: str
+    software_major: str
+    commands: tuple[str, ...]
+    risk: str = "controlled_write"
 
 
 _ZTE_CLI_ERROR_PATTERNS = tuple(
@@ -310,6 +323,99 @@ _H3C_WIRELESS_CAPABILITIES: dict[str, H3cCapability] = {
     ),
 }
 
+_DEVICE_CONTROLLED_WRITE_CAPABILITIES = {
+    (
+        "h3c",
+        "wireless_controller",
+        "comware",
+        "V7",
+        DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID,
+    ): DeviceControlledWriteCapability(
+        profile_id="h3c.comware.v7.wireless_controller.config-save-force.v1",
+        capability_id=DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID,
+        vendor="H3C",
+        role="wireless_controller",
+        platform="comware",
+        software_major="V7",
+        commands=("save force",),
+    ),
+    (
+        "h3c",
+        "wireless_controller",
+        "comware",
+        "V9",
+        DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID,
+    ): DeviceControlledWriteCapability(
+        profile_id="h3c.comware.v9.wireless_controller.config-save-force.v1",
+        capability_id=DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID,
+        vendor="H3C",
+        role="wireless_controller",
+        platform="comware",
+        software_major="V9",
+        commands=("save force",),
+    ),
+    (
+        "h3c",
+        "switch",
+        "comware",
+        "V7",
+        DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID,
+    ): DeviceControlledWriteCapability(
+        profile_id="h3c.comware.v7.switch.config-save-force.v1",
+        capability_id=DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID,
+        vendor="H3C",
+        role="switch",
+        platform="comware",
+        software_major="V7",
+        commands=("save force",),
+    ),
+    (
+        "h3c",
+        "switch",
+        "comware",
+        "V9",
+        DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID,
+    ): DeviceControlledWriteCapability(
+        profile_id="h3c.comware.v9.switch.config-save-force.v1",
+        capability_id=DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID,
+        vendor="H3C",
+        role="switch",
+        platform="comware",
+        software_major="V9",
+        commands=("save force",),
+    ),
+    (
+        "h3c",
+        "mobile_router",
+        "comware",
+        "V7",
+        DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID,
+    ): DeviceControlledWriteCapability(
+        profile_id="h3c.comware.v7.mobile_router.config-save-force.v1",
+        capability_id=DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID,
+        vendor="H3C",
+        role="mobile_router",
+        platform="comware",
+        software_major="V7",
+        commands=("save force",),
+    ),
+    (
+        "h3c",
+        "mobile_router",
+        "comware",
+        "V9",
+        DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID,
+    ): DeviceControlledWriteCapability(
+        profile_id="h3c.comware.v9.mobile_router.config-save-force.v1",
+        capability_id=DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID,
+        vendor="H3C",
+        role="mobile_router",
+        platform="comware",
+        software_major="V9",
+        commands=("save force",),
+    ),
+}
+
 _H3C_COMMON_CAPABILITIES: dict[str, H3cCapability] = {
     "cpu_usage": H3cCapability(
         "cpu_usage", H3C_COMWARE_V7_FAMILY, "common", ("display cpu-usage",)
@@ -347,27 +453,46 @@ class DeviceCommandProfileNotFound(DeviceCommandProfileError):
     pass
 
 
-def resolve_vendor_command_profile(device: Device) -> VendorCommandProfile:
-    vendor = normalize_device_vendor_text(device.device_vendor)
+class _DeviceCommandTarget(Protocol):
+    @property
+    def device_vendor(self) -> str: ...
+
+    @property
+    def device_type(self) -> str | None: ...
+
+    @property
+    def vendor_key(self) -> str: ...
+
+
+_Target = TypeVar("_Target", bound=_DeviceCommandTarget)
+
+
+def resolve_vendor_command_profile(device: _DeviceCommandTarget) -> VendorCommandProfile:
+    vendor_key = device.vendor_key
     device_type = str(device.device_type or "").strip()
     if not device_type:
         raise DeviceCommandProfileNotFound("当前设备角色为空，无法解析命令能力")
-    vendor_key = device.vendor_key
-    profile_vendor = {"h3c": "H3C", "zte": "ZTE"}.get(vendor_key)
-    if profile_vendor is None:
-        raise DeviceCommandProfileNotFound(
-            f"当前设备厂商未注册命令能力: vendor={vendor}"
-        )
     facts = identify_device_platform(
         vendor=device.device_vendor,
         device_type=device.device_type,
         software_version=getattr(device, "software_version", None),
     )
-    role = normalize_device_role(
-        device_type,
-        vendor=device.device_vendor,
-        platform=facts.platform,
-    )
+    return _resolve_vendor_command_profile(facts, vendor_key, device_type)
+
+
+def resolve_platform_command_profile(facts: DevicePlatformFacts) -> VendorCommandProfile:
+    return _resolve_vendor_command_profile(facts, facts.vendor.casefold(), facts.role)
+
+
+def _resolve_vendor_command_profile(
+    facts: DevicePlatformFacts, vendor_key: str, device_type: str,
+) -> VendorCommandProfile:
+    profile_vendor = {"h3c": "H3C", "zte": "ZTE"}.get(vendor_key)
+    if profile_vendor is None:
+        raise DeviceCommandProfileNotFound(
+            f"当前设备厂商未注册命令能力: vendor={facts.vendor}"
+        )
+    role = facts.role
     if profile_vendor == "H3C" and role not in {
         "switch",
         "wireless_controller",
@@ -390,12 +515,12 @@ def resolve_vendor_command_profile(device: Device) -> VendorCommandProfile:
         return _VENDOR_COMMAND_PROFILES[(profile_vendor, platform_key.upper())]
     except KeyError as exc:  # pragma: no cover - catalog invariant
         raise DeviceCommandProfileNotFound(
-            f"当前设备未注册命令能力: vendor={vendor}, platform={platform_key}"
+            f"当前设备未注册命令能力: vendor={facts.vendor}, platform={platform_key}"
         ) from exc
 
 
 def resolve_h3c_capability(
-    device: Device,
+    device: _DeviceCommandTarget,
     capability: str,
     *,
     software_version: str | None = None,
@@ -474,19 +599,54 @@ def resolve_h3c_capability(
 
 
 def resolve_device_capability_commands(
-    device: Device, capability: str
+    device: _DeviceCommandTarget, capability: str
 ) -> tuple[str, ...]:
     return resolve_vendor_command_profile(device).commands_for(capability)
 
 
-def device_cli_output_is_unsupported(device: Device, output: object) -> bool:
+def resolve_device_controlled_write_capability(
+    device: _DeviceCommandTarget,
+    capability: str,
+    *,
+    software_version: str | None = None,
+) -> DeviceControlledWriteCapability:
+    facts = identify_device_platform(
+        vendor=device.device_vendor,
+        device_type=device.device_type,
+        software_version=software_version,
+    )
+    return resolve_platform_controlled_write_capability(facts, capability)
+
+
+def resolve_platform_controlled_write_capability(
+    facts: DevicePlatformFacts, capability: str,
+) -> DeviceControlledWriteCapability:
+    key = (
+        str(facts.vendor or "").strip().casefold(),
+        facts.role,
+        str(facts.platform or "").strip().casefold(),
+        str(facts.software_major or "").strip().upper(),
+        str(capability or "").strip().casefold(),
+    )
+    profile = _DEVICE_CONTROLLED_WRITE_CAPABILITIES.get(key)
+    if profile is None:
+        raise DeviceCommandProfileNotFound(
+            "当前设备未注册受控写入命令能力："
+            f"vendor={key[0] or 'unknown'}, role={key[1] or 'unknown'}, "
+            f"platform={key[2] or 'unknown'}, major={key[3] or 'unknown'}, "
+            f"capability={key[4] or 'unknown'}"
+        )
+    return profile
+
+
+def device_cli_output_is_unsupported(device: _DeviceCommandTarget, output: object) -> bool:
     text = str(output or "")
     profile = resolve_vendor_command_profile(device)
     return any(pattern.search(text) for pattern in profile.cli_error_patterns)
 
 
 def resolve_step_command_candidates(
-    device: Device, step: "DeviceCommandStep"
+    device: _DeviceCommandTarget, step: "DeviceCommandStep"
 ) -> tuple[str, ...]:
     if device.vendor_key != "zte":
         return (step.command,)
@@ -507,7 +667,7 @@ def resolve_step_command_candidates(
     )
 
 
-def build_interface_transceiver_command(device: Device, interface: str) -> str:
+def build_interface_transceiver_command(device: _DeviceCommandTarget, interface: str) -> str:
     profile = resolve_vendor_command_profile(device)
     value = str(interface or "").strip()
     if not _SAFE_INTERFACE_PATTERN.fullmatch(value):
@@ -518,7 +678,7 @@ def build_interface_transceiver_command(device: Device, interface: str) -> str:
 
 
 def build_cli_ping_command(
-    device: Device, address: str, *, count: int | None = None
+    device: _DeviceCommandTarget, address: str, *, count: int | None = None
 ) -> str:
     profile = resolve_vendor_command_profile(device)
     try:
@@ -684,7 +844,7 @@ def resolve_device_command_profile(
 
 
 def resolve_device_inventory_profile(
-    device: Device,
+    device: _DeviceCommandTarget,
     *,
     software_version: str | None = None,
     platform_facts: DevicePlatformFacts | None = None,
@@ -740,10 +900,10 @@ def resolve_device_inventory_profile(
 
 
 def bind_submitted_device_inventory_profile(
-    device: Device,
+    device: _Target,
     profile: DeviceCommandProfile,
     platform_facts: DevicePlatformFacts,
-) -> Device:
+) -> _Target:
     """为单次 Worker 内的既有采集器绑定提交时已验证 Profile。"""
 
     setattr(
@@ -755,7 +915,7 @@ def bind_submitted_device_inventory_profile(
 
 
 def resolve_device_operation_profile(
-    device: Device,
+    device: _DeviceCommandTarget,
     operation_id: str,
     *,
     software_version: str | None = None,
@@ -783,7 +943,7 @@ def resolve_device_operation_profile(
 
 
 def resolve_device_sftp_enable_profile(
-    device: Device,
+    device: _DeviceCommandTarget,
     *,
     software_version: str | None = None,
     platform_facts: DevicePlatformFacts | None = None,
@@ -853,7 +1013,7 @@ def bind_device_sftp_enable_commands(
 
 
 def device_operation_capability(
-    device: Device,
+    device: _DeviceCommandTarget,
     operation_id: str,
     *,
     software_version: str | None = None,
@@ -1289,5 +1449,7 @@ __all__ = [
     "resolve_device_operation_profile",
     "resolve_device_sftp_enable_profile",
     "resolve_h3c_capability",
+    "resolve_platform_command_profile",
+    "resolve_platform_controlled_write_capability",
     "resolve_vendor_command_profile",
 ]

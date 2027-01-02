@@ -6,6 +6,7 @@ import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 import { isFeatureEnabled, isFeatureVisible } from '../../features'
 import { activeSiteContext } from '../../stores/siteContext'
 import type { GroundHeartbeatMr, GroundHistoryPage, GroundHistoryRecord, GroundMrMonitoring, GroundRun, GroundTrain } from '../../types/groundUnattended'
+import GroundArchiveOutcomeNotice from './GroundArchiveOutcomeNotice.vue'
 import MrMonitoringChart from './MrMonitoringChart.vue'
 import QuickPingChart from './QuickPingChart.vue'
 import { formatDisplayRssi } from './groundRssiPresentation'
@@ -52,6 +53,7 @@ const fullStart = ref(''), fullEnd = ref(''), visibleStart = ref(''), visibleEnd
 const primaryPingExpanded = ref(true), backupPingExpanded = ref(true), primaryQuickExpanded = ref(true), backupQuickExpanded = ref(true), peerExpanded = ref(true)
 const lossPage = ref(1)
 const eventResult = shallowRef<Pick<GroundMrMonitoring, 'mesh_events' | 'loss_events' | 'loss_event_total'> | null>(null)
+const eventError = ref('')
 let controller: AbortController | null = null, eventController: AbortController | null = null, historyController: AbortController | null = null, eventTimer: ReturnType<typeof setTimeout> | undefined, generation = 0
 
 const mrOptions = computed<MrOption[]>(() => {
@@ -68,9 +70,25 @@ const mrOptions = computed<MrOption[]>(() => {
   return [...items.values()].sort((a, b) => `${a.trainNo}-${a.role}`.localeCompare(`${b.trainNo}-${b.role}`, 'zh-CN', { numeric: true }))
 })
 const selectedRun = computed(() => props.runs.find((item) => item.run_id === selectedRunId.value))
-const canExportSyslog = computed(() => selectedRun.value?.archive_status === 'READY' || selectedRun.value?.state === 'COMPLETED')
+const ownershipBlocked = computed(() => selectedRun.value?.archive_outcome?.kind === 'OWNERSHIP_CONFLICT')
+const canExportSyslog = computed(() => !ownershipBlocked.value && (selectedRun.value?.archive_status === 'READY' || selectedRun.value?.state === 'COMPLETED'))
 const selectedMr = computed(() => mrOptions.value.find((item) => item.id === selectedMrId.value))
-const displayEvents = computed(() => eventResult.value || result.value)
+const displayEvents = computed(() => {
+  const source = eventResult.value || result.value
+  if (!source) return null
+  const start = Date.parse(visibleStart.value)
+  const end = Date.parse(visibleEnd.value)
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return source
+  const inWindow = (value: unknown): boolean => {
+    const timestamp = Date.parse(String(value || ''))
+    return Number.isFinite(timestamp) && timestamp >= start && timestamp <= end
+  }
+  return {
+    ...source,
+    mesh_events: (source.mesh_events || []).filter((event) => inWindow(event.event_time)),
+    loss_events: (source.loss_events || []).filter((event) => inWindow(event.started_at)),
+  }
+})
 const eventCutoff = computed(() => {
   const cursor = Date.parse(cursorTime.value)
   if (Number.isFinite(cursor)) return cursor
@@ -107,6 +125,11 @@ const backupQuickStats = computed(() => selectedQuickPingStatistics(backupQuickR
 function format(value: unknown): string {
   const formatted = formatBusinessDateTime(String(value || ''))
   return formatted === '--' ? '—' : formatted
+}
+function switchEventTimeBasis(source: string): string {
+  if (source === 'RECEIVE_TIME') return '按接收时间'
+  if (source === 'DEVICE_TIME') return '按设备时间'
+  return '来源未确认'
 }
 const timelineColumns: NcTableColumn<GroundHistoryRecord>[] = [
   { key: 'ts', label: '时间', prop: 'ts', valueType: 'datetime', minWidth: 170, displayValue: row => format(row.ts) },
@@ -209,6 +232,7 @@ watch(selectedRunId, (runId) => {
   fullStart.value = fullEnd.value = visibleStart.value = visibleEnd.value = cursorTime.value = ''
   result.value = null
   eventResult.value = null
+  eventError.value = ''
   loading.value = false
   quickLoading.value = false
   error.value = ''
@@ -221,7 +245,7 @@ watch(mrOptions, (rows) => { if (historyLoading.value) return; if (!rows.some((r
 
 async function query(): Promise<void> {
   if (historyLoading.value || !props.active) return
-  stopResultRequests(); const current = generation; error.value = ''; quickError.value = ''; quickLoaded.value = false; quickLoading.value = false; result.value = null; eventResult.value = null; quickRows.value = { primary: [], backup: [] }; quickBuckets.value = { primary: [], backup: [] }
+  stopResultRequests(); const current = generation; error.value = ''; eventError.value = ''; quickError.value = ''; quickLoaded.value = false; quickLoading.value = false; result.value = null; eventResult.value = null; quickRows.value = { primary: [], backup: [] }; quickBuckets.value = { primary: [], backup: [] }
   const selection = selectedRange()
   if (!selectedMrId.value || !selection) { error.value = '请选择 MR，并在当前运行内选择不超过 24 小时的时间范围'; return }
   const [start, end] = selection
@@ -299,6 +323,7 @@ async function loadHistoricalQuickPing(start: string, end: string, current: numb
 async function loadVisibleEvents(page = 1): Promise<void> {
   if (!result.value || !selectedMrId.value) return
   eventController?.abort(); const request = new AbortController(); eventController = request; const current = generation
+  eventError.value = ''
   try {
     const data = await getGroundMrMonitoring(selectedMrId.value, {
       run_id: selectedRunId.value, data_mode: 'HISTORICAL_PLAYBACK',
@@ -309,11 +334,13 @@ async function loadVisibleEvents(page = 1): Promise<void> {
       eventResult.value = { mesh_events, loss_events, loss_event_total }
       lossPage.value = page
     }
-  } catch { /* Main playback remains usable when the bounded event query is interrupted. */ }
+  } catch (reason) {
+    if (current === generation && !request.signal.aborted) eventError.value = reason instanceof Error ? reason.message : String(reason)
+  }
   finally { if (eventController === request) eventController = null }
 }
 function changeViewport(value: { start: string; end: string }): void {
-  visibleStart.value = value.start; visibleEnd.value = value.end; eventResult.value = null; lossPage.value = 1
+  visibleStart.value = value.start; visibleEnd.value = value.end; eventResult.value = null; eventError.value = ''; lossPage.value = 1
   if (eventTimer) clearTimeout(eventTimer)
   eventTimer = setTimeout(() => { void loadVisibleEvents(1) }, 250)
 }
@@ -434,6 +461,7 @@ watch([selectedMrId, range, () => props.active], () => {
   quickLoading.value = false
   quickLoaded.value = false
   error.value = ''
+  eventError.value = ''
   quickError.value = ''
   result.value = null
   eventResult.value = null
@@ -451,7 +479,7 @@ onBeforeUnmount(() => { stopResultRequests(); stopHistoryRequest(); clearTimelin
       <el-select :model-value="siteId" disabled aria-label="Site"><el-option :label="siteId || '未注册 Site'" :value="siteId" /></el-select>
       <el-select :model-value="siteId" disabled aria-label="线路"><el-option label="当前 Site 注册线路" :value="siteId" /></el-select>
       <el-select v-model="selectedRunId" filterable placeholder="运行日期">
-        <el-option v-for="run in runs" :key="run.run_id" :label="`${run.run_date} · ${runStateLabel(run.state)} · ${format(run.actual_started_at).split(' ').at(-1)}`" :value="run.run_id" />
+        <el-option v-for="run in runs" :key="run.run_id" :label="`${run.run_date} · ${runStateLabel(run.state)} · ${format(run.actual_started_at).split(' ').at(-1)} · ${run.run_id}`" :value="run.run_id" />
       </el-select>
       <el-select v-model="selectedMrId" filterable :loading="historyLoading" placeholder="列车 / MR">
         <el-option v-for="mr in mrOptions" :key="mr.id" :label="`${mr.trainNo || mr.trainId} · ${mr.role} · ${mr.name || mr.id}`" :value="mr.id" />
@@ -460,7 +488,7 @@ onBeforeUnmount(() => { stopResultRequests(); stopHistoryRequest(); clearTimelin
       <el-button type="primary" :loading="loading" :disabled="historyLoading || !selectedMrId" @click="query">查询回放</el-button>
       <el-button @click="applyRunRange">重置时间</el-button>
       <el-button v-if="selectedRun" @click="emit('view-syslog', selectedRun.run_id)">查看历史 Syslog</el-button>
-      <el-button v-if="selectedRun" type="danger" plain :loading="deleting" @click="emit('delete-run', selectedRun)">删除历史记录</el-button>
+      <el-button v-if="selectedRun" type="danger" plain :loading="deleting" :disabled="ownershipBlocked" @click="emit('delete-run', selectedRun)">删除历史记录</el-button>
     </div>
     <div v-if="selectedRun" class="timeline-controls">
       <el-input v-model="timelineEventType" clearable aria-label="事件类型" placeholder="事件类型，如 mesh_linkup" @keyup.enter="loadTimeline()" />
@@ -489,6 +517,7 @@ onBeforeUnmount(() => { stopResultRequests(); stopHistoryRequest(); clearTimelin
       </template>
     </div>
     <el-alert v-if="timelineError" :title="timelineError" type="error" :closable="false" />
+    <el-alert v-if="eventError" data-testid="ground-history-event-error" :title="eventError" type="warning" :closable="false" />
     <section v-if="timelinePage" aria-label="历史时间轴">
       <NcDataTable table-id="ground-history-timeline" route-key="rail.ground-history-playback" :data="timelinePage.items" :columns="timelineColumns" row-key="record_id" max-height="360" empty-text="当前条件没有事件" auto-height />
       <div class="timeline-controls">
@@ -500,9 +529,10 @@ onBeforeUnmount(() => { stopResultRequests(); stopHistoryRequest(); clearTimelin
     <el-alert v-if="historyError" :title="historyError" type="warning" :closable="false" />
     <p v-if="selectedRun" class="playback-boundary">
       {{ format(selectedRun.actual_started_at) }} 至 {{ format(selectedRun.actual_ended_at) }} ·
-      {{ selectedRun.archive_status === 'READY' ? '归档已就绪' : '持久化运行索引' }} ·
+      {{ selectedRun.archive_status === 'READY' ? '归档目录已登记' : '运行索引' }} ·
       Run 登记 Ping 样本 {{ selectedRun.ping_sample_count ?? '—' }}
     </p>
+    <GroundArchiveOutcomeNotice v-if="selectedRun?.archive_outcome" :outcome="selectedRun.archive_outcome" :run-id="selectedRun.run_id" />
     <p class="playback-boundary">历史回放只读取已落盘数据，不启动采集。独立采集流按所选 MR 和时间范围显示来源。</p>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
     <template v-if="result">
@@ -522,7 +552,16 @@ onBeforeUnmount(() => { stopResultRequests(); stopHistoryRequest(); clearTimelin
       <section v-if="backupQuickRows.length" class="track quick-replay-track"><button class="track-toggle track-heading" @click="backupQuickExpanded = !backupQuickExpanded"><h3>备用地址 Quick Ping <el-tag size="small" type="success">真实归档数据</el-tag></h3><span>{{ backupQuickExpanded ? '收起' : '展开' }}</span></button><Transition name="chart-collapse"><div v-if="backupQuickExpanded" class="track-body"><QuickPingChart :rows="backupQuickRows" :second-loss-buckets="backupQuickBuckets" :interval-ms="1000" :start="fullStart" :end="fullEnd" :visible-start="visibleStart" :visible-end="visibleEnd" :selected-time="cursorTime" :active="active" @viewport-change="changeViewport" @cursor-change="updateCursor" /><div class="quick-stats"><span>Ping 总数 {{ backupQuickStats.ping_total }}</span><span>成功 {{ backupQuickStats.ping_success }}</span><span>丢包 {{ backupQuickStats.ping_lost }} ({{ backupQuickStats.packet_loss_rate == null ? '无数据' : `${backupQuickStats.packet_loss_rate.toFixed(2)}%` }})</span><span>平均 RTT {{ backupQuickStats.average_rtt_ms == null ? '无数据' : `${backupQuickStats.average_rtt_ms.toFixed(2)} ms` }}</span><span>最小 / 最大 RTT {{ backupQuickStats.min_rtt_ms ?? '无数据' }} / {{ backupQuickStats.max_rtt_ms ?? '无数据' }} ms</span></div></div></Transition></section>
       <section class="track"><button class="track-toggle" @click="peerExpanded = !peerExpanded"><b>Peer AP 主用区间 · RSSI 0–100 展示</b><span>{{ peerExpanded ? '收起' : '展开' }}</span></button><Transition name="chart-collapse"><div v-if="peerExpanded" class="track-body"><MrMonitoringChart mode="peer" :data="result" :start="fullStart" :end="fullEnd" :visible-start="visibleStart" :visible-end="visibleEnd" :active="active" :selected-time="cursorTime" @viewport-change="changeViewport" @cursor-change="updateCursor" /><p v-if="!result.peer_intervals.length" class="empty">当前窗口无可由相邻切换记录证明的 Peer AP 区间。</p></div></Transition></section>
       <div class="event-grid">
-        <section><h3>当前可视窗口最近 3 次主链路切换</h3><button v-for="event in recentSwitchEvents" :key="event.id" class="event-row" @click="locate(event.event_time)"><b>{{ event.old_ap_name || event.old_bssid || '无数据' }} → {{ event.new_ap_name || event.bssid || '无数据' }}</b><span>{{ format(event.event_time) }} · {{ event.bssid || '无 MAC' }} · {{ event.data_quality || '无数据' }}</span><span>切入 RSSI {{ formatDisplayRssi(event.raw_rssi ?? event.rssi) }} · 切出 RSSI {{ formatDisplayRssi(event.previous_rssi) }}</span></button><p v-if="!recentSwitchEvents.length" class="empty">无切换记录</p></section>
+        <section>
+          <h3>当前可视窗口最近 3 次主链路切换</h3>
+          <button v-for="event in recentSwitchEvents" :key="event.id" class="event-row" @click="locate(event.event_time)">
+            <b>{{ event.old_ap_name || event.old_bssid || '无数据' }} → {{ event.new_ap_name || event.bssid || '无数据' }}</b>
+            <span>定位时间（{{ switchEventTimeBasis(event.event_time_source) }}）：{{ format(event.event_time) }} · {{ event.bssid || '无 MAC' }} · {{ event.data_quality || '无数据' }}</span>
+            <span>接收时间（原值）：{{ event.receive_time || '未记录' }} · 设备时间（原值）：{{ event.device_time || '未记录' }}</span>
+            <span>切入 RSSI {{ formatDisplayRssi(event.raw_rssi ?? event.rssi) }} · 切出 RSSI {{ formatDisplayRssi(event.previous_rssi) }}</span>
+          </button>
+          <p v-if="!recentSwitchEvents.length" class="empty">无切换记录</p>
+        </section>
         <section><details><summary><b>丢包事件 · 当前窗口最近 3 条</b><span>{{ lossTotal }} 条</span></summary><button v-for="event in lossEvents" :key="String(event.id || event.event_key)" class="event-row" @click="locate(String(event.started_at || ''))"><b>{{ lossStateLabel(event.state) }} · {{ event.target_ip || '无 IP' }}</b><span>开始 {{ format(event.started_at) }} · 恢复 {{ format(event.ended_at) }}</span><span>丢包 {{ event.loss_count ?? '无数据' }} · {{ event.ap_name || '无 AP' }}</span></button><p v-if="!lossEvents.length" class="empty">无丢包事件</p><el-pagination v-if="lossTotal > 3" small layout="prev, pager, next" :page-size="3" :total="lossTotal" :current-page="lossPage" @current-change="loadVisibleEvents" /></details></section>
       </div>
     </template>

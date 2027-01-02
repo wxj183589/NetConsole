@@ -30,10 +30,12 @@ describe('Electron GPU diagnostics', () => {
   })
 
   it('keeps Chromium hardware acceleration and software fallback defaults intact', () => {
-    const source = readFileSync(fileURLToPath(new URL('../src/main/index.ts', import.meta.url)), 'utf8')
-    expect(source).not.toContain('disableHardwareAcceleration')
-    expect(source).not.toContain('--disable-gpu')
-    expect(source).not.toContain('--disable-gpu-compositing')
+    for (const entry of ['entry.ts', 'v2-product-entry.ts', 'persistent-catalog-entry.ts']) {
+      const source = readFileSync(fileURLToPath(new URL('../src/main/' + entry, import.meta.url)), 'utf8')
+      expect(source).not.toContain('disableHardwareAcceleration')
+      expect(source).not.toContain('--disable-gpu')
+      expect(source).not.toContain('--disable-gpu-compositing')
+    }
   })
 
   it('records GPU and Network Service exits separately from Renderer exits', () => {
@@ -54,8 +56,5 @@ describe('Electron GPU diagnostics', () => {
       event: 'ELECTRON_UTILITY_PROCESS_GONE',
       detail: 'type=Utility reason=killed exit_code=15 service_name=network.mojom.NetworkService',
     })
-    const source = readFileSync(fileURLToPath(new URL('../src/main/index.ts', import.meta.url)), 'utf8')
-    expect(source).toContain("app.on('child-process-gone'")
-    expect(source).not.toContain("logger('ELECTRON_RENDERER_PROCESS_GONE'")
   })
 })

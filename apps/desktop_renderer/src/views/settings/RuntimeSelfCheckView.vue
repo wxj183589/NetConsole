@@ -1,17 +1,63 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, onBeforeUnmount, onDeactivated, onActivated, ref, watch } from 'vue'
 import { getRuntimeSelfCheck } from '../../api/systemSettings'
-import { resolveWebSocketUrl } from '../../platform/runtime'
+import { resolveWebSocketUrl, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { isV2ProductMode } from '../../router/v2ProductGuard'
+import { siteContextMode, activeSiteContext, siteContextState } from '../../stores/siteContext'
+import { readV2RuntimeSelfCheck } from './v2RuntimeSelfCheck'
 import type { RuntimeSelfCheckItem, RuntimeSelfCheckSnapshot } from '../../types/systemSettings'
 
 const selfCheck = ref<RuntimeSelfCheckSnapshot | null>(null)
 const selfCheckLoading = ref(false)
 const selfCheckError = ref('')
-onMounted(runSelfCheck)
+const nativeSeen = ref(false)
+let nativeController: AbortController | undefined
+let removeStatusListener: (() => void) | undefined
+let mounted = false
+function invalidateNative(): void {
+  nativeController?.abort()
+  nativeController = undefined
+  selfCheck.value = null
+  selfCheckLoading.value = false
+}
+watch([siteContextMode,activeSiteContext,siteContextState], () => {
+  if (nativeSeen.value || isV2ProductMode() || siteContextMode.value === 'v2-product') {
+    nativeSeen.value = true
+    invalidateNative()
+  }
+})
+onMounted(() => {
+  nativeSeen.value = isV2ProductMode() || siteContextMode.value === 'v2-product'
+  if (nativeSeen.value) removeStatusListener = onPlatformRuntimeStatusChanged(() => invalidateNative())
+  mounted = true
+  void runSelfCheck()
+})
+onDeactivated(() => { if (nativeSeen.value) invalidateNative() })
+onActivated(() => { if (mounted && nativeSeen.value && !selfCheckLoading.value && !selfCheck.value) void runSelfCheck() })
+onBeforeUnmount(() => { removeStatusListener?.(); if (nativeSeen.value) invalidateNative() })
 function message(cause: unknown, fallback: string): string { return cause instanceof Error && cause.message ? cause.message : fallback }
 async function runSelfCheck(): Promise<void> {
-  selfCheckLoading.value = true
   selfCheckError.value = ''
+  if (nativeSeen.value || isV2ProductMode() || siteContextMode.value === 'v2-product') {
+    nativeSeen.value = true
+    invalidateNative()
+    const binding = getRuntimeConfig().integerPersistentReadOnly
+    if (!binding) { selfCheckError.value = '当前 V2 运行绑定不可用。'; return }
+    const controller = new AbortController()
+    nativeController = controller
+    selfCheckLoading.value = true
+    try {
+      const snapshot = await readV2RuntimeSelfCheck(binding,controller.signal)
+      const current = getRuntimeConfig().integerPersistentReadOnly
+      if (nativeController === controller && current?.siteId === binding.siteId && current.launchId === binding.launchId) selfCheck.value = snapshot
+    } catch {
+      if (nativeController === controller) selfCheckError.value = '未取得当前局点的有效环境自检证据。'
+    } finally {
+      if (nativeController === controller) { nativeController = undefined; selfCheckLoading.value = false }
+    }
+    return
+  }
+  selfCheckLoading.value = true
   try {
     const backend = await getRuntimeSelfCheck()
     const items = [...backend.items]

@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+/// <reference types="node" />
 
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -8,6 +9,8 @@ import { notifyDeviceInventoryChanged } from '../../workspace/device-inventory-e
 import { notifySiteContextChanged } from '../../workspace/site-switch'
 import type { DeviceListItem, DevicePage } from '../../types/deviceManagement'
 import source from './DeviceArchiveListView.vue?raw'
+import { readFileSync } from 'node:fs'
+const sharedArchiveStyle = readFileSync('src/views/devices/deviceArchiveWorkspace.css', 'utf8')
 import DeviceArchiveListView from './DeviceArchiveListView.vue'
 
 vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn() }) }))
@@ -81,7 +84,7 @@ describe('device archive workbench', () => {
   })
 
   it('uses the same responsive workbench while keeping complete profile fields and advanced filters', () => {
-    expect(source).toContain('max-width: 2240px')
+    expect(sharedArchiveStyle).toContain('max-width: 2240px')
     expect(source).toContain('<DeviceGroupPanel')
     expect(source).toContain('<NcDataTable')
     expect(source).toContain('<ContextPanel')
@@ -106,7 +109,7 @@ describe('device archive workbench', () => {
     expect(source).toContain("key: 'selection'")
     expect(source).toContain('archive-batch-bar')
     expect(source).toContain('批量设置')
-    expect(source).toContain(".archive-detail-drawer { display: contents; }")
+    expect(sharedArchiveStyle).toContain(".archive-detail-drawer { display: contents; }")
     expect(source).toContain('编辑基本资料')
     expect(source).toContain('编辑工程属性')
     expect(source).not.toContain('编辑关联关系')

@@ -5,10 +5,12 @@ import App from './App.vue'
 import router from './router'
 import { useWorkspaceStore } from './stores/workspace'
 import { getHealth } from './api/client'
-import { refreshSiteContext } from './stores/siteContext'
+import { getIntegerCatalogSiteProfile, getIntegerRuntimeReady } from './api/v2IntegerCatalog'
+import { refreshSiteContext, setActiveSiteContext, setSiteContextMode } from './stores/siteContext'
 import { observeDesktopSiteCommits } from './workspace/site-switch'
 import {
   getPlatformAdapter,
+  getRuntimeConfig,
   initializePlatformRuntime,
 } from './platform/runtime'
 import 'element-plus/theme-chalk/dark/css-vars.css'
@@ -57,6 +59,16 @@ async function measureStartupStage<T>(
 }
 
 async function bootstrap(): Promise<void> {
+  // The URL can only require a trusted binding, never grant one.
+  const startupUrl = new URL(window.location.href)
+  const requiresV2Product = startupUrl.searchParams.get('v2_product') === '1'
+  const requiresPersistentCatalog = requiresV2Product || startupUrl.searchParams.get('persistent_catalog') === '1'
+  if (requiresPersistentCatalog && !window.netconsoleDesktop) {
+    const root = document.querySelector('#app')
+    if (root) root.textContent = 'V2 只读目录未获得可信运行时，未启动旧版。'
+    return
+  }
+
   // Electron 使用安全深色启动页，业务界面挂载前再应用已保存的主题。
   if (!window.netconsoleDesktop) applySafeSystemAppearance()
   try {
@@ -69,8 +81,56 @@ async function bootstrap(): Promise<void> {
     if (root) root.textContent = cause instanceof Error ? cause.message : '桌面运行时初始化失败'
     return
   }
-  await measureStartupStage('renderer.system_appearance', 'IPC:read persisted appearance', initializeSystemAppearance)
-  observeSystemAppearanceChanges()
+  const persistent = getRuntimeConfig().integerPersistentReadOnly
+  if (requiresPersistentCatalog !== Boolean(persistent)) {
+    const root = document.querySelector('#app')
+    if (root) root.textContent = 'V2 只读目录未获得可信运行时，未启动旧版。'
+    return
+  }
+  if (persistent) {
+    try {
+      const ready = await getIntegerRuntimeReady()
+      if (ready.profile !== 'persistent-readonly' || ready.status !== 'ready'
+        || ready.model !== 'netconsole-v2-integer' || ready.schema_version !== 1
+        || String(ready.site_id) !== persistent.siteId || ready.launch_id !== persistent.launchId) {
+        throw new Error('V2 Catalog scope mismatch')
+      }
+      if (!requiresV2Product) {
+        const { default: Catalog } = await import('./views/devices/V2IntegerDeviceManagementView.vue')
+        createApp(Catalog, {
+          expectedSiteId: persistent.siteId, expectedLaunchId: persistent.launchId, persistentReadOnly: true,
+          productSurface: false,
+        }).use(createPinia()).mount('#app')
+        return
+      }
+      let displayName = ''
+      try {
+        const profile = await getIntegerCatalogSiteProfile(persistent.siteId)
+        if (String(profile.site_id) === persistent.siteId && profile.launch_id === ready.launch_id
+          && String(profile.site_profile?.site_id) === persistent.siteId) {
+          displayName = profile.site_profile.display_name.trim()
+        }
+      } catch {
+        // The integer site ID remains authoritative; the shell can show it when profile text is unavailable.
+      }
+      setSiteContextMode('v2-product')
+      setActiveSiteContext({
+        site_id: persistent.siteId,
+        display_name: displayName,
+        revision: ready.launch_id,
+      })
+    } catch {
+      const root = document.querySelector('#app')
+      if (root) root.textContent = 'V2 设备目录当前不可用，未启动旧版。'
+      return
+    }
+  }
+  if (persistent && requiresV2Product) {
+    applySafeSystemAppearance()
+  } else {
+    await measureStartupStage('renderer.system_appearance', 'IPC:read persisted appearance', initializeSystemAppearance)
+    observeSystemAppearanceChanges()
+  }
   if (window.netconsoleDesktop) observeDesktopSiteCommits()
   const pinia = createPinia()
   const application = createApp(App).use(pinia).use(router)
@@ -94,6 +154,10 @@ async function bootstrap(): Promise<void> {
   traceStartupStage('renderer.first_view', 'end', undefined, firstViewStartedAt)
   const runtime = getPlatformAdapter()
   if (runtime.hostType === 'electron') {
+    if (persistent && requiresV2Product) {
+      runtime.reportRendererReady(true, 'interactive', surface, persistent.siteId)
+      return
+    }
     runtime.reportRendererReady(true, 'mounted', surface)
     try {
       const health = await measureStartupStage('renderer.health_check', 'GET /api/health', getHealth)

@@ -33,7 +33,6 @@ from netconsole.services.job_center.job_registry import (
     register_handler,
     registered_task_types,
 )
-from netconsole.services.job_center.handlers import legacy_tasks
 from netconsole.services.job_center.job_runner import run_job
 from netconsole.services.job_center.task_application_service import TaskApplicationService
 from netconsole.services.job_center.worker_protocol import (
@@ -70,9 +69,47 @@ def test_registry_contains_all_existing_task_types() -> None:
         "traffic_local_iperf_server",
         "traffic_local_iperf_client",
         "traffic_local_fping",
-        "wireless_scan_history_refresh",
-        "wireless_scan_result_load",
     } <= tasks
+
+
+def test_all_native_background_job_entrypoints_are_registered() -> None:
+    """Guard every direct BackgroundJob call against an unregistered task type."""
+
+    native_entrypoints = {
+        "ac_command_action_execute",
+        "ac_fit_ap_delete_many",
+        "file_management_download",
+        "file_management_mesh_import",
+        "fit_ap_metadata_import",
+        "fit_ap_metadata_save",
+        "ground_syslog_delete",
+        "omnipeek_name_table_preview",
+        "online_mr_collection_start",
+        "open_source_notice_scan",
+        "system_maintenance_cleanup",
+    }
+
+    assert native_entrypoints <= set(registered_task_types())
+
+
+def test_omnipeek_preview_handler_uses_v2_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    from netconsole.services.job_center.handlers import ac_jobs
+
+    monkeypatch.setattr(
+        ac_jobs,
+        "build_omnipeek_name_table_preview",
+        lambda *_args: {
+            "items": [],
+            "source_counts": {},
+            "stats": {"total": 0},
+            "config": {},
+        },
+    )
+
+    result = run_job(BackgroundJob(job_id="omnipeek-native", task_type="omnipeek_name_table_preview"))
+
+    assert result.ok is True
+    assert result.result["stats"]["total"] == 0
 
 
 def test_task_state_transition_model_covers_every_state_and_rejects_late_overwrites() -> None:
@@ -104,66 +141,111 @@ def test_task_state_transition_model_covers_every_state_and_rejects_late_overwri
         assert TaskApplicationService._allowed_from(snapshot(terminal), "finished", {}) == set()
 
 
-def test_legacy_wireless_scan_result_terminal_is_bounded(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    from netconsole.repositories import wireless_scan_repository
-    from netconsole.services.network_tools import wireless_scan_service
+def test_device_csv_import_uses_native_handler_not_legacy_dispatch() -> None:
+    from netconsole.services.job_center.handlers import device_jobs
 
-    class FakeRepository:
-        def __init__(self, _path: Path) -> None:
-            pass
-
-        def list_results(self, _scan_id: str) -> list[dict[str, object]]:
-            return [
-                {"index": index, "ssid": "现场无线网络" * 20}
-                for index in range(2_000)
-            ]
-
-    monkeypatch.setattr(wireless_scan_repository, "WirelessScanRepository", FakeRepository)
-    monkeypatch.setattr(
-        wireless_scan_service,
-        "repository_row_to_display_row",
-        lambda row: dict(row),
-    )
-    raw_file = tmp_path / "wireless-scan.txt"
-    raw_file.write_text("无线扫描原始回显\n" * 50_000, encoding="utf-8")
-
-    result = legacy_tasks._wireless_scan_result_load(
-        {
-            "db_path": str(tmp_path / "wireless.db"),
-            "scan_id": "scan-large",
-            "raw_file": str(raw_file),
-            "limit": 2_000,
-        },
-        None,
-        None,
-    )
-    frame = encode_event_bytes(finished_event("wireless-large", result))
-
-    assert len(frame) < 64 * 1024
-    assert result["total_items"] == 2_000
-    assert result["rows_omitted"] > 0
-    assert result["raw_text_truncated"] is True
-    assert result["raw_text_original_length"] > len(str(result["raw_text"]))
+    assert device_jobs.HANDLERS["device_csv_import"].__name__ == "run_device_csv_import"
 
 
-def test_legacy_run_background_task_dispatches_registry(tmp_path: Path) -> None:
-    paths = PathResolver(tmp_path)
+def test_retired_car_network_point_table_load_preserves_neighboring_jobs() -> None:
+    registered = set(registered_task_types())
+    assert "car_network_point_table_load" not in registered
+    assert {"car_network_point_table_import", "car_network_generate_point_table", "car_network_save_point_table"} <= registered
 
-    result = run_background_task(
-        BackgroundJob(
-            task_type="online_mr_mark_stale_sessions",
-            params={
-                "site_name": "demo",
-                "app_root": str(paths.app_root),
-                "data_root": str(paths.data_root),
-            },
-        )
-    )
 
-    assert result == {"changed_count": 0}
+def test_retired_trackside_interface_history_preserves_trackside_jobs() -> None:
+    registered = set(registered_task_types())
+    assert "trackside_interface_history_page" not in registered
+    assert {"trackside_ap_plan_refresh", "trackside_ap_optical_update"} <= registered
+
+
+@pytest.mark.parametrize("task_type", ("vehicle_mr_mapping_load", "vehicle_mr_event_page", "vehicle_mr_history_query"))
+def test_retired_vehicle_mr_read_tasks_use_native_query_api(task_type: str) -> None:
+    assert task_type not in set(registered_task_types())
+
+
+def test_file_management_navigation_refresh_is_replaced_by_native_api() -> None:
+    assert "file_management_navigation_refresh" not in set(registered_task_types())
+
+
+def test_fit_ap_extension_commit_uses_native_handler_not_legacy_dispatch() -> None:
+    from netconsole.services.job_center.handlers import ac_jobs
+
+    assert ac_jobs.HANDLERS["fit_ap_extension_commit"] is ac_jobs.fit_ap_extension_commit
+
+
+def test_ac_ap_extension_save_uses_native_handler_not_legacy_dispatch() -> None:
+    from netconsole.services.job_center.handlers import ac_jobs
+
+    assert ac_jobs.HANDLERS["ac_ap_extension_save"] is ac_jobs.ac_ap_extension_save
+
+
+def test_ac_ap_extension_delete_and_clear_use_native_handlers_not_legacy_dispatch() -> None:
+    from netconsole.services.job_center.handlers import ac_jobs
+
+    assert ac_jobs.HANDLERS["ac_ap_extension_delete"] is ac_jobs.ac_ap_extension_delete
+    assert ac_jobs.HANDLERS["ac_ap_extension_clear"] is ac_jobs.ac_ap_extension_clear
+
+
+def test_ac_ap_extensions_refresh_uses_native_handler_not_legacy_dispatch() -> None:
+    from netconsole.services.job_center.handlers import ac_jobs
+
+    assert ac_jobs.HANDLERS["ac_ap_extensions_refresh"] is ac_jobs.ac_ap_extensions_refresh
+
+
+def test_ac_station_overview_value_save_uses_native_handler_not_legacy_dispatch() -> None:
+    from netconsole.services.job_center.handlers import ac_jobs
+
+    assert ac_jobs.HANDLERS["ac_station_overview_value_save"] is ac_jobs.ac_station_overview_value_save
+
+
+def test_ac_devices_refresh_is_replaced_by_native_ac_info_refresh() -> None:
+    from netconsole.services.job_center.handlers import ac_jobs
+
+    assert "ac_devices_refresh" not in ac_jobs.HANDLERS
+    assert "ac_info_refresh" in ac_jobs.HANDLERS
+
+
+def test_fit_ap_metadata_import_uses_native_handler_not_legacy_dispatch() -> None:
+    from netconsole.services.job_center.handlers import ac_jobs
+
+    assert ac_jobs.HANDLERS["fit_ap_metadata_import"] is ac_jobs.fit_ap_metadata_import
+
+
+def test_fit_ap_metadata_save_uses_native_ac_handler_not_legacy_dispatch() -> None:
+    from netconsole.services.job_center.handlers import ac_jobs, device_jobs
+
+    assert ac_jobs.HANDLERS["fit_ap_metadata_save"] is ac_jobs.fit_ap_metadata_save
+    assert "fit_ap_metadata_save" not in device_jobs.HANDLERS
+
+
+def test_ac_fit_ap_refreshes_use_native_handlers_not_legacy_dispatch() -> None:
+    from netconsole.services.job_center.handlers import ac_jobs
+
+    for task_type, handler in (
+        ("ac_fit_ap_resources_refresh", ac_jobs.ac_fit_ap_resources_refresh),
+        ("ac_fit_ap_optical_refresh", ac_jobs.ac_fit_ap_optical_refresh),
+    ):
+        assert ac_jobs.HANDLERS[task_type] is handler
+
+
+def test_unused_ac_history_page_tasks_are_not_registered() -> None:
+    from netconsole.services.job_center.handlers import ac_jobs
+
+    for task_type in ("ac_station_online_history_page", "ac_ap_history_page"):
+        assert task_type not in ac_jobs.HANDLERS
+
+
+def test_ac_fit_ap_delete_many_uses_native_handler_not_legacy_dispatch() -> None:
+    from netconsole.services.job_center.handlers import ac_jobs
+
+    assert ac_jobs.HANDLERS["ac_fit_ap_delete_many"] is ac_jobs.ac_fit_ap_delete_many
+
+
+def test_unused_fit_ap_detail_load_is_not_registered() -> None:
+    from netconsole.services.job_center.handlers import device_jobs
+
+    assert "fit_ap_detail_load" not in device_jobs.HANDLERS
 
 
 def test_job_events_use_complete_common_fields() -> None:

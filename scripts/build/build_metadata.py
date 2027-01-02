@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -71,6 +72,23 @@ def collect_build_metadata(
     return payload
 
 
+def verify_package_source(root: Path, *, package_version: str) -> None:
+    from netconsole.core.version import V2_PRODUCT_VERSION
+
+    metadata = collect_build_metadata(root, app_version=V2_PRODUCT_VERSION, release=True)
+    try:
+        upstream = _git(root, "rev-parse", "@{upstream}")
+    except BuildMetadataError as exc:
+        raise BuildMetadataError("V2 正式打包要求当前分支已设置远端 upstream") from exc
+    if upstream != metadata["git_commit_full"]:
+        raise BuildMetadataError("V2 正式打包要求 HEAD 与 upstream 一致")
+    if package_version != metadata["product_version"]:
+        raise BuildMetadataError(
+            "Electron Product 与 Backend V2_PRODUCT_VERSION 不一致："
+            f"{package_version!r} != {metadata['product_version']!r}"
+        )
+
+
 def validate_build_metadata(payload: dict[str, Any], *, release: bool) -> None:
     missing = sorted(BUILD_METADATA_FIELDS.difference(payload))
     if missing:
@@ -87,8 +105,8 @@ def validate_build_metadata(payload: dict[str, Any], *, release: bool) -> None:
     if release and bool(payload.get("build_dirty")):
         raise BuildMetadataError("正式 release 构建不能标记为 dirty")
     product_version = str(payload.get("product_version") or "")
-    if not re.fullmatch(r"\d+\.\d+\.\d+", product_version):
-        raise BuildMetadataError("ProductVersion 必须是三段正式版本号")
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", product_version):
+        raise BuildMetadataError("ProductVersion 必须包含三段数字，可带预发布标识")
     if str(payload.get("app_version") or "").removeprefix("v") != product_version:
         raise BuildMetadataError("ProductVersion 与 APP_VERSION 不一致")
     try:
@@ -162,5 +180,21 @@ __all__ = [
     "decode_build_metadata",
     "encode_build_metadata",
     "validate_build_metadata",
+    "verify_package_source",
     "write_build_metadata",
 ]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Verify the source for V2 Backend packaging")
+    parser.add_argument("--package-version", required=True)
+    args = parser.parse_args()
+    try:
+        verify_package_source(Path(__file__).resolve().parents[2], package_version=args.package_version)
+    except BuildMetadataError as exc:
+        parser.exit(1, f"V2_PACKAGE_SOURCE_INVALID: {exc}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

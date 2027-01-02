@@ -112,6 +112,24 @@ def test_ac_management_get_api_is_read_only_and_redacts_serial_number(tmp_path: 
     assert ap is not None
     seed_ac_management_radio_current_for_history(db_path, "ap-online")
     repository.upsert_fit_ap_resource("ac-1", ap)
+    assert repository.apply_fit_ap_connection_records(
+        "ac-1",
+        [
+            {
+                "ap_uuid": "ap-online",
+                "ap_name": ap.get("ap_name"),
+                "ap_mac": ap.get("ap_mac"),
+                "connection_ip": "192.0.2.10",
+                "connection_state": "Run",
+                "connection_time": "08-01 00:01:00",
+                "raw_time": "08-01 00:01:00",
+                "resolved_time": "2026-08-01 00:01:00",
+                "collected_at": "2026-08-01T00:01:01+00:00",
+                "raw_line": "AP-Online 192.0.2.10 Run 08-01 00:01:00",
+                "site_key": "demo",
+            }
+        ],
+    ) == 1
     with Database(db_path).connect() as conn:
         conn.execute("UPDATE ac_ap_summary SET cpu_usage = '16%', memory_usage = '47%' WHERE ac_device_uuid = 'ac-1'")
         conn.execute("UPDATE devices SET https_port = 10443 WHERE device_uuid = 'ac-1'")
@@ -136,6 +154,16 @@ def test_ac_management_get_api_is_read_only_and_redacts_serial_number(tmp_path: 
         detail = client.get("/api/ac-management/aps/ap-offline")
         optical_anomalies = client.get("/api/ac-management/optical-anomalies")
         radio_history = client.get("/api/ac-management/aps/ap-online/history/radio")
+        connection_history = client.get(
+            "/api/ac-management/aps/ap-online/history/connection"
+        )
+        windowed_connection_history = client.get(
+            "/api/ac-management/aps/ap-online/history/connection",
+            params={
+                "start_time": "2026-08-01T00:00:00Z",
+                "end_time": "2026-08-01T00:02:00Z",
+            },
+        )
         switched_site_history = client.get(
             "/api/ac-management/aps/ap-online/history/radio",
             params={"expected_site_id": "another-site"},
@@ -169,9 +197,14 @@ def test_ac_management_get_api_is_read_only_and_redacts_serial_number(tmp_path: 
     assert serial_search.json()["total"] == 0
     assert detail.status_code == 200
     assert radio_history.status_code == 200
+    assert connection_history.status_code == 200
+    assert windowed_connection_history.status_code == 200
     assert switched_site_history.status_code == 409
     assert radio_history.json()["total"] == 2
     assert radio_history.json()["items"][0]["status"] == "Up"
+    assert connection_history.json()["total"] == 1
+    assert connection_history.json()["items"][0]["raw_time"] == "08-01 00:01:00"
+    assert windowed_connection_history.json()["total"] == 1
     assert "raw_log_path" not in radio_history.text
     assert invalid_history.status_code == 422
     assert len(detail.json()["radios"]) == 2
@@ -182,7 +215,7 @@ def test_ac_management_get_api_is_read_only_and_redacts_serial_number(tmp_path: 
     assert detail.json()["optical"]["ap_online_status"] == "offline"
     assert detail.json()["optical"]["is_current_anomaly"] is True
     assert detail.json()["optical"]["data_freshness"] == "fresh"
-    assert set(detail.json()["recent_change_counts"]) == {"radio", "lldp", "optical"}
+    assert set(detail.json()["recent_change_counts"]) == {"radio", "lldp", "optical", "connection"}
     assert all(0 <= count <= 10 for count in detail.json()["recent_change_counts"].values())
     assert [item["id"] for item in optical_anomalies.json()["items"]] == ["ap-online", "ap-offline"]
     assert "serial" not in detail.text.casefold()
@@ -302,5 +335,5 @@ def test_ac_ap_detail_exposes_bounded_recent_change_counts(tmp_path: Path) -> No
 
     assert response.status_code == 200
     counts = response.json()["recent_change_counts"]
-    assert set(counts) == {"radio", "lldp", "optical"}
+    assert set(counts) == {"radio", "lldp", "optical", "connection"}
     assert all(0 <= value <= 10 for value in counts.values())

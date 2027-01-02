@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import tempfile
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -20,27 +22,61 @@ class VehicleMrOfflineExcelReportExporter:
         self.include_trend_charts = include_trend_charts
         self.row_limit = max(100, int(row_limit or DEFAULT_ROW_LIMIT))
 
-    def export(self, session_dir: Path, output_path: Path) -> Path:
+    def export(
+        self,
+        session_dir: Path,
+        output_path: Path,
+        *,
+        check_cancelled: Callable[[], object] | None = None,
+    ) -> Path:
         session_dir = Path(session_dir)
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        _check_report_cancelled(check_cancelled)
         db_path = session_dir / "parsed" / "online_diagnosis.sqlite"
         data = _VehicleMrReportData(session_dir, db_path, row_limit=self.row_limit)
 
         workbook = Workbook()
         workbook.remove(workbook.active)
-        for name, headers, rows, empty_message in data.default_sheets():
-            append_rows_sheet(workbook, name, headers, rows, empty_message=empty_message, max_width=56.0)
-
-        if self.include_detail_sheets:
-            for name, headers, rows, empty_message in data.detail_sheets():
+        temporary_path: Path | None = None
+        try:
+            for name, headers, rows, empty_message in data.default_sheets():
+                _check_report_cancelled(check_cancelled)
                 append_rows_sheet(workbook, name, headers, rows, empty_message=empty_message, max_width=56.0)
-        if self.include_trend_charts:
-            for name, headers, rows, empty_message in data.trend_table_sheets():
-                append_rows_sheet(workbook, name, headers, rows, empty_message=empty_message, max_width=48.0)
 
-        workbook.save(output_path)
-        return output_path
+            if self.include_detail_sheets:
+                for name, headers, rows, empty_message in data.detail_sheets():
+                    _check_report_cancelled(check_cancelled)
+                    append_rows_sheet(workbook, name, headers, rows, empty_message=empty_message, max_width=56.0)
+            if self.include_trend_charts:
+                for name, headers, rows, empty_message in data.trend_table_sheets():
+                    _check_report_cancelled(check_cancelled)
+                    append_rows_sheet(workbook, name, headers, rows, empty_message=empty_message, max_width=48.0)
+
+            _check_report_cancelled(check_cancelled)
+            temporary = tempfile.NamedTemporaryFile(
+                mode="wb",
+                prefix=f".{output_path.name}.",
+                suffix=".tmp",
+                dir=output_path.parent,
+                delete=False,
+            )
+            temporary_path = Path(temporary.name)
+            temporary.close()
+            workbook.save(temporary_path)
+            _check_report_cancelled(check_cancelled)
+            temporary_path.replace(output_path)
+            temporary_path = None
+            return output_path
+        finally:
+            workbook.close()
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+
+
+def _check_report_cancelled(check_cancelled: Callable[[], object] | None) -> None:
+    if check_cancelled is not None:
+        check_cancelled()
 
 
 class _VehicleMrReportData:

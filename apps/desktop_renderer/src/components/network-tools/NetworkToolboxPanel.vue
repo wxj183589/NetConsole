@@ -4,6 +4,7 @@ import { ElMessage } from 'element-plus'
 import { ApiRequestError } from '../../api/client'
 
 import {
+  calculateV2Local,
   calculateIpv4,
   calculateIpv6,
   calculateSubnets,
@@ -21,12 +22,15 @@ import {
 } from '../../api/networkTools'
 import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 import { downloadBackendResource } from '../../platform/runtime'
+import NativeTcpDiagnostic from './NativeTcpDiagnostic.vue'
+import NativeHostDiagnostic from './NativeHostDiagnostic.vue'
 import NcDataTable from '../table/NcDataTable.vue'
 import type { NcTableColumn } from '../table/NcTableColumn'
 import { useTaskStore } from '../../stores/tasks'
 import type { NetworkAdapter, NetworkProbeEnvironment, NetworkTaskStartRequest, NetworkToolTask, ToolboxResult } from '../../types/networkTools'
 import { buildSubnetStatusGrid } from './subnetStatusGrid'
 
+const props=withDefaults(defineProps<{calculationOnly?:boolean}>(),{calculationOnly:false})
 const taskStore = useTaskStore()
 const userSelectedExport = useUserSelectedExport()
 
@@ -104,7 +108,7 @@ const probeResultColumns = computed<NcTableColumn<Record<string, unknown>>[]>(()
 })))
 
 onMounted(async () => {
-  await Promise.all([refreshTasks(), loadProbeEnvironment()])
+  if (!props.calculationOnly) await Promise.all([refreshTasks(), loadProbeEnvironment()])
 })
 
 onBeforeUnmount(() => {
@@ -113,6 +117,7 @@ onBeforeUnmount(() => {
 })
 
 async function loadProbeEnvironment(): Promise<void> {
+  if (props.calculationOnly) return
   try {
     probeEnvironment.value = await getNetworkProbeEnvironment()
   } catch (cause) {
@@ -129,7 +134,13 @@ function selectAdapter(): void {
 async function calculate(): Promise<void> {
   calculating.value = true
   try {
-    if (calculator.value === 'ipv4') result.value = await calculateIpv4(text.value)
+    if(props.calculationOnly) {
+      const operation=calculator.value as 'ipv4'|'ipv6'|'vlsm'|'subnets'|'summarize'|'wildcard'
+      const payload=operation==='vlsm'?{parent:parent.value,requests:requests.value}
+        :operation==='subnets'?{parent:parent.value,target_prefix:prefix.value,page:page.value,page_size:pageSize.value}
+        :{text:text.value}
+      result.value=await calculateV2Local(operation,payload)
+    } else if (calculator.value === 'ipv4') result.value = await calculateIpv4(text.value)
     else if (calculator.value === 'ipv6') result.value = await calculateIpv6(text.value)
     else if (calculator.value === 'vlsm') result.value = await calculateVlsm(parent.value, requests.value)
     else if (calculator.value === 'subnets') result.value = await calculateSubnets(parent.value, prefix.value, page.value, pageSize.value)
@@ -143,6 +154,7 @@ async function calculate(): Promise<void> {
 }
 
 async function startProbe(): Promise<void> {
+  if (props.calculationOnly) return
   const values = probe.targets.split(/[\s,;，；]+/).map((item) => item.trim()).filter(Boolean)
   if (!probe.target.trim() && !values.length) {
     ElMessage.warning('请输入目标地址')
@@ -177,6 +189,7 @@ async function startProbe(): Promise<void> {
 }
 
 async function refreshTasks(): Promise<void> {
+  if (props.calculationOnly) return
   try {
     const offset = historyOffset.value
     const rows = await listNetworkTasks(offset, historyPageSize + 1)
@@ -385,7 +398,8 @@ function clearTaskResults(): void {
     </el-descriptions>
   </el-card>
 
-  <el-card shadow="never">
+  <template v-if="calculationOnly"><NativeTcpDiagnostic /><NativeHostDiagnostic /></template>
+  <el-card v-else shadow="never">
     <template #header><div class="header"><h2>网络诊断</h2><el-button :loading="loadingTasks" @click="refreshTasks">刷新历史</el-button></div></template>
     <el-alert v-if="taskStore.error" :title="taskStore.error" type="error" show-icon :closable="false" />
     <el-form label-position="top">

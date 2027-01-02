@@ -11,7 +11,7 @@ import { chromium } from '@playwright/test'
 const execFileAsync = promisify(execFile)
 const rendererRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const repoRoot = resolve(rendererRoot, '..', '..')
-const workspaceRoot = resolve(repoRoot, '..')
+const workspaceRoot = /[\\/]worktrees[\\/]/.test(repoRoot) ? resolve(repoRoot, '..', '..') : resolve(repoRoot, '..')
 const taskId = 'd221-dual-dataroot'
 const runId = new Date().toISOString().replaceAll(':', '').replaceAll('.', '-') + '-' + randomBytes(4).toString('hex')
 const runsRoot = resolve(workspaceRoot, 'test-data', 'NetConsole', '_runs', taskId)
@@ -20,7 +20,7 @@ const reportRoot = resolve(workspaceRoot, 'reports', 'tests', taskId)
 const reportPath = resolve(reportRoot, runId)
 const devScript = resolve(repoRoot, 'apps', 'desktop_electron', 'scripts', 'dev.mjs')
 const fixtureModule = 'tests.support.d221_dual_dataroot_fixture'
-const python = resolve(repoRoot, '.venv', 'Scripts', 'python.exe')
+const python = process.env.NETCONSOLE_PYTHON || resolve(repoRoot, '.venv', 'Scripts', 'python.exe')
 const instances = []
 const errors = []
 const events = []
@@ -325,7 +325,14 @@ async function prepareRun() {
     return dataRoot
   })
   if (!existsSync(python)) throw new Error('Project virtual environment Python is unavailable')
-  const { stdout, stderr } = await execFileAsync(python, ['-m', fixtureModule, ...roots], { cwd: repoRoot, windowsHide: true })
+  const { stdout, stderr } = await execFileAsync(python, ['-m', fixtureModule, ...roots], {
+    cwd: repoRoot,
+    windowsHide: true,
+    env: {
+      ...process.env,
+      PYTHONPATH: [resolve(repoRoot, 'src'), process.env.PYTHONPATH].filter(Boolean).join(';'),
+    },
+  })
   if (stderr.trim()) writeFileSync(join(reportPath, 'fixture-stderr.log'), stderr, 'utf8')
   const fixtures = JSON.parse(stdout.trim())
   writeFileSync(join(reportPath, 'fixture-manifest.json'), JSON.stringify(fixtures, null, 2) + '\n', 'utf8')

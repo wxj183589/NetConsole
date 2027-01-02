@@ -1,0 +1,366 @@
+{
+  "base": "6702ed01",
+  "candidate": {
+    "api": "/api/rail-transit/trackside-ap-business/plan/online-status",
+    "candidate": true,
+    "clock": {
+      "first_age": 60,
+      "fit_ap_collected_at": "2026-07-30T03:30:25+00:00",
+      "http_status": 200,
+      "inner_age_plus_hour": 3660,
+      "outer_age_plus_hour": 3660,
+      "revision_and_source_digest_unchanged": true
+    },
+    "fixture": {
+      "fit_ap_rows": [
+        120,
+        2
+      ],
+      "max_sampled_bytes": 4724619,
+      "site_a_published_projects": 10,
+      "sites": 2
+    },
+    "measurements": {
+      "aged_inner": {
+        "counts": {
+          "build": 0,
+          "db_open": 4,
+          "revision": 2,
+          "snapshot": 1,
+          "sql": 37
+        },
+        "dto_hits": 0,
+        "process_cpu_ms": 16.474,
+        "requests": 1,
+        "retained_dtos": 1,
+        "retained_snapshots": 11,
+        "wall_ms": {
+          "p50": 16.731,
+          "p95": 16.731,
+          "p99": 16.731
+        }
+      },
+      "aged_outer": {
+        "counts": {
+          "build": 0,
+          "db_open": 1,
+          "revision": 1,
+          "snapshot": 0,
+          "sql": 13
+        },
+        "dto_hits": 1,
+        "process_cpu_ms": 6.389,
+        "requests": 1,
+        "retained_dtos": 11,
+        "retained_snapshots": 11,
+        "wall_ms": {
+          "p50": 6.403,
+          "p95": 6.403,
+          "p99": 6.403
+        }
+      },
+      "cold": {
+        "counts": {
+          "build": 1,
+          "db_open": 27,
+          "revision": 2,
+          "snapshot": 1,
+          "sql": 106
+        },
+        "dto_hits": 0,
+        "process_cpu_ms": 580.443,
+        "requests": 1,
+        "retained_dtos": 1,
+        "retained_snapshots": 1,
+        "wall_ms": {
+          "p50": 580.05,
+          "p95": 580.05,
+          "p99": 580.05
+        }
+      },
+      "published_scopes": {
+        "counts": {
+          "build": 10,
+          "db_open": 310,
+          "revision": 20,
+          "snapshot": 10,
+          "sql": 1540
+        },
+        "dto_hits": 0,
+        "process_cpu_ms": 1963.969,
+        "requests": 10,
+        "retained_dtos": 11,
+        "retained_snapshots": 11,
+        "wall_ms": {
+          "p50": 195.784,
+          "p95": 229.975,
+          "p99": 229.975
+        }
+      },
+      "revisit_scopes": {
+        "counts": {
+          "build": 0,
+          "db_open": 10,
+          "revision": 10,
+          "snapshot": 0,
+          "sql": 130
+        },
+        "dto_hits": 10,
+        "process_cpu_ms": 75.279,
+        "requests": 10,
+        "retained_dtos": 11,
+        "retained_snapshots": 11,
+        "wall_ms": {
+          "p50": 7.262,
+          "p95": 10.833,
+          "p99": 10.833
+        }
+      },
+      "switch_a": {
+        "counts": {
+          "build": 0,
+          "db_open": 1,
+          "revision": 1,
+          "snapshot": 0,
+          "sql": 13
+        },
+        "dto_hits": 1,
+        "process_cpu_ms": 9.696,
+        "requests": 1,
+        "retained_dtos": 2,
+        "retained_snapshots": 12,
+        "wall_ms": {
+          "p50": 9.733,
+          "p95": 9.733,
+          "p99": 9.733
+        }
+      },
+      "switch_b_future": {
+        "counts": {
+          "build": 1,
+          "db_open": 25,
+          "revision": 2,
+          "snapshot": 1,
+          "sql": 84
+        },
+        "dto_hits": 0,
+        "process_cpu_ms": 82.85,
+        "requests": 1,
+        "retained_dtos": 2,
+        "retained_snapshots": 12,
+        "wall_ms": {
+          "p50": 83.058,
+          "p95": 83.058,
+          "p99": 83.058
+        }
+      },
+      "warm": {
+        "counts": {
+          "build": 0,
+          "db_open": 40,
+          "revision": 40,
+          "snapshot": 0,
+          "sql": 520
+        },
+        "dto_hits": 40,
+        "process_cpu_ms": 587.893,
+        "requests": 40,
+        "retained_dtos": 1,
+        "retained_snapshots": 1,
+        "wall_ms": {
+          "p50": 5.64,
+          "p95": 8.413,
+          "p99": 353.097
+        }
+      }
+    },
+    "transport": "actual FastAPI through in-process HTTP TestClient/ASGI"
+  },
+  "control": {
+    "api": "/api/rail-transit/trackside-ap-business/plan/online-status",
+    "candidate": false,
+    "clock": {
+      "first_age": 60,
+      "fit_ap_collected_at": "2026-07-30T03:30:25+00:00",
+      "http_status": 200,
+      "inner_age_plus_hour": 60,
+      "outer_age_plus_hour": 60,
+      "revision_and_source_digest_unchanged": true
+    },
+    "fixture": {
+      "fit_ap_rows": [
+        120,
+        2
+      ],
+      "max_sampled_bytes": 4724637,
+      "site_a_published_projects": 10,
+      "sites": 2
+    },
+    "measurements": {
+      "aged_inner": {
+        "counts": {
+          "build": 0,
+          "db_open": 4,
+          "revision": 2,
+          "snapshot": 1,
+          "sql": 37
+        },
+        "dto_hits": 0,
+        "process_cpu_ms": 12.644,
+        "requests": 1,
+        "retained_dtos": 1,
+        "retained_snapshots": 11,
+        "wall_ms": {
+          "p50": 12.66,
+          "p95": 12.66,
+          "p99": 12.66
+        }
+      },
+      "aged_outer": {
+        "counts": {
+          "build": 0,
+          "db_open": 1,
+          "revision": 1,
+          "snapshot": 0,
+          "sql": 13
+        },
+        "dto_hits": 1,
+        "process_cpu_ms": 5.961,
+        "requests": 1,
+        "retained_dtos": 11,
+        "retained_snapshots": 11,
+        "wall_ms": {
+          "p50": 6.445,
+          "p95": 6.445,
+          "p99": 6.445
+        }
+      },
+      "cold": {
+        "counts": {
+          "build": 1,
+          "db_open": 27,
+          "revision": 2,
+          "snapshot": 1,
+          "sql": 106
+        },
+        "dto_hits": 0,
+        "process_cpu_ms": 956.809,
+        "requests": 1,
+        "retained_dtos": 1,
+        "retained_snapshots": 1,
+        "wall_ms": {
+          "p50": 956.458,
+          "p95": 956.458,
+          "p99": 956.458
+        }
+      },
+      "published_scopes": {
+        "counts": {
+          "build": 10,
+          "db_open": 310,
+          "revision": 20,
+          "snapshot": 10,
+          "sql": 1540
+        },
+        "dto_hits": 0,
+        "process_cpu_ms": 1969.926,
+        "requests": 10,
+        "retained_dtos": 11,
+        "retained_snapshots": 11,
+        "wall_ms": {
+          "p50": 195.536,
+          "p95": 238.707,
+          "p99": 238.707
+        }
+      },
+      "revisit_scopes": {
+        "counts": {
+          "build": 0,
+          "db_open": 10,
+          "revision": 10,
+          "snapshot": 0,
+          "sql": 130
+        },
+        "dto_hits": 10,
+        "process_cpu_ms": 59.189,
+        "requests": 10,
+        "retained_dtos": 11,
+        "retained_snapshots": 11,
+        "wall_ms": {
+          "p50": 6.189,
+          "p95": 7.561,
+          "p99": 7.561
+        }
+      },
+      "switch_a": {
+        "counts": {
+          "build": 0,
+          "db_open": 1,
+          "revision": 1,
+          "snapshot": 0,
+          "sql": 13
+        },
+        "dto_hits": 1,
+        "process_cpu_ms": 9.272,
+        "requests": 1,
+        "retained_dtos": 2,
+        "retained_snapshots": 12,
+        "wall_ms": {
+          "p50": 9.213,
+          "p95": 9.213,
+          "p99": 9.213
+        }
+      },
+      "switch_b_future": {
+        "counts": {
+          "build": 1,
+          "db_open": 25,
+          "revision": 2,
+          "snapshot": 1,
+          "sql": 84
+        },
+        "dto_hits": 0,
+        "process_cpu_ms": 71.133,
+        "requests": 1,
+        "retained_dtos": 2,
+        "retained_snapshots": 12,
+        "wall_ms": {
+          "p50": 72.743,
+          "p95": 72.743,
+          "p99": 72.743
+        }
+      },
+      "warm": {
+        "counts": {
+          "build": 0,
+          "db_open": 40,
+          "revision": 40,
+          "snapshot": 0,
+          "sql": 520
+        },
+        "dto_hits": 40,
+        "process_cpu_ms": 258.003,
+        "requests": 40,
+        "retained_dtos": 1,
+        "retained_snapshots": 1,
+        "wall_ms": {
+          "p50": 5.98,
+          "p95": 8.859,
+          "p99": 23.322
+        }
+      }
+    },
+    "transport": "actual FastAPI through in-process HTTP TestClient/ASGI"
+  },
+  "same_counts": {
+    "aged_inner": true,
+    "aged_outer": true,
+    "cold": true,
+    "published_scopes": true,
+    "revisit_scopes": true,
+    "switch_a": true,
+    "switch_b_future": true,
+    "warm": true
+  },
+  "scope": "new Linux cloud worktree and synthetic data only; no prior timings reused"
+}

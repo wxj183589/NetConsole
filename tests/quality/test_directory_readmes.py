@@ -87,7 +87,7 @@ def test_excludes_pure_fixture_data_but_not_fixture_source(tmp_path: Path) -> No
 
 
 def test_source_build_directories_are_not_treated_as_generated(tmp_path: Path) -> None:
-    tracked = ["scripts/build/release.py", "src/netconsole/build/clean.py"]
+    tracked = ["scripts/build/version_info.py", "src/netconsole/build/clean.py"]
 
     report = scan_tracked_files(tracked, tmp_path)
 

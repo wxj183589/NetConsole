@@ -2,17 +2,13 @@
 
 本目录负责 PyInstaller/前端元数据、依赖与许可证检查、SBOM、运行工具校验和 Windows 发布编排。它只生成构建产物，不把产物当源码提交。
 
-主要入口为 `package_windows.ps1`、`package_local.ps1`、`build_release.py`、`check_packaged_runtime.py` 和清单脚本。验证使用 Python 虚拟环境及 `docs/release/BUILD_AND_RELEASE.md` 规定的命令，构建临时目录完成后清理。
-
 ## 用途与边界
 
-本目录负责编译、依赖/许可证检查、SBOM、PyInstaller 制品和 Windows 发布编排；不实现产品业务，不把构建输出作为源码或运行数据。普通打包不会修改正式版本；版本、Build Number、FileVersion、Git Hash 和 published 状态由统一构建元数据记录。
+保留共享构建工具和仍有调用者的历史包装脚本；默认交付入口使用独立的 V2 Product 编排，历史包装脚本不再作为 V2 默认运行依赖。
 
 ## 主要入口
 
-`package_windows.ps1` 是 Windows Full 正式安装包链路，`package_windows.bat` 可用于从传统终端启动。项目根目录的 `一键打包安装包.cmd` 调用 `package_local.ps1`，负责单实例、日志，并在全部 Gate 通过后以 `D:\study\NetConsole-Workspace\release\<version>\build-<number>-<short-sha>` 保存构建制品；旧 Customer 密码与配置仅由兼容代码识别，不是当前构建输入。构建不会自动升级版本，也不会把未经发布门禁验证的制品标记为 `published=true`。新版本通过版本 PR 更新唯一版本来源；合并 main、完成全量回归和正式 Full 构建后，才可创建指向最终 main commit 的 annotated tag 与 GitHub Release。
-
-`build_release.py` 构建 Backend；`release.py` 的旧 Git 发布编排已停用，仅保留 PE 版本资源文本生成函数供构建使用，直接调用其 CLI 会失败关闭。`check_packaged_runtime.py`、`check_runtime_deps.py`、`pyinstaller_artifact_inventory.py` 和工具校验脚本提供门禁。
+从仓库根运行 `pnpm --dir apps/desktop_electron run package:v2-product:dual`，详见 [V2 构建](../../docs/release/BUILD_AND_RELEASE.md)。
 
 ## 依赖关系
 
@@ -28,7 +24,7 @@
 
 ## 生成与清理
 
-允许生成 `dist/agent`、PyInstaller 临时 build/spec、安装包和 SBOM；失败或验收后使用已有清理脚本清除临时输出。`all-build-output` 可以清理整个仓库 `dist/`，但不得删除 `D:\study\NetConsole-Workspace\release` 或用户数据。
+允许生成 PyInstaller 临时 build/spec、安装包和 SBOM；失败或验收后使用已有清理脚本清除临时输出。`all-build-output` 可以清理整个仓库 `dist/`，但不得删除 `D:\study\NetConsole-Workspace\release` 或用户数据。
 
 ## 相关文档
 

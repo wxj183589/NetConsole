@@ -34,12 +34,12 @@ export async function getOnlineMrSession(sessionId: string, signal?: AbortSignal
   return (await apiRequest<ApiResponse<OnlineMrSessionDetail>>(`${root}/${encodeURIComponent(sessionId)}`, { signal })).data
 }
 
-export async function listOnlineMrCollectors(sessionId: string): Promise<OnlineMrCollectorStatus[]> {
-  return (await apiRequest<ApiResponse<OnlineMrCollectorStatus[]>>(`${root}/${encodeURIComponent(sessionId)}/collectors`)).data
+export async function listOnlineMrCollectors(sessionId: string, signal?: AbortSignal): Promise<OnlineMrCollectorStatus[]> {
+  return (await apiRequest<ApiResponse<OnlineMrCollectorStatus[]>>(`${root}/${encodeURIComponent(sessionId)}/collectors`, { signal })).data
 }
 
-export async function getOnlineMrPreview(sessionId: string): Promise<OnlineMrRealtimePreview> {
-  return (await apiRequest<ApiResponse<OnlineMrRealtimePreview>>(`${root}/${encodeURIComponent(sessionId)}/preview`)).data
+export async function getOnlineMrPreview(sessionId: string, signal?: AbortSignal): Promise<OnlineMrRealtimePreview> {
+  return (await apiRequest<ApiResponse<OnlineMrRealtimePreview>>(`${root}/${encodeURIComponent(sessionId)}/preview`, { signal })).data
 }
 
 export async function listOnlineMrRawFiles(sessionId: string, signal?: AbortSignal): Promise<OnlineMrRawFile[]> {

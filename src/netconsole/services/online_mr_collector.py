@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -38,6 +37,10 @@ from netconsole.models.online_mr_models import (
     OnlineMrSnapshot,
     OnlineMrStats,
 )
+from netconsole.core.v2_collection_engine import CollectionIssue
+from netconsole.core.v2_identity_contract import TargetRole
+from netconsole.services.online_mr.v2_mesh_stream import MrChannelBusyStreamCapture, MrMeshStreamCapture
+from netconsole.services.online_mr.v2_switch_history import MrSwitchHistoryCapture, MrV2CaptureBlocked
 from netconsole.services.online_mr_parser import parse_channel_busy_text, parse_mesh_link_text, summarize_active
 from netconsole.services.online_mr.collection_commands import (
     NORMAL_DISPLAY_PREPARE_COMMANDS,
@@ -52,7 +55,7 @@ from netconsole.services.netmiko_connection import (
     build_netmiko_params,
     normalize_command_output,
 )
-from netconsole.core.mr_collect.scheduler import MRClientScheduler
+from netconsole.services.online_mr.interval_scheduler import OnlineMrIntervalScheduler
 from netconsole.services.online_mr.core.event_model import (
     EVENT_BUSY_SAMPLE,
     EVENT_INTERFACE_SAMPLE,
@@ -108,6 +111,12 @@ class NetmikoShellConnection(OnlineMrConnection):
                         **build_netmiko_params(prepared)
                     )
                 config.connection_method = prepared.method
+                self.target_protocol = str(target.protocol).casefold()
+                # Successful target, not config.host or the first attempted route.
+                # Use the original target: tunnel preparation may rewrite host/port.
+                self.target_role = {
+                    "primary": TargetRole.PRIMARY, "backup": TargetRole.BACKUP,
+                }.get(str(target.target_role or "").lower(), TargetRole.UNKNOWN)
                 return
             except Exception as exc:
                 last_error = exc
@@ -115,6 +124,16 @@ class NetmikoShellConnection(OnlineMrConnection):
         raise OnlineMrConnectionError(str(last_error) if last_error else "all connection attempts failed")
 
     def send_command(self, command: str, timeout: int) -> str:
+        return normalize_command_output(self._receive_command(command, timeout))
+
+    def receive_decoded_command(self, command: str, timeout: int) -> str:
+        """Adapter text before legacy cleanup; neither SSH wire bytes nor packets."""
+        value = self._receive_command(command, timeout)
+        if type(value) is not str:
+            raise MrV2CaptureBlocked("MR adapter did not return decoded text")
+        return value
+
+    def _receive_command(self, command: str, timeout: int) -> object:
         if self.connection is None:
             raise OnlineMrConnectionError("connection is closed")
         try:
@@ -133,7 +152,7 @@ class NetmikoShellConnection(OnlineMrConnection):
                     "目标设备 SSH 命令执行失败",
                 ) from exc
             raise
-        return normalize_command_output(output)
+        return output
 
     def is_alive(self) -> bool:
         if self.connection is None:
@@ -155,6 +174,8 @@ class NetmikoShellConnection(OnlineMrConnection):
         line_callback: Callable[[datetime, str], None] | None = None,
         persisted_line_callback: Callable[[datetime, str, int, int], None]
         | None = None,
+        *,
+        raw_fragment_callback: Callable[[object], None] | None = None,
     ) -> None:
         if self.connection is None:
             raise OnlineMrConnectionError("connection is closed")
@@ -165,7 +186,7 @@ class NetmikoShellConnection(OnlineMrConnection):
         raw_path.parent.mkdir(parents=True, exist_ok=True)
         write_queue: Queue[
             tuple[str, Callable[[int, int], None] | None] | None
-        ] = Queue(maxsize=20000)
+        ] = Queue(maxsize=64 if raw_fragment_callback is not None else 20000)
         writer_error: list[Exception] = []
 
         def write_loop() -> None:
@@ -198,19 +219,27 @@ class NetmikoShellConnection(OnlineMrConnection):
             try:
                 write_queue.put_nowait((text, on_persisted))
             except Exception:
-                # File archival must not block or terminate the SSH read path.
+                if raw_fragment_callback is not None:
+                    raise MrV2CaptureBlocked("MR V2 repeat legacy analysis queue saturated")
+                # Leave the legacy unguarded archival policy unchanged.
                 pass
 
-        enqueue(f"{datetime.now():%Y-%m-%d %H:%M:%S} [collector=repeat] START commands:\n")
-        for command in commands:
-            enqueue(f"{command}\n")
-            writer(f"{command}\n")
-            time.sleep(0.05)
-        idle_started = time.monotonic()
         try:
+            enqueue(f"{datetime.now():%Y-%m-%d %H:%M:%S} [collector=repeat] START commands:\n")
+            for command in commands:
+                if raw_fragment_callback is not None and stop_event.is_set():
+                    break
+                enqueue(f"{command}\n")
+                writer(f"{command}\n")
+                time.sleep(0.05)
+            idle_started = time.monotonic()
             while not stop_event.is_set():
                 chunk = reader()
+                if raw_fragment_callback is not None and type(chunk) is not str:
+                    raise MrV2CaptureBlocked("MR V2 repeat adapter did not return decoded text")
                 if chunk:
+                    if raw_fragment_callback is not None:
+                        raw_fragment_callback(chunk)
                     idle_started = time.monotonic()
                     stamp_dt = datetime.now()
                     stamp = stamp_dt.isoformat(sep=" ", timespec="milliseconds")
@@ -241,14 +270,17 @@ class NetmikoShellConnection(OnlineMrConnection):
             try:
                 writer("\x03")
                 enqueue(f"{datetime.now():%Y-%m-%d %H:%M:%S} [collector=repeat] STOP Ctrl+C sent\n")
-            except Exception:
-                pass
+            except Exception as exc:
+                if raw_fragment_callback is not None:
+                    raise MrV2CaptureBlocked("MR V2 repeat stop write unavailable") from exc
         finally:
             try:
                 write_queue.put(None, timeout=1)
             except Exception:
                 pass
             writer_thread.join(timeout=3)
+        if raw_fragment_callback is not None and (writer_error or writer_thread.is_alive()):
+            raise MrV2CaptureBlocked("MR V2 repeat legacy analysis did not drain")
 
     def run_terminal_monitor_stream(
         self,
@@ -326,28 +358,6 @@ class NetmikoShellConnection(OnlineMrConnection):
             self._tunnel_session = None
 
 
-@dataclass
-class OnlineMrScheduler:
-    intervals: dict[str, int]
-    next_due: dict[str, float] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        if not self.next_due:
-            now = time.monotonic()
-            self.next_due = {task: now for task in self.intervals}
-
-    def due_tasks(self, now: float) -> list[str]:
-        return [task for task in self.intervals if now >= self.next_due.get(task, 0.0)]
-
-    def mark_ran(self, task: str, now: float) -> None:
-        previous = self.next_due.get(task, now)
-        interval = float(self.intervals[task])
-        next_due = previous + interval
-        if next_due <= now:
-            next_due = now + interval
-        self.next_due[task] = next_due
-
-
 class OnlineMrCollector:
     def __init__(
         self,
@@ -358,6 +368,9 @@ class OnlineMrCollector:
         clock: Callable[[], float] | None = None,
         sleeper: Callable[[float], None] | None = None,
         session_created_callback: Callable[[OnlineMrSessionMeta], None] | None = None,
+        v2_switch_history: MrSwitchHistoryCapture | None = None,
+        v2_mesh_stream: MrMeshStreamCapture | None = None,
+        v2_channel_busy_stream: MrChannelBusyStreamCapture | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -366,6 +379,21 @@ class OnlineMrCollector:
         self.clock = clock or time.monotonic
         self.sleeper = sleeper or time.sleep
         self.session_created_callback = session_created_callback
+        if v2_switch_history is not None and type(v2_switch_history) is not MrSwitchHistoryCapture:
+            raise ValueError("expected a TEST-scoped switch-history binding")
+        self.v2_switch_history = v2_switch_history
+        if v2_mesh_stream is not None and type(v2_mesh_stream) is not MrMeshStreamCapture:
+            raise ValueError("expected a TEST-scoped vehicle MESH binding")
+        if v2_channel_busy_stream is not None and type(v2_channel_busy_stream) is not MrChannelBusyStreamCapture:
+            raise ValueError("expected a TEST-scoped Channel Busy binding")
+        if v2_mesh_stream is not None and v2_channel_busy_stream is not None:
+            raise ValueError("run the two native MR repeat lanes independently")
+        self._repeat_v2 = v2_mesh_stream or v2_channel_busy_stream
+        self._repeat_v2_failed = Event()
+        self._repeat_v2_drained = Event()
+        self._repeat_v2_forced = Event()
+        self._repeat_v2_terminal_lock = Lock()
+        self._repeat_v2_thread: Thread | None = None
         self.session: OnlineMrSession | None = None
         self.connection: OnlineMrConnection | None = None
         self.stats = OnlineMrStats()
@@ -374,7 +402,7 @@ class OnlineMrCollector:
             for task, interval in config.intervals.as_dict().items()
             if task in config.tasks.enabled_tasks()
         }
-        self.scheduler = MRClientScheduler.from_intervals(enabled_intervals, clock=self.clock)
+        self.scheduler = OnlineMrIntervalScheduler.from_intervals(enabled_intervals, clock=self.clock)
         self.cancelled = False
         self.status = "CREATED"
         self.started_monotonic = self.clock()
@@ -393,6 +421,15 @@ class OnlineMrCollector:
         self._mesh_stream_buffer_bytes: dict[str, int] = {}
 
     def start(self) -> OnlineMrSessionMeta:
+        if self._repeat_v2 is not None:
+            if (not self._uses_default_connection_factory or self._repeat_v2.task not in self.config.tasks.enabled_tasks()
+                    or self.config.collect_config_on_start):
+                raise MrV2CaptureBlocked("MR V2 repeat requires the actual streaming worker without config capture")
+            self._repeat_v2.begin(self.config.site, self.config.device_id, self.store.paths.data_root)
+        if self.v2_switch_history is not None:
+            if TASK_SWITCH_HISTORY not in self.config.tasks.enabled_tasks() or self.config.collect_config_on_start:
+                raise MrV2CaptureBlocked("enable switch history without config capture for this V2 TEST slice")
+            self.v2_switch_history.begin(self.config.site, self.config.device_id, self.store.paths.data_root)
         self.session = self.store.create_session(
             self.config,
             session_type="realtime",
@@ -522,6 +559,8 @@ class OnlineMrCollector:
         return ran
 
     def run_once(self, task_type: str) -> int:
+        if self._repeat_v2 is not None and task_type == self._repeat_v2.task:
+            raise MrV2CaptureBlocked("MR V2 must use the actual bounded repeat stream")
         session = self._session()
         if self.connection is None:
             self._ensure_task_connection(task_type)
@@ -529,9 +568,27 @@ class OnlineMrCollector:
         raw_parts: list[str] = []
         commands = self._task_commands(task_type)
         command_text = "\n".join(commands)
+        capture_complete = False
         try:
-            for command in commands:
-                raw_parts.append(self._send(command))
+            if task_type == TASK_SWITCH_HISTORY and self.v2_switch_history is not None:
+                outcome, original = self.v2_switch_history.acquire(
+                    getattr(self.connection, "target_role", TargetRole.UNKNOWN), self.config.command_timeout,
+                    self._stream_stop, getattr(self.connection, "receive_decoded_command", None),
+                )
+                if outcome.last_issue in (CollectionIssue.CANCELLED, CollectionIssue.DEADLINE):
+                    self._inc(task_type, False)
+                    self._update_meta()
+                    return -1
+                if outcome.last_issue is CollectionIssue.RECEIVE_FAILED:
+                    # Re-enter the existing reconnect policy, but do not echo device text/errors.
+                    raise OnlineMrConnectionError("MR V2 switch-history response unavailable")
+                if outcome.persisted != len(commands):
+                    raise MrV2CaptureBlocked("MR V2 switch-history durability unconfirmed")
+                capture_complete = True
+                raw_parts = [normalize_command_output(text) for text in original]
+            else:
+                for command in commands:
+                    raw_parts.append(self._send(command))
             raw_text = "\n".join(raw_parts)
             if task_type == TASK_SWITCH_HISTORY:
                 raw_file, start, end = session.replace_switch_history_latest(
@@ -549,8 +606,18 @@ class OnlineMrCollector:
             self._inc(task_type, True)
             self._update_meta()
             return sample_id
+        except MrV2CaptureBlocked:
+            # A sink/identity failure cannot be repaired by re-connecting to a device.
+            self._inc(task_type, False)
+            self._update_meta()
+            raise
         except Exception as exc:
             self._inc(task_type, False)
+            if capture_complete:
+                self.stats.parse_failed += 1
+                session.log("WARNING", "MR V2 switch-history legacy processing failed; prior raw receipts retained")
+                self._update_meta()
+                return -1
             self._record_command_failure(task_type, command_text, exc)
             self._update_meta()
             if self.config.auto_reconnect:
@@ -597,11 +664,31 @@ class OnlineMrCollector:
 
     def stop(self) -> None:
         self.close_resources()
-        if self.session:
-            self.session.finish(STATE_STOPPED, self.stats.as_dict())
-            if self.realtime_cache:
-                self.realtime_cache.close_session(self.session.meta.session_id)
-        self.status = STATE_STOPPED
+        unfinished = False
+        seal = None
+        repeat_capture = self._repeat_v2
+        if self._repeat_v2_thread is not None:
+            self._repeat_v2_thread.join(timeout=3)
+            unfinished = self._repeat_v2_thread.is_alive()
+        if (repeat_capture is not None and self._repeat_v2_drained.is_set()
+                and not unfinished and not self._repeat_v2_failed.is_set() and not self._repeat_v2_forced.is_set()):
+            try:
+                seal = repeat_capture.seal()
+            except MrV2CaptureBlocked:
+                self._repeat_v2_failed.set()
+                if self.session:
+                    self.session.log("WARNING", "MR V2 repeat seal unconfirmed; Raw receipts retained")
+        status = STATE_FAILED if unfinished or self._repeat_v2_failed.is_set() else STATE_STOPPED
+        with self._repeat_v2_terminal_lock:
+            if self._repeat_v2_forced.is_set():
+                return
+            if self.session:
+                self.session.finish(status, self.stats.as_dict())
+                if self.realtime_cache:
+                    self.realtime_cache.close_session(self.session.meta.session_id)
+            self.status = status
+            if seal is not None and repeat_capture is not None and status == STATE_STOPPED:
+                repeat_capture._confirm_product_stop(seal)
 
     def close_resources(self) -> None:
         """关闭采集线程和连接，但保留当前会话状态。"""
@@ -639,6 +726,9 @@ class OnlineMrCollector:
             self._set_status(STATE_STOPPING)
 
     def force_stop(self, reason: str = "force_stop") -> None:
+        if self._repeat_v2 is not None:
+            with self._repeat_v2_terminal_lock:
+                self._repeat_v2_forced.set()
         self.cancelled = True
         self._stream_stop.set()
         if self.session:
@@ -851,6 +941,8 @@ class OnlineMrCollector:
             if task_type in enabled:
                 self._start_repeat_thread(task_type)
         while not self.cancelled:
+            if self._repeat_v2_failed.is_set():
+                raise MrV2CaptureBlocked("MR V2 repeat stream stopped with unconfirmed output")
             if should_cancel is not None and should_cancel():
                 self.request_stop()
                 break
@@ -888,9 +980,11 @@ class OnlineMrCollector:
             TASK_INTERFACE_RATE: "interface_rate_raw.log",
             TASK_WIRELESS_STATUS: "wireless_status_raw.log",
         }[task_type]
+        repeat_capture = self._repeat_v2 if self._repeat_v2 is not None and self._repeat_v2.task == task_type else None
 
         def target() -> None:
             connection: OnlineMrConnection | None = None
+            repeat_drained = False
             try:
                 if self.cancelled or self._stream_stop.is_set():
                     return
@@ -900,6 +994,8 @@ class OnlineMrCollector:
                     return
                 self._stream_connections.append(connection)
                 if not self._prepare_stream_connection(connection, task_type):
+                    if repeat_capture is not None and not self._stream_stop.is_set():
+                        raise MrV2CaptureBlocked("MR V2 repeat stream preparation unavailable")
                     return
                 if self.cancelled or self._stream_stop.is_set():
                     return
@@ -909,6 +1005,27 @@ class OnlineMrCollector:
                 runner = getattr(connection, "run_repeat_stream", None)
                 if not callable(runner):
                     raise OnlineMrConnectionError("interactive repeat stream is unavailable")
+                if repeat_capture is not None:
+                    if type(connection) is not NetmikoShellConnection:
+                        raise MrV2CaptureBlocked("MR V2 repeat requires the confirmed Netmiko route")
+                    intervals = self.config.intervals.normalized()
+                    channel_busy = task_type == TASK_CHANNEL_BUSY
+                    before_fragment = repeat_capture.bind(
+                        connection.target_role, connection.target_protocol, commands,
+                        intervals.channel_busy if channel_busy else intervals.mesh_link,
+                        radio=self.config.radio.normalized().channel_busy_radio if channel_busy else None,
+                    )
+                    # No signature fallback: unacknowledged V2 input is never projected.
+                    runner(
+                        commands, raw_path, self._stream_stop, self.config.command_timeout,
+                        line_callback=lambda stamp, line: self._publish_stream_line(task_type, stamp, line, persist=False),
+                        persisted_line_callback=lambda stamp, line, start, end: self._persist_stream_line(
+                            task_type, stamp, line, f"raw/{raw_path.name}", start, end,
+                        ),
+                        raw_fragment_callback=before_fragment,
+                    )
+                    repeat_drained = True
+                    return
                 try:
                     runner(
                         commands,
@@ -952,11 +1069,31 @@ class OnlineMrCollector:
                             self.config.command_timeout,
                         )
             except Exception as exc:
-                if not self.cancelled and not self._stream_stop.is_set():
+                if repeat_capture is not None:
+                    self._repeat_v2_failed.set()
+                    self._stream_stop.set()
+                    self._inc(task_type, False)
+                    self._record_command_failure(
+                        task_type, "vehicle_mr_repeat", MrV2CaptureBlocked("MR V2 isolated repeat stream failed"),
+                    )
+                elif not self.cancelled and not self._stream_stop.is_set():
                     self._record_command_failure(task_type, "\n".join(commands), exc)
+            finally:
+                if repeat_capture is not None and connection is not None:
+                    try:
+                        connection.close()
+                    except Exception:
+                        if repeat_drained:
+                            self._repeat_v2_failed.set()
+                            self._stream_stop.set()
+                    else:
+                        if repeat_drained:
+                            self._repeat_v2_drained.set()
 
         thread = Thread(target=target, name=f"online-mr-{task_type}", daemon=True)
         self._stream_threads.append(thread)
+        if repeat_capture is not None:
+            self._repeat_v2_thread = thread
         thread.start()
         self._record_startup(f"{task_type}_collector_thread_started")
 

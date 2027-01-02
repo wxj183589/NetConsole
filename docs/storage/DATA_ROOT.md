@@ -1,5 +1,11 @@
 # 全局数据根
 
+V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。
+
+[正式四库契约](../architecture/netconsole-v2/V2-INTEGER-FOUNDATION.md)中，`static.sqlite3` 管理资源，`dynamic.sqlite3` 保存动态状态，`tasks.sqlite3` 记录任务，`history.sqlite3` 保存历史事实与索引。`raw/` 保存原始证据。核对 `src/netconsole/backend/v2_product_closed_site_copy.py` 的文件清单。
+
+## 既有存储组件参考（旧 HKLM 指针和迁移流程不适用于 V2）
+
 ## 安装器选择与机器级指针
 
 Windows 的 electron-builder NSIS 向导先选择程序安装位置，再显示“选择 NetConsole 数据存放位置”页面。该页面说明数据库、MR/MESH 原始日志、采集文件、报告和备份会持续增长，默认优先推荐非系统本地固定磁盘；C 盘和其他具有有效读写权限的本地路径始终合法。它检查目录可写、可重命名、SQLite 写锁、文件系统兼容性和可用空间，并推荐 100 GB 以上。

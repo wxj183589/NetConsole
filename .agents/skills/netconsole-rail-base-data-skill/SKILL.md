@@ -5,6 +5,8 @@ description: "NetConsole 轨道交通基础资料、线路、站点、区间、�
 
 # 目标
 
+新业务关系遵循 `src/netconsole/core/v2_integer_identity.py` 的正整数契约。旧 UUID 仅用于理解既有接口或历史证据，不得作为新主键或永久映射。
+
 维护轨交基础资料唯一编辑聚合、稳定身份和 revision 事务，确保查看、草稿、导入来源与 AC/MESH 等运行态严格分层。
 
 # 触发与反例
@@ -28,7 +30,7 @@ description: "NetConsole 轨道交通基础资料、线路、站点、区间、�
 
 # 开始前读取
 
-- `docs/RAIL_TRANSIT_BASE_DATA.md`、`docs/rail-transit/TRACKSIDE_AP_DOMAIN_MODEL.md`、`docs/AP_MANAGEMENT_VLAN_GROUPS.md`。
+- `docs/rail-transit/base-data/README.md`、`docs/rail-transit/TRACKSIDE_AP_DOMAIN_MODEL.md`、`docs/rail-transit/base-data/TRACKSIDE_AP_PLANNING.md`。
 - `src/netconsole/application/rail_transit/base_data_application_service.py`、`src/netconsole/services/rail_transit/base_data_query_service.py`。
 - `src/netconsole/services/rail_transit/base_data_import_service.py`、`src/netconsole/services/rail_transit/base_data_write_guard.py`。
 - `src/netconsole/repositories/rail_transit_base_data_repository.py`、`src/netconsole/backend/api/rail_transit_base_data_router.py`。
@@ -38,7 +40,7 @@ description: "NetConsole 轨道交通基础资料、线路、站点、区间、�
 
 - `/rail-transit/base-data` 是站点、设备绑定、区间、轨旁 AP、逐站规划、列车和 MR 的唯一编辑入口；不建立第二套基础资料数据库。
 - 页面按子页 scope 独立 `VIEW/EDITING/DIRTY/VALIDATING/SAVING/SAVE_FAILED/READ_ONLY`；只有显式解锁才读取编辑快照和创建草稿。
-- 关系使用稳定 `station_id/section_id/device_uuid`；站名、区间名、VLAN、设备名和 IP 只是属性或来源证据。
+- 关系使用稳定 站点、区间与设备的整数 ID；站名、区间名、VLAN、设备名和 IP 只是属性或来源证据。
 - 普通 GET 使用只读查询，不初始化 schema、不迁移、不写缓存、不触发 AP Identity rebuild 或设备采集。
 - 正式资料、导入来源和 AC/FIT-AP/MESH/Online MR 运行态必须分层；运行态只用于展示或候选提示。
 

@@ -37,9 +37,8 @@ from netconsole.repositories.ac_repository import AcRepository
 
 from netconsole.repositories.device_repository import DeviceRepository
 
-from netconsole.services.job_center.handlers.ac_jobs import ac_fit_ap_delete_many, fit_ap_metadata_import
+from netconsole.services.job_center.handlers.ac_jobs import ac_fit_ap_delete_many, fit_ap_metadata_import, fit_ap_metadata_save
 
-from netconsole.services.job_center.handlers.device_jobs import fit_ap_metadata_save
 
 from netconsole.services.job_center.job_context import JobContext
 

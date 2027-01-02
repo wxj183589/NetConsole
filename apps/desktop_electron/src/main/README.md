@@ -10,10 +10,12 @@ Main 不执行设备命令、数据库查询、Parser、报告或业务状态机
 
 ## 主要入口
 
-- `index.ts`：应用与窗口生命周期。
+- `entry.ts`：开发态通用入口，分派 V2 Product 和持久 Catalog。
+- `v2-product-entry.ts`：正式产品启动入口，连接 `persistent-catalog-entry.ts` 管理窗口与 Backend 生命周期。
+- 旧 Electron 入口留在冻结的 `nc-v1`。
 - `backend-manager.ts`：受管 Backend 启停和健康检查。
 - `ipc.ts`、`security.ts`：白名单 IPC 和发信方校验。
-- `config.ts`：开发/生产配置与加载期背景色镜像。
+- `config.ts`：窗口加载和主题切换共用的背景色。
 - `bootstrap.ts`：在 Electron userData 中原子保存数据根和当前局点，不保存凭据。
 - `renderer-theme-display-gate.ts`：持久化主题解析、超时和 Renderer 失败的有界显示门。
 - `main-window-startup.ts`：新进程主窗口的当前主显示器定位、最大化、显示和聚焦。

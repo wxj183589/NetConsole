@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { consoleSessionStatusLabel } from '../../i18n/runtime'
 import NcContextMenu from '../../components/NcContextMenu.vue'
+import SftpFileTable from './SftpFileTable.vue'
 import {
   Back,
   Close,
@@ -504,17 +505,9 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="sftp-toolbar"><el-input v-model="search" placeholder="文件名搜索" clearable /><select v-model="fileType" aria-label="文件类型"><option value="all">全部</option><option value="directory">目录</option><option value="file">文件</option></select><label><input v-model="showHidden" type="checkbox" />隐藏文件</label></div>
-      <el-table v-loading="loading" :data="filteredEntries" height="100%" class="sftp-files" empty-text="目录为空或无匹配项目" @dragover.prevent @drop.prevent="dropFiles" @row-dblclick="openEntry" @row-contextmenu="showFileMenu">
-        <el-table-column width="42">
-          <template #default="scope">
-            <input type="checkbox" :checked="selected.includes(scope.row.remote_path)" @change="toggleSelection(scope.row, ($event.target as HTMLInputElement).checked)" />
-          </template>
-        </el-table-column>
-        <el-table-column prop="name" label="名称" sortable min-width="160"><template #default="scope"><span :draggable="Boolean(dragId) && selected.includes(scope.row.remote_path)" @dragstart="startDrag">{{ scope.row.is_dir ? '📁' : '·' }} {{ scope.row.name }}</span></template></el-table-column>
-        <el-table-column prop="size" label="大小" sortable width="100"><template #default="scope">{{ scope.row.is_dir ? '—' : formatBytes(scope.row.size || 0) }}</template></el-table-column>
-        <el-table-column prop="permissions" label="权限" width="110" />
-        <el-table-column prop="modified_time" label="修改时间" sortable width="170" />
-      </el-table>
+      <SftpFileTable :entries="filteredEntries" :selected="selected" :loading="loading" :format-bytes="formatBytes"
+        :can-drag="Boolean(dragId)" :can-drop="true" @select="toggleSelection" @open="openEntry"
+        @context="showFileMenu" @drop="dropFiles" @drag="startDrag" />
 
       <small class="sftp-capability">{{ filteredEntries.length }} 项 · 权限修改 / 上传续传不可用</small>
     </template>

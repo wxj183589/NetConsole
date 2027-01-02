@@ -3,6 +3,10 @@ import NcFloatingWindow from '../../components/workspace/NcFloatingWindow.vue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Refresh } from '@element-plus/icons-vue'
 import { useGroundContext } from './useGroundUnattended'
+import { useNativeAcMeshObservation } from './nativeAcMeshObservation'
+import { wmeshReceivedUtc } from './nativeWmeshHistory'
+import NativeMeshBatchPanel from './NativeMeshBatchPanel.vue'
+import NativeMeshLatestObservation from './NativeMeshLatestObservation.vue'
 import { t } from '../../i18n/runtime'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import AcMeshRssiChart from '../../components/ground-unattended/AcMeshRssiChart.vue'
@@ -10,7 +14,8 @@ import { getAcMeshMrDetail, getAcMeshRawTail, getAcMeshSnapshot, listAcMeshPeerA
 import type { AcMeshAp, AcMeshLinkRecord, AcMeshLinkSummary, AcMeshMrDetail, AcMeshMrStatus, AcMeshRawTail, AcMeshSnapshot, AcMeshSnapshotDetail } from '../../types/acMeshLink'
 import type { VehicleMrController } from '../../types/vehicleMrOnline'
 const { acMeshQuery, acMeshTotals, loadAcMesh } = useGroundContext()
-const props = defineProps<{ summary: AcMeshLinkSummary | null; links: AcMeshLinkRecord[]; mrs: AcMeshMrStatus[]; snapshots: AcMeshSnapshot[]; rawTail: AcMeshRawTail | null; controllers: VehicleMrController[]; selectedControllerId: string; controllersLoading: boolean; controllersError: boolean; loading: boolean }>()
+const props = withDefaults(defineProps<{ nativeOnly?: boolean; nativeStartBlocked?: boolean; summary?: AcMeshLinkSummary | null; links?: AcMeshLinkRecord[]; mrs?: AcMeshMrStatus[]; snapshots?: AcMeshSnapshot[]; rawTail?: AcMeshRawTail | null; controllers?: VehicleMrController[]; selectedControllerId?: string; controllersLoading?: boolean; controllersError?: boolean; loading?: boolean }>(), { summary: null, links: () => [], mrs: () => [], snapshots: () => [], rawTail: null, controllers: () => [], selectedControllerId: "" })
+const native = useNativeAcMeshObservation(() => props.nativeOnly === true, () => props.nativeStartBlocked === true)
 const emit = defineEmits<{ (event: 'refresh'): void; (event: 'update:selectedControllerId', value: string): void }>()
 const view = ref('station'), expanded = ref<string[]>([]), detail = ref<AcMeshMrDetail | null>(null), drawer = ref(false), loadingDetail = ref(false), error = ref('')
 const aps = ref<AcMeshAp[]>([]), apTotal = ref(0), apPage = ref(1), selectedAp = ref<AcMeshAp | null>(null)
@@ -74,7 +79,77 @@ onBeforeUnmount(() => { generation++; request?.abort(); apRequest?.abort() })
 </script>
 
 <template>
-<section class="mesh-page">
+<section v-if="nativeOnly" class="mesh-page">
+  <div class="page-heading"><div><p class="eyebrow">AC / MESH-LINK</p><h2>{{ t('ground.acv.title', '车载 MR 连接监测') }}</h2></div>
+    <div class="controller-actions">
+      <template v-if="native.runtimeMode.value">
+        <el-input v-model="native.search.value" clearable placeholder="搜索无线控制器" :disabled="native.busy.value" @keyup.enter="native.loadControllers()" />
+        <el-button :disabled="native.catalogLoading.value || native.busy.value" @click="native.loadControllers()">查询 AC</el-button>
+        <el-button :disabled="native.cursor.value===null || native.catalogLoading.value || native.busy.value" @click="native.loadControllers(true)">下一页</el-button>
+        <el-select :model-value="native.controllerId.value" placeholder="选择无线控制器 AC" :disabled="native.busy.value" @update:model-value="native.selectController(String($event || ''))">
+          <el-option v-for="item in native.controllers.value" :key="String(item.device_id)" :label="item.name" :value="String(item.device_id)" />
+        </el-select>
+        <el-select v-model="native.addressId.value" placeholder="选择管理地址" :disabled="native.busy.value || native.catalogLoading.value">
+          <el-option v-for="item in native.addresses.value" :key="String(item.address_id)" :label="`${item.role} ${item.address}`" :value="String(item.address_id)" />
+        </el-select>
+      </template>
+      <span v-if="native.target.value">{{ native.target.value.name }} · {{ native.target.value.address }} ({{ native.target.value.role }})</span>
+      <el-button type="primary" :icon="Refresh" :loading="native.busy.value" :disabled="!native.canCollect.value" @click="native.collect">{{ t('ground.v2.refresh_mesh', '刷新 Mesh-Link') }}</el-button>
+      <el-button :disabled="!native.target.value || native.busy.value || native.historyLoading.value" @click="native.runtimeMode.value ? native.loadHistory() : native.loadObservations()">{{ native.runtimeMode.value ? '读取 History' : '读取已确认观测' }}</el-button>
+      <el-button v-if="native.currentTask.value?.individualCancelAvailable" data-testid="ac-mesh-stop" :disabled="native.stopping.value || (native.busy.value && !native.collecting.value)" :loading="native.stopping.value" @click="native.stopCurrentTask">停止当前任务</el-button>
+      <el-button v-if="native.recoveryAvailable.value" data-testid="ac-mesh-recover" type="warning" :disabled="native.busy.value" @click="native.recoverCurrent">确认恢复/排空</el-button>
+    </div>
+  </div>
+  <NativeMeshBatchPanel operation="ac-mesh-link" kind="ac" :devices="native.controllers.value" :runtime-mode="native.runtimeMode.value" :disabled="native.busy.value || nativeStartBlocked" @finished="native.refreshAfterBatch" />
+  <NativeMeshLatestObservation v-if="native.runtimeMode.value" operation="AC_MESH_LINK" :target="native.target.value"
+      :refresh-key="native.currentTask.value?[native.currentTask.value.taskId,native.currentTask.value.state,native.currentTask.value.rawReceiptSha256].join('/'):''" />
+  <el-alert v-if="native.catalogError.value" :title="native.catalogError.value" type="error" :closable="false" />
+  <el-alert v-if="!native.target.value && !native.loading.value" :title="native.runtimeMode.value ? '请选择 AC 与独立管理地址' : '当前局点没有独立批准的 AC Mesh-Link 目标'" type="info" :closable="false" />
+  <el-alert v-if="native.error.value" :title="native.error.value" type="error" :closable="false" />
+  <el-alert v-if="native.taskError.value" :title="native.taskError.value" type="error" :closable="false" />
+  <el-alert v-if="native.rawError.value" :title="native.rawError.value" type="error" :closable="false" />
+  <el-alert v-if="native.feedback.value" :title="native.feedback.value" type="info" :closable="false" />
+  <div v-if="native.evidence.value" class="data-bar" data-testid="native-ac-mesh-evidence">Task {{ native.evidence.value.task_id || '—' }} · Session {{ native.evidence.value.session_id || '—' }} · Facts {{ native.evidence.value.fact_count ?? '—' }} · Raw receipt SHA-256 {{ native.evidence.value.raw_receipt_sha256 || '—' }}</div>
+  <div class="data-bar">
+    <span v-if="native.retainedObservation.value" data-testid="ac-mesh-retained-observation">
+      最近有效观测 {{ wmeshReceivedUtc(native.retainedObservation.value.received_ns) }} · {{ native.observations.value?.length }} 条
+    </span>
+    <span v-else>{{ native.runtimeMode.value ? '本次采集观测' : 'Current / Facts' }} · {{ native.observations.value?.length ?? '—' }} 条</span>
+    <span v-if="native.currentTask.value" data-testid="ac-mesh-current-task-evidence">Task {{ native.currentTask.value.taskId }} · Session {{ native.currentTask.value.sessionId }} · {{ native.currentTask.value.state }} · Facts {{ native.currentTask.value.factCount ?? '—' }} · Raw receipt SHA-256 {{ native.currentTask.value.rawReceiptSha256 ?? '—' }}</span>
+  </div>
+  <el-empty v-if="!native.observations.value?.length" description="暂无已确认 AC 观测" />
+  <NcDataTable v-else table-id="ground-ac-v2-observations" route-key="ground-ac" :data="native.observations.value.map(row => ({ ...row, received_time: wmeshReceivedUtc(row.received_ns) }))"
+    :columns="[{key:'local_ap_name',label:'区间 AP',minWidth:160},{key:'peer_name',label:'MR / 对端',minWidth:150},{key:'peer_mac',label:'对端 MAC',minWidth:150},{key:'local_mac',label:'本端 MAC',minWidth:150},{key:'reported_state',label:'报告链路状态',minWidth:120},{key:'rssi',label:'RSSI',width:80},{key:'rx_packets',label:'Rx',width:80},{key:'tx_packets',label:'Tx',width:80},{key:'device_clock',label:'设备原始时间',minWidth:120},{key:'received_time',label:'接收时间',minWidth:200}]" compact />
+  <section v-if="native.runtimeMode.value && native.target.value" class="history-panel">
+    <div class="history-title">AC Mesh-Link 历史命令观察</div>
+    <div class="controller-actions">
+      <label>时间范围 <select v-model="native.historyPreset.value" aria-label="AC 历史时间范围">
+        <option value="1h">最近 1 小时</option><option value="6h">最近 6 小时</option><option value="24h">最近 24 小时</option><option value="custom">自定义时间范围</option>
+      </select></label>
+      <template v-if="native.historyPreset.value==='custom'">
+        <label>开始 <input type="datetime-local" v-model="native.historyStart.value" aria-label="AC 历史开始" /></label>
+        <label>结束（不含） <input type="datetime-local" v-model="native.historyEnd.value" aria-label="AC 历史结束" /></label>
+      </template>
+      <el-button :disabled="native.historyLoading.value" data-testid="ac-history-query" @click="native.loadHistory">查询历史</el-button>
+      <el-button data-testid="ac-mesh-history-prev" :disabled="native.historyLoading.value || native.historyPage.value===0" @click="native.previousHistoryPage">上一页</el-button>
+      <span>第 {{native.historyPage.value+1}} 页 · 每页最多8次命令观察</span>
+      <el-button data-testid="ac-mesh-history-next" :disabled="native.historyLoading.value || !native.historyNext.value" @click="native.nextHistoryPage">下一页</el-button>
+    </div>
+    <p v-if="native.historyRangeLabel.value">接收时间 {{native.historyRangeLabel.value}}；仅已核证结构化观察，未解析原文与失败任务不计入观察页。</p>
+    <el-alert v-if="native.historyError.value" :title="native.historyError.value" type="error" :closable="false"/>
+    <el-empty v-if="native.historyRangeLabel.value && !native.historyLoading.value && !native.historyError.value && !native.historyFacts.value.length" description="本页暂无 AC 已核证命令观察" />
+    <div v-if="native.historyItems.value.length" class="history-title">当前时间范围 Tasks / Raw 索引（最多100条，独立于观察页）</div>
+    <article v-for="item in native.historyItems.value" :key="item.task_id" class="history-item">
+      <div>Task {{ item.task_id }} · {{ item.outcome }} · Facts {{ item.fact_count ?? '—' }} · {{ item.observed_at_ns }}</div>
+      <div class="history-meta">Raw 收据 {{ item.raw_receipt_sha256 ?? '未登记' }}</div>
+      <el-button v-if="item.raw_receipt_sha256" data-testid="ac-mesh-history-raw" size="small" :loading="native.loadingRawTaskId.value === item.task_id" @click="native.loadRaw(item)">读取已验证 Raw</el-button>
+      <pre v-if="native.rawEvidence.value?.taskId === item.task_id" class="raw-evidence">{{ native.rawEvidence.value.text }}</pre>
+    </article>
+    <NcDataTable v-if="native.historyFacts.value.length" table-id="ground-ac-history-facts" route-key="ground-ac" :data="native.historyFacts.value.map(row => ({ ...row, received_time: wmeshReceivedUtc(row.received_ns) }))"
+      :columns="[{key:'local_ap_name',label:'区间 AP',minWidth:160},{key:'peer_name',label:'MR / 对端',minWidth:150},{key:'reported_state',label:'报告链路状态',minWidth:120},{key:'rssi',label:'RSSI',width:80},{key:'rx_packets',label:'Rx',width:80},{key:'tx_packets',label:'Tx',width:80},{key:'received_time',label:'接收时间',minWidth:200}]" compact />
+  </section>
+</section>
+<section v-else class="mesh-page">
   <div class="page-heading"><div><p class="eyebrow">AC / MESH-LINK</p><h2>{{ t('ground.acv.title', '车载 MR 连接监测') }}</h2></div><div class="controller-actions"><el-select :model-value="selectedControllerId" :placeholder="t('ground.v2.select_ac', '选择无线控制器 AC')" @update:model-value="emit('update:selectedControllerId', String($event || ''))"><el-option v-for="item in controllers" :key="item.controller_id" :label="`${item.name} (${item.primary_address})`" :value="item.controller_id" :disabled="!item.connection_ready" /></el-select><el-button type="primary" :icon="Refresh" :loading="loading" :disabled="!controllers.some(item => item.controller_id === selectedControllerId && item.connection_ready)" @click="emit('refresh')">{{ t('ground.v2.refresh_mesh', '刷新 Mesh-Link') }}</el-button></div></div>
   <el-alert v-if="controllersError" :title="t('ground.v2.ac_load_failed', '无线控制器 AC 加载失败，无法刷新 Mesh-Link')" type="error" :closable="false" />
   <el-alert v-else-if="!controllersLoading && !controllers.length" :title="t('ground.v2.no_ac', '未配置无线控制器 AC，无法刷新 Mesh-Link')" type="warning" :closable="false" />
@@ -103,7 +178,7 @@ onBeforeUnmount(() => { generation++; request?.abort(); apRequest?.abort() })
 </section>
 </template>
 <style scoped>
-.mesh-page{display:flex;flex-direction:column;gap:14px;min-width:0}.page-heading,.controller-actions,.data-bar,.mesh-filters{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.page-heading{justify-content:space-between}.page-heading h2{margin:3px 0}.eyebrow{margin:0;color:var(--el-color-primary);font-size:12px;font-weight:700}.controller-actions .el-select{width:270px}.metric-grid{display:grid;grid-template-columns:repeat(6,minmax(110px,1fr));gap:12px}.metric-grid article{border:1px solid var(--el-border-color-lighter);border-radius:8px;padding:14px;background:var(--el-bg-color)}.metric-grid strong{display:block;font-size:25px;margin-top:8px}.metric-grid span,.muted,.data-bar{font-size:12px;color:var(--el-text-color-secondary)}.good{color:var(--el-color-success)}.data-bar{padding:10px;background:var(--el-fill-color-light);border-radius:6px}.mesh-filters .el-input{width:180px}.mesh-filters .el-input:first-child{width:300px}.mesh-filters .el-select{width:130px}.train-group{border:1px solid var(--el-border-color-lighter);border-radius:8px;overflow:hidden}.train-heading{width:100%;border:0;padding:10px 14px;text-align:left;background:var(--el-fill-color-light);color:var(--el-text-color-primary);font-weight:600;cursor:pointer}.train-heading span{margin-left:12px;color:var(--el-text-color-secondary)}.mr-row{display:grid;grid-template-columns:minmax(165px,1.1fr) 95px 150px minmax(230px,2fr) minmax(130px,1fr) 45px;gap:14px;align-items:center;padding:14px;cursor:pointer;background:var(--el-bg-color)}.mr-row+.mr-row{border-top:1px solid var(--el-border-color-lighter)}.mr-row:hover{background:var(--el-fill-color-light)}.mr-identity{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.mr-identity small{flex-basis:100%;padding-left:44px}.mr-row small,.ap-card small{display:block;font-size:12px;color:var(--el-text-color-secondary);margin-top:5px;overflow-wrap:anywhere}.peer-list{display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-width:0}.peer-list .el-tag{max-width:100%;height:auto;white-space:normal}.peer-count{font-size:12px;flex-basis:100%;color:var(--el-text-color-secondary)}.management{font-size:13px}.ap-card{display:flex;gap:20px;align-items:center;padding:16px;border:1px solid var(--el-border-color-lighter);border-radius:8px;cursor:pointer}.drawer-content{min-height:180px}.detail-identity{padding:14px;border-radius:8px;background:var(--el-fill-color-light)}.detail-identity strong{margin:0 10px}.detail-identity code{display:block;margin-top:10px;overflow-wrap:anywhere}.raw-tail{max-height:300px;overflow:auto;background:var(--el-fill-color-light);padding:12px;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere}:deep(.el-drawer__body){overflow:auto}:deep(.el-pagination){flex-wrap:wrap;margin-top:6px}@media(max-width:1200px){.metric-grid{grid-template-columns:repeat(3,1fr)}.mr-row{grid-template-columns:170px 90px 140px 1fr}.mr-row>div:nth-last-child(2){grid-column:1/4}.mr-row>.el-button{justify-self:end}}@media(max-width:650px){.metric-grid{grid-template-columns:repeat(2,1fr)}.mr-row{grid-template-columns:1fr 1fr}.mr-row>div:nth-last-child(2){grid-column:auto}.controller-actions .el-select,.mesh-filters .el-input:first-child{width:100%}.ap-card{flex-wrap:wrap}}
+.mesh-page{display:flex;flex-direction:column;gap:14px;min-width:0}.page-heading,.controller-actions,.data-bar,.mesh-filters{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.page-heading{justify-content:space-between}.page-heading h2{margin:3px 0}.eyebrow{margin:0;color:var(--el-color-primary);font-size:12px;font-weight:700}.controller-actions .el-select{width:270px}.metric-grid{display:grid;grid-template-columns:repeat(6,minmax(110px,1fr));gap:12px}.metric-grid article{border:1px solid var(--el-border-color-lighter);border-radius:8px;padding:14px;background:var(--el-bg-color)}.metric-grid strong{display:block;font-size:25px;margin-top:8px}.metric-grid span,.muted,.data-bar{font-size:12px;color:var(--el-text-color-secondary)}.good{color:var(--el-color-success)}.data-bar{padding:10px;background:var(--el-fill-color-light);border-radius:6px}.mesh-filters .el-input{width:180px}.mesh-filters .el-input:first-child{width:300px}.mesh-filters .el-select{width:130px}.train-group{border:1px solid var(--el-border-color-lighter);border-radius:8px;overflow:hidden}.train-heading{width:100%;border:0;padding:10px 14px;text-align:left;background:var(--el-fill-color-light);color:var(--el-text-color-primary);font-weight:600;cursor:pointer}.train-heading span{margin-left:12px;color:var(--el-text-color-secondary)}.mr-row{display:grid;grid-template-columns:minmax(165px,1.1fr) 95px 150px minmax(230px,2fr) minmax(130px,1fr) 45px;gap:14px;align-items:center;padding:14px;cursor:pointer;background:var(--el-bg-color)}.mr-row+.mr-row{border-top:1px solid var(--el-border-color-lighter)}.mr-row:hover{background:var(--el-fill-color-light)}.mr-identity{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.mr-identity small{flex-basis:100%;padding-left:44px}.mr-row small,.ap-card small{display:block;font-size:12px;color:var(--el-text-color-secondary);margin-top:5px;overflow-wrap:anywhere}.peer-list{display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-width:0}.peer-list .el-tag{max-width:100%;height:auto;white-space:normal}.peer-count{font-size:12px;flex-basis:100%;color:var(--el-text-color-secondary)}.management{font-size:13px}.ap-card{display:flex;gap:20px;align-items:center;padding:16px;border:1px solid var(--el-border-color-lighter);border-radius:8px;cursor:pointer}.drawer-content{min-height:180px}.detail-identity{padding:14px;border-radius:8px;background:var(--el-fill-color-light)}.detail-identity strong{margin:0 10px}.detail-identity code{display:block;margin-top:10px;overflow-wrap:anywhere}.raw-tail{max-height:300px;overflow:auto;background:var(--el-fill-color-light);padding:12px;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere}.history-panel{display:flex;flex-direction:column;gap:8px}.history-title{font-weight:700}.history-item{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px;border:1px solid var(--el-border-color-lighter);border-radius:6px}.history-meta{color:var(--el-text-color-secondary);font-size:12px}.raw-evidence{flex:1 1 100%;max-height:260px;overflow:auto;margin:4px 0 0;padding:10px;background:var(--el-fill-color-light);white-space:pre-wrap}:deep(.el-drawer__body){overflow:auto}:deep(.el-pagination){flex-wrap:wrap;margin-top:6px}@media(max-width:1200px){.metric-grid{grid-template-columns:repeat(3,1fr)}.mr-row{grid-template-columns:170px 90px 140px 1fr}.mr-row>div:nth-last-child(2){grid-column:1/4}.mr-row>.el-button{justify-self:end}}@media(max-width:650px){.metric-grid{grid-template-columns:repeat(2,1fr)}.mr-row{grid-template-columns:1fr 1fr}.mr-row>div:nth-last-child(2){grid-column:auto}.controller-actions .el-select,.mesh-filters .el-input:first-child{width:100%}.ap-card{flex-wrap:wrap}}
 </style>
 
 <style scoped>

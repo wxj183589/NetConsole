@@ -81,3 +81,33 @@ R2.3 位置语义：Event Time 不可信时使用 Receive Time 并标记时间�
 - [数据布局](../../../../docs/storage/DATA_LAYOUT.md)
 - [Online MR](../../../../docs/rail-transit/online-mr/README.md)
 - [项目架构](../../../../docs/ARCHITECTURE.md)
+
+### V2-C 执行模式（产品入口，隔离验证）
+既有标准工作区和无正文的 `POST /start` 沿用原主管调度；不默认启用 V2。
+从标题栏“执行模式”进入轻量任务控件，该控件不会挂载标准工作区或其高频图表。
+`GET /execution-modes` 返回后端绑定局点和各端口实际可用状态；非标准
+`POST /start` 发送 `{mode, expected_site_id}`。错站、未知模式、未接线和未隔离时
+拒绝执行，不自动回退。COLLECT_ONLY 只调用原始采集端口；OFFLINE_REPLAY 只调用离线端口。
+只有显式 TEST、测试数据根、禁止生产写入、启动即禁用旧采集的进程才可绑定非标准任务。
+能力表不是设备验收；不得将 `available=false` 的来源视为已迁移，也不表示整个产品已可使用该模式。
+
+模式任务控制与常驻 Supervisor 状态互相独立。后端只有安装了相应管理端口才公布
+`can_status` / `can_stop`；界面仅用启动回执返回的 `v2run_…` 查询。
+`GET /execution-runs/{run_id}?mode=…&expected_site_id=…` 查询同一任务，
+`POST /execution-runs/{run_id}/stop` 请求协作式停止，正文包含同一模式和局点。
+停止请求不等于已停止，直到后端回报终态；已终态任务不再触发控制。失效、错站、错模式
+不会改用旧 `/stop`，也不会从旧界面的运行提示推断 V2 状态。尚无实测计数时返回空值，
+面板不显示推算值。这里不是全局任务历史，重新打开面板不会自动找回上一次会话的任务。
+
+隔离资源快照的能力由 `GET /execution-modes` 的 `can_resources` 公布，默认不可用。
+`GET /execution-resources?expected_site_id=…` 只读取当前绑定测试局点，不接受目录或设备参数，
+同一时间只允许一个采样。界面进入时读取一次，其后手动刷新，切站时丢弃在途结果。
+CPU 为宿主利用率、RSS 为当前后端进程驻留内存；原始写入速率与延迟来自获确认的持久化观测，
+不等价于磁盘基准。采样缺项保留为空，实测为零才显示零。压力结果仅代表该次采样的调度判断。
+
+在显式隔离 TEST 的 resident Heartbeat COLLECT_ONLY 下，关闭调度器与停止探测分片共用调用方
+的等待预算。超过预算仍有活跃分片时报告 `HEARTBEAT_DRAIN_PENDING`，允许再次排空，
+不把在途响应标为丢失。收到完整停止但原始分段未获持久化确认时报告
+`HEARTBEAT_RAW_INCOMPLETE`；当前 owner 不再因退避过期、名单轮换或配置变化启动新分片，
+也不把停用显示为干净完成。此前逐条确认的原始字节保留；未封段不等于可恢复或可交付。
+该保护不改变传统和 STANDARD 模式。

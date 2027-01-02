@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING, BinaryIO, Sequence
 
 from netconsole.core import app_logger
 from netconsole.core.backend_instance_lock import BackendInstanceInUseError, BackendInstanceLock
+from netconsole.core.legacy_startup_environment import prepare_startup_environment
 from netconsole.core.paths import PathResolver
-from netconsole.core.runtime_environment import prepare_startup_environment
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.storage_manifest import prepare_storage_manifest
 

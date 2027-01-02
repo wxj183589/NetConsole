@@ -5,6 +5,8 @@ description: "AP Identity、CanonicalApIdentity、AP/Radio/BSSID/Peer MAC 归一
 
 # 目标
 
+新业务关系遵循 `src/netconsole/core/v2_integer_identity.py` 的正整数契约。旧 UUID 仅用于理解既有接口或历史证据，不得作为新主键或永久映射。
+
 维护 AP Identity canonical 模型、局点统一索引、批量 Query、消费者投影、解析证据、shadow 和脱敏诊断；保护已接管生产消费者，也不把尚未收口的路径误写成全面接管。
 
 # 触发与反例
@@ -37,7 +39,7 @@ description: "AP Identity、CanonicalApIdentity、AP/Radio/BSSID/Peer MAC 归一
 
 # 工作流程与边界
 
-1. 区分 AP UUID、AC 原生 AP ID、AP MAC、Radio MAC、BSSID/BBSSID、Peer MAC/Peer Radio、名称和位置证据。
+1. 区分 AP 实体标识、AC 原生 AP ID、AP MAC、Radio MAC、BSSID/BBSSID、Peer MAC/Peer Radio、名称和位置证据。
 2. Resolver 明确返回 matched、unresolved 或 ambiguous；多候选不得静默选第一条，fallback 不伪装精确匹配。
 3. 名称相同不等于高置信匹配；MAC-like 名称单独处理，缺失 AC/site 作用域时保守降级。
 4. 已接管消费者必须固定同批 `revision/index_status`，保留 matched/unresolved/ambiguous/invalid；GET 或显示刷新不得重建索引，identity-only remap 不改 raw 事实。

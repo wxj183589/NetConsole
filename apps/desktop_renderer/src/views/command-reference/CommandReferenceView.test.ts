@@ -16,8 +16,12 @@ const mocks = vi.hoisted(() => ({
   start: vi.fn(),
   get: vi.fn(),
   cancel: vi.fn(),
+  listTemplates: vi.fn(),
+  saveTemplate: vi.fn(),
+  deleteTemplate: vi.fn(),
   download: vi.fn(),
   openTaskWindow: vi.fn(),
+  clipboard:vi.fn(),
   routerPush: vi.fn(),
   hostType: 'electron' as 'browser' | 'electron',
   routeQuery: {} as Record<string, string>,
@@ -30,10 +34,13 @@ vi.mock('../../api/commandReference', async (importOriginal) => ({
   startCommandReferenceExport: mocks.start,
   getCommandReferenceExport: mocks.get,
   cancelCommandReferenceExport: mocks.cancel,
+  listUserCommandTemplates: mocks.listTemplates,
+  saveUserCommandTemplate: mocks.saveTemplate,
+  deleteUserCommandTemplate: mocks.deleteTemplate,
 }))
 vi.mock('../../platform/runtime', () => ({
   downloadBackendResource: mocks.download,
-  getPlatformAdapter: () => ({ hostType: 'browser', openTaskWindow: mocks.openTaskWindow }),
+  getPlatformAdapter: () => ({ hostType: 'browser', openTaskWindow: mocks.openTaskWindow, writeClipboardText:mocks.clipboard }),
   getRuntimeConfig: () => ({ hostType: mocks.hostType }),
 }))
 vi.mock('vue-router', () => ({
@@ -47,6 +54,7 @@ vi.mock('element-plus', async (importOriginal) => ({
 
 import CommandReferenceView from './CommandReferenceView.vue'
 import source from './CommandReferenceView.vue?raw'
+import { bundledCommandReferences } from './bundledCommandReference'
 
 enableAutoUnmount(afterEach)
 
@@ -153,6 +161,9 @@ beforeEach(() => {
   mocks.start.mockReset().mockResolvedValue(exportTask())
   mocks.get.mockReset().mockResolvedValue(exportTask())
   mocks.cancel.mockReset().mockResolvedValue({ id: taskId, status: 'STOPPING', message: '已请求停止任务' })
+  mocks.listTemplates.mockReset().mockResolvedValue([])
+  mocks.saveTemplate.mockReset().mockImplementation(async (template) => template)
+  mocks.deleteTemplate.mockReset().mockResolvedValue(undefined)
   mocks.download.mockReset().mockResolvedValue({ status: 'saved' })
   mocks.openTaskWindow.mockReset().mockResolvedValue({ success: true })
   mocks.routerPush.mockReset().mockResolvedValue(undefined)
@@ -401,6 +412,21 @@ describe('Command Reference mounted behavior', () => {
     })
   })
 
+  it('loads the user template collection and exposes manual CRUD actions', async () => {
+    mocks.listTemplates.mockResolvedValueOnce([{ id: 'user-1', module: '设备管理', device_scope: '交换机', vendor: 'H3C', protocol: 'SSH', category: '查询', command_template: 'display version', purpose: '查看版本', notes: '', risk_level: 'read_only', interactive_input: false, is_cli: true }])
+    const wrapper = await renderView()
+    await flushPromises()
+    expect(mocks.listTemplates).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('display version')
+    expect(wrapper.text()).toContain('编辑模板')
+    expect(wrapper.text()).toContain('删除模板')
+    await button(wrapper, '新增模板').trigger('click')
+    expect(wrapper.text()).toContain('模板标识')
+    expect(wrapper.text()).toContain('命令模板')
+    expect(wrapper.text()).toContain('仅供参考 · 不执行设备命令')
+    wrapper.unmount()
+  })
+
   it('renders translated empty and error states from mounted behavior', async () => {
     mocks.list.mockResolvedValueOnce({ ...structuredClone(page), items: [], summary: { ...page.summary, shown: 0 } })
     const empty = await renderView()
@@ -426,4 +452,39 @@ describe('Command Reference mounted behavior', () => {
     await flushPromises()
     expect(button(wrapper, 'Open task center').exists()).toBe(true)
   })
+})
+
+it('V2 bundled mode searches actual reference resource, retains risk metadata and explicitly copies without legacy APIs',async()=>{
+  mocks.clipboard.mockResolvedValue({success:true})
+  const wrapper=mount(CommandReferenceView,{props:{bundledOnly:true},global:{directives:{loading:()=>undefined},stubs:elementStubs}})
+  await flushPromises()
+  expect(mocks.list).not.toHaveBeenCalled()
+  expect(mocks.listTemplates).not.toHaveBeenCalled()
+  expect(mocks.get).not.toHaveBeenCalled()
+  expect(wrapper.text()).toContain('随软件内置的静态命令说明')
+  expect(wrapper.text()).toContain('已归档 90')
+  expect(wrapper.findAll('button').some(btn=>btn.text()==='新增模板'||btn.text()==='导出 Markdown')).toBe(false)
+  const input=wrapper.get('input[placeholder="搜索命令、用途、模块、源码位置"]')
+  await input.setValue('display version')
+  await button(wrapper,'搜索').trigger('click');await flushPromises()
+  expect(wrapper.text()).toContain('display version')
+  expect(wrapper.text()).toContain('只读')
+  expect(mocks.clipboard).not.toHaveBeenCalled()
+  await button(wrapper,'复制命令模板').trigger('click');await flushPromises()
+  expect(mocks.clipboard).toHaveBeenCalledExactlyOnceWith('display version')
+  expect(mocks.start).not.toHaveBeenCalled()
+  expect(mocks.list).not.toHaveBeenCalled()
+  await input.setValue('nonsense-unique-impossible')
+  await button(wrapper,'搜索').trigger('click');await flushPromises()
+  expect(wrapper.text()).toContain('当前筛选没有命令说明')
+  expect(button(wrapper,'复制命令模板').attributes('disabled')).toBeDefined()
+  wrapper.unmount()
+})
+
+it('retains actual built-in risk classification and never conflates documentation with authorization',()=>{
+  const page=bundledCommandReferences({risk_levels:['config_write']})
+  expect(page.summary.total).toBe(90)
+  expect(page.items).toHaveLength(8)
+  expect(page.items.every(item=>item.read_only===false&&item.modifies_device_config)).toBe(true)
+  expect(bundledCommandReferences({query:'display version',risk_levels:['read_only']}).items.map(item=>item.command_template)).toEqual(['display version'])
 })

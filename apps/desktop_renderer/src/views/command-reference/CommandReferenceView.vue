@@ -10,14 +10,18 @@ import {
   getCommandReferenceExport,
   listCommandReferences,
   startCommandReferenceExport,
+  listUserCommandTemplates,
+  saveUserCommandTemplate,
+  deleteUserCommandTemplate,
 } from '../../api/commandReference'
 import { downloadBackendResource, getPlatformAdapter, getRuntimeConfig } from '../../platform/runtime'
 import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import NcMultiValueFilter from '../../components/table/NcMultiValueFilter.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
-import type { CommandReference, CommandReferenceExportTask, CommandReferencePage } from '../../types/commandReference'
+import type { CommandReference, CommandReferenceExportTask, CommandReferencePage, CommandReferenceTemplate } from '../../types/commandReference'
 import { createCommandReferenceTranslator } from './commandReferenceI18n'
+import { bundledCommandReferences } from './bundledCommandReference'
 
 type TaskWindowStatus = 'PENDING' | 'STARTING' | 'RUNNING' | 'STOPPING' | 'COMPLETED' | 'FAILED' | 'CANCELLED'
 const searchDelayMs = 250
@@ -26,7 +30,7 @@ const exportTaskStorageKey = 'netconsole.command-reference.current-export-task-i
 const exportTaskIdPattern = /^command-reference-export-[0-9a-f]{32}$/
 const terminalStates = new Set(['COMPLETED', 'FAILED', 'CANCELLED'])
 const taskWindowStatuses = new Set<TaskWindowStatus>(['PENDING', 'STARTING', 'RUNNING', 'STOPPING', 'COMPLETED', 'FAILED', 'CANCELLED'])
-defineProps<{ embedded?: boolean }>()
+const props=defineProps<{ embedded?: boolean; bundledOnly?: boolean }>()
 
 const t = createCommandReferenceTranslator()
 const route = useRoute()
@@ -40,6 +44,11 @@ const loading = ref(false)
 const exporting = ref(false)
 const error = ref('')
 const taskRefreshError = ref('')
+const userTemplates = ref<CommandReferenceTemplate[]>([])
+const templateDialogOpen = ref(false)
+const templateSaving = ref(false)
+const editingTemplateId = ref('')
+const templateForm = reactive<CommandReferenceTemplate>({ id: '', module: '', device_scope: '', vendor: '', protocol: 'SSH', category: '', command_template: '', purpose: '', notes: '', risk_level: 'unknown', interactive_input: false, is_cli: true })
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 let exportPollTimer: ReturnType<typeof setTimeout> | null = null
 let exportPollGeneration = 0
@@ -77,7 +86,7 @@ async function loadReferences(): Promise<void> {
   loading.value = true
   error.value = ''
   try {
-    const result = await listCommandReferences({ ...filters })
+    const result = props.bundledOnly ? bundledCommandReferences({...filters}) : await listCommandReferences({ ...filters })
     if (generation !== requestGeneration) return
     page.value = result
     selected.value = result.items.find((item) => item.id === selected.value?.id) || result.items[0] || null
@@ -108,10 +117,53 @@ async function copyCommand(): Promise<void> {
     return
   }
   try {
-    await navigator.clipboard.writeText(selected.value.command_template)
+    if(props.bundledOnly){
+      if(!page.value?.items.some(item=>item===selected.value))return
+      const result=await getPlatformAdapter().writeClipboardText(selected.value.command_template)
+      if(!result.success)throw new Error('clipboard failed')
+    }else await navigator.clipboard.writeText(selected.value.command_template)
     ElMessage.success(t('copied'))
   } catch {
     ElMessage.error(t('copyFailed'))
+  }
+}
+
+async function refreshUserTemplates(): Promise<void> {
+  try {
+    userTemplates.value = await listUserCommandTemplates()
+  } catch (reason) {
+    ElMessage.error(reason instanceof Error ? reason.message : t('templateLoadFailed'))
+  }
+}
+
+function openTemplateEditor(template?: CommandReferenceTemplate): void {
+  editingTemplateId.value = template?.id || ''
+  Object.assign(templateForm, template || { id: `user-${crypto.randomUUID().replaceAll('-', '')}`, module: '', device_scope: '', vendor: '', protocol: 'SSH', category: '', command_template: '', purpose: '', notes: '', risk_level: 'unknown', interactive_input: false, is_cli: true })
+  templateDialogOpen.value = true
+}
+
+async function saveTemplate(): Promise<void> {
+  if (!templateForm.id.trim() || !templateForm.module.trim() || !templateForm.device_scope.trim() || !templateForm.vendor.trim() || !templateForm.protocol.trim() || !templateForm.category.trim() || !templateForm.command_template.trim() || templateSaving.value) return
+  templateSaving.value = true
+  try {
+    await saveUserCommandTemplate({ ...templateForm })
+    templateDialogOpen.value = false
+    await Promise.all([refreshUserTemplates(), loadReferences()])
+    ElMessage.success(t('templateSaved'))
+  } catch (reason) {
+    ElMessage.error(reason instanceof Error ? reason.message : t('templateSaveFailed'))
+  } finally {
+    templateSaving.value = false
+  }
+}
+
+async function removeTemplate(template: CommandReferenceTemplate): Promise<void> {
+  try {
+    await deleteUserCommandTemplate(template.id)
+    await Promise.all([refreshUserTemplates(), loadReferences()])
+    ElMessage.success(t('templateDeleted'))
+  } catch (reason) {
+    ElMessage.error(reason instanceof Error ? reason.message : t('templateDeleteFailed'))
   }
 }
 
@@ -292,7 +344,8 @@ function zteStatusText(value: string): string {
 }
 
 onMounted(async () => {
-  await loadReferences()
+  if(props.bundledOnly){await loadReferences();return}
+  await Promise.all([loadReferences(), refreshUserTemplates()])
   const taskId = typeof route.query.task_id === 'string' ? route.query.task_id : persistedExportTask()
   if (taskId) await recoverTask(taskId)
 })
@@ -309,7 +362,8 @@ onUnmounted(() => {
   <section class="command-reference" :data-state="state">
     <header class="heading">
       <div v-if="!embedded"><p class="eyebrow">{{ t('referenceOnly') }}</p><h1>{{ t('title') }}</h1><p>{{ t('subtitle') }}</p></div>
-      <div class="actions"><el-button @click="loadReferences">{{ t('refresh') }}</el-button><el-button :disabled="!selected" @click="copyCommand">{{ t('copy') }}</el-button><el-button type="primary" :loading="exporting" @click="startExport">{{ t('exportMarkdown') }}</el-button></div>
+      <p v-if="bundledOnly">随软件内置的静态命令说明，仅供查阅及复制，不执行命令。风险标记不构成执行授权，也不代表当前 V2 已接管对应功能。自定义模板与导出任务尚未接管。</p>
+      <div class="actions"><el-button @click="loadReferences">{{ t('refresh') }}</el-button><el-button v-if="!bundledOnly" @click="openTemplateEditor()">{{ t('addTemplate') }}</el-button><el-button :disabled="!selected" @click="copyCommand">{{ t('copy') }}</el-button><el-button v-if="!bundledOnly" type="primary" :loading="exporting" @click="startExport">{{ t('exportMarkdown') }}</el-button></div>
     </header>
 
     <el-card shadow="never" class="filter-card">
@@ -322,6 +376,35 @@ onUnmounted(() => {
     </el-card>
 
     <el-alert v-if="error" type="error" :title="error" show-icon :closable="false"><el-button @click="loadReferences">{{ t('retry') }}</el-button></el-alert>
+    <el-card v-if="!bundledOnly" shadow="never" class="user-template-card">
+      <template #header><div class="template-heading"><span>{{ t('userTemplates') }}</span><el-button text @click="refreshUserTemplates">{{ t('refresh') }}</el-button></div></template>
+      <el-empty v-if="!userTemplates.length" :description="t('empty')" :image-size="42" />
+      <div v-for="template in userTemplates" :key="template.id" class="user-template-row">
+        <code>{{ template.vendor }} / {{ template.device_scope }} · {{ template.command_template }}</code>
+        <span>{{ template.purpose || template.category }}</span>
+        <div><el-button text @click="openTemplateEditor(template)">{{ t('editTemplate') }}</el-button><el-button text type="danger" @click="removeTemplate(template)">{{ t('deleteTemplate') }}</el-button></div>
+      </div>
+    </el-card>
+
+    <el-dialog v-if="!bundledOnly" v-model="templateDialogOpen" :title="editingTemplateId ? t('editTemplate') : t('addTemplate')" width="min(680px, 92vw)" destroy-on-close>
+      <el-form label-position="top">
+        <div class="template-form-grid">
+          <el-form-item :label="t('templateId')"><el-input v-model="templateForm.id" :disabled="Boolean(editingTemplateId)" /></el-form-item>
+          <el-form-item :label="t('templateModule')"><el-input v-model="templateForm.module" /></el-form-item>
+          <el-form-item :label="t('templateDevice')"><el-input v-model="templateForm.device_scope" /></el-form-item>
+          <el-form-item :label="t('templateVendor')"><el-input v-model="templateForm.vendor" /></el-form-item>
+          <el-form-item :label="t('templateProtocol')"><el-input v-model="templateForm.protocol" /></el-form-item>
+          <el-form-item :label="t('templateCategory')"><el-input v-model="templateForm.category" /></el-form-item>
+        </div>
+        <el-form-item :label="t('templateCommand')"><el-input v-model="templateForm.command_template" type="textarea" :rows="3" /></el-form-item>
+        <el-form-item :label="t('templatePurpose')"><el-input v-model="templateForm.purpose" /></el-form-item>
+        <el-form-item :label="t('templateNotes')"><el-input v-model="templateForm.notes" /></el-form-item>
+        <el-form-item :label="t('riskLevel')"><el-select v-model="templateForm.risk_level"><el-option value="read_only" :label="riskText('read_only')" /><el-option value="config_write" :label="riskText('config_write')" /><el-option value="interactive" :label="riskText('interactive')" /><el-option value="unknown" :label="riskText('unknown')" /></el-select></el-form-item>
+        <el-alert type="info" :closable="false" :title="t('referenceOnly')" />
+      </el-form>
+      <template #footer><el-button @click="templateDialogOpen = false">{{ t('templateCancel') }}</el-button><el-button type="primary" :loading="templateSaving" @click="saveTemplate">{{ t('templateSave') }}</el-button></template>
+    </el-dialog>
+
     <div v-loading="loading" class="content">
       <el-empty v-if="!loading && !error && !page?.items.length" :description="t('empty')" />
       <template v-else-if="page?.items.length">
@@ -360,6 +443,35 @@ onUnmounted(() => {
       </template>
     </div>
 
+    <el-card v-if="!bundledOnly" shadow="never" class="user-template-card">
+      <template #header><div class="template-heading"><span>{{ t('userTemplates') }}</span><el-button text @click="refreshUserTemplates">{{ t('refresh') }}</el-button></div></template>
+      <el-empty v-if="!userTemplates.length" :description="t('empty')" :image-size="42" />
+      <div v-for="template in userTemplates" :key="template.id" class="user-template-row">
+        <code>{{ template.vendor }} / {{ template.device_scope }} · {{ template.command_template }}</code>
+        <span>{{ template.purpose || template.category }}</span>
+        <div><el-button text @click="openTemplateEditor(template)">{{ t('editTemplate') }}</el-button><el-button text type="danger" @click="removeTemplate(template)">{{ t('deleteTemplate') }}</el-button></div>
+      </div>
+    </el-card>
+
+    <el-dialog v-if="!bundledOnly" v-model="templateDialogOpen" :title="editingTemplateId ? t('editTemplate') : t('addTemplate')" width="min(680px, 92vw)" destroy-on-close>
+      <el-form label-position="top">
+        <div class="template-form-grid">
+          <el-form-item :label="t('templateId')"><el-input v-model="templateForm.id" :disabled="Boolean(editingTemplateId)" /></el-form-item>
+          <el-form-item :label="t('templateModule')"><el-input v-model="templateForm.module" /></el-form-item>
+          <el-form-item :label="t('templateDevice')"><el-input v-model="templateForm.device_scope" /></el-form-item>
+          <el-form-item :label="t('templateVendor')"><el-input v-model="templateForm.vendor" /></el-form-item>
+          <el-form-item :label="t('templateProtocol')"><el-input v-model="templateForm.protocol" /></el-form-item>
+          <el-form-item :label="t('templateCategory')"><el-input v-model="templateForm.category" /></el-form-item>
+        </div>
+        <el-form-item :label="t('templateCommand')"><el-input v-model="templateForm.command_template" type="textarea" :rows="3" /></el-form-item>
+        <el-form-item :label="t('templatePurpose')"><el-input v-model="templateForm.purpose" /></el-form-item>
+        <el-form-item :label="t('templateNotes')"><el-input v-model="templateForm.notes" /></el-form-item>
+        <el-form-item :label="t('riskLevel')"><el-select v-model="templateForm.risk_level"><el-option value="read_only" :label="riskText('read_only')" /><el-option value="config_write" :label="riskText('config_write')" /><el-option value="interactive" :label="riskText('interactive')" /><el-option value="unknown" :label="riskText('unknown')" /></el-select></el-form-item>
+        <el-alert type="info" :closable="false" :title="t('referenceOnly')" />
+      </el-form>
+      <template #footer><el-button @click="templateDialogOpen = false">{{ t('templateCancel') }}</el-button><el-button type="primary" :loading="templateSaving" @click="saveTemplate">{{ t('templateSave') }}</el-button></template>
+    </el-dialog>
+
     <el-alert v-if="taskRefreshError" type="warning" :closable="false" show-icon :title="taskRefreshError" />
     <el-alert v-if="task" type="success" :closable="false" show-icon :title="t('taskSubmitted')">
       <span class="task-summary">{{ t('task') }} {{ task.id }} · {{ t('status') }} {{ task.status }} · {{ t('artifact') }} {{ artifactName || t('none') }}</span>
@@ -381,6 +493,11 @@ onUnmounted(() => {
 .filters { flex-wrap: wrap; }
 .filters .el-input { width: 300px; }
 .filters .el-select { width: 150px; }
+.template-heading, .user-template-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.user-template-row { flex-wrap: wrap; padding: 8px 0; border-top: 1px solid var(--el-border-color-lighter); }
+.user-template-row code { overflow-wrap: anywhere; }
+.template-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 16px; }
+.template-form-grid :deep(.el-form-item) { min-width: 0; }
 .summary { margin-top: 12px; }
 .content { display: grid; min-width: 0; min-height: 0; flex: 1; grid-template-columns: minmax(0, 3fr) minmax(360px, 2fr); gap: 16px; overflow: hidden; }
 .content > .el-empty { grid-column: 1 / -1; }

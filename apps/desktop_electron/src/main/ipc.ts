@@ -143,6 +143,7 @@ export interface DesktopIpcDependencies {
   backend: BackendLike
   pathRegistry?: GrantedPathRegistry
   isTrustedSender: (event: IpcEventLike) => boolean
+  integerTest?: DesktopRuntimeConfig['integerTest']
   onRendererReady?: (report: RendererHostReport, window: unknown) => void
   onRendererWorkload?: (report: RendererWorkloadReport, window: unknown) => void
   getRendererRecoveryState?: (window: unknown) => RendererRecoveryState | null
@@ -283,7 +284,10 @@ export function registerDesktopIpc(
     DESKTOP_IPC.getRuntimeConfig,
     trusted((): DesktopRuntimeConfig => {
       const runtime = dependencies.backend.getRuntimeInfo()
-      return { apiBaseUrl: runtime.baseUrl, apiToken: runtime.apiToken }
+      return {
+        apiBaseUrl: runtime.baseUrl, apiToken: runtime.apiToken,
+        ...(dependencies.integerTest ? { integerTest: { ...dependencies.integerTest } } : {}),
+      }
     }),
   )
   dependencies.ipcMain.handle(
@@ -412,7 +416,9 @@ export function registerDesktopIpc(
     DESKTOP_IPC.restartBackend,
     trusted(async (value) => {
       try {
-        await dependencies.restartBackend?.(validateSiteStorageRestartRequest(value))
+        const request = validateSiteStorageRestartRequest(value)
+        if (!dependencies.restartBackend) return { success: false, error: '本地 Backend 重启服务尚未就绪。' }
+        await dependencies.restartBackend(request)
         return { success: true }
       } catch (cause) {
         return { success: false, error: backendRestartErrorMessage(cause) }

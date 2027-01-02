@@ -1,6 +1,6 @@
 import { createBrowserAdapter } from './browser-adapter'
 import { createElectronAdapter } from './electron-adapter'
-import type { ActiveRuntimeConfig, PlatformAdapter } from './types'
+import type { ActiveRuntimeConfig, PlatformAdapter, TextDownloadRequest, TextDownloadResult } from './types'
 import type {
   BackendStatus,
   BackendDownloadRequest,
@@ -178,6 +178,11 @@ export function downloadBackendResource(
 ): Promise<BackendDownloadResult> {
   assertElectronRuntimeReady()
   return adapter.downloadBackendResource(request)
+}
+
+export function downloadTextFile(request: TextDownloadRequest): Promise<TextDownloadResult> {
+  assertElectronRuntimeReady()
+  return adapter.downloadTextFile(request)
 }
 
 export function resetPlatformRuntimeForTests(apiBaseUrl = '', initialized = true): void {

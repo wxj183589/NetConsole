@@ -267,3 +267,99 @@ describe('Electron security policy', () => {
     expect(isTrustedRendererSender({ sender: webContents, senderFrame: mainFrame }, window, origins)).toBe(false)
   })
 })
+
+it('only admits bounded native device archive CSV/XLSX formats and exact site/launch/filter', () => {
+  const valid = { apiPath: '/api/v2/integer/catalog/device-archive/export',
+    suggestedName: '设备档案.csv', query: { site_id: '19', requested_launch_id: 'a'.repeat(32), org_id: '2', kind: 'switch' } }
+  expect(validateBackendDownloadRequest(valid)).toMatchObject(valid)
+  for (const extra of [{site_id:'0'}, {requested_launch_id:'bad'}, {unassigned:'true'}, {kind:'anything'},
+    {search:' '}, {org_id:'9223372036854775808'}, {password:'x'}, {path:'C:/other'}]) {
+    expect(() => validateBackendDownloadRequest({...valid, query:{...valid.query,...extra}})).toThrow()
+  }
+  expect(() => validateBackendDownloadRequest({...valid,suggestedName:'archive.json'})).toThrow()
+  const selected={...valid,query:{site_id:'19',requested_launch_id:'a'.repeat(32),mode:'selected',selected_ids:'9007199254740993,2'}}
+  expect(validateBackendDownloadRequest(selected)).toMatchObject(selected)
+  const workbook = {...valid, query:{...valid.query,format:'xlsx'}, suggestedName:'设备档案.xlsx'}
+  expect(validateBackendDownloadRequest(workbook)).toMatchObject(workbook)
+  expect(() => validateBackendDownloadRequest({...workbook,suggestedName:'设备档案.csv'})).toThrow()
+  for(const extra of [{selected_ids:''},{selected_ids:'01'},{selected_ids:'1,1'},{selected_ids:'1,9223372036854775808'},
+    {selected_ids:Array.from({length:101},(_,i)=>String(i+1)).join(',')},{mode:'all'},{org_id:'2'},{search:'x'},{unassigned:'false'},{kind:'switch'},{format:'ods'}])
+    expect(()=>validateBackendDownloadRequest({...selected,query:{...selected.query,...extra}})).toThrow()
+  expect(()=>validateBackendDownloadRequest({...valid,query:{...valid.query,selected_ids:'1'}})).toThrow()
+})
+
+it('accepts only bounded exact selected WMESH event range downloads',()=>{
+  const query={site_id:'19',requested_launch_id:'a'.repeat(32),device_id:'17',address_id:'14',role:'BACKUP',from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-22T00:00:00.000Z',event_type:'WMESH_ALL',format:'json',mac:'0200-0000-0001'}
+  const request={apiPath:'/api/v2/integer/history-index/wmesh-event-export',query,suggestedName:'events.json'}
+  expect(validateBackendDownloadRequest(request)).toMatchObject({query})
+  for(const invalid of [{...query,device_id:''},{...query,role:'ALL'},{...query,before_at:'2026-12-23T00:00:00.000Z'},{...query,mac:'0200'},{...query,event_type:'MR_LOG'},{...query,scope:'site'}])
+    expect(()=>validateBackendDownloadRequest({...request,query:invalid})).toThrow()
+  expect(()=>validateBackendDownloadRequest({...request,suggestedName:'events.csv'})).toThrow()
+})
+
+it('allows exact selected Syslog message export through 31 days without any widening or hidden filter',()=>{
+  const query={site_id:'19',requested_launch_id:'a'.repeat(32),device_id:'17',address_id:'14',role:'BACKUP',
+    from_at:'2026-12-01T00:00:00.000Z',before_at:'2027-01-01T00:00:00.000Z',event_type:'SYSLOG_ALL',format:'json'}
+  const request={apiPath:'/api/v2/integer/history-index/wmesh-event-export',query,suggestedName:'netconsole-v2-syslog-messages.json'}
+  expect(validateBackendDownloadRequest(request)).toMatchObject({query})
+  for(const invalid of [{...query,before_at:'2027-01-01T00:00:00.001Z'},{...query,device_id:''},{...query,address_id:'0'},
+    {...query,role:'ALL'},{...query,keyword:'x'},{...query,mac:'0200-0000-0001'},{...query,mac_field:'PEER'},
+    {...query,targets:'[["17","14"]]'}, {...query,event_type:'WMESH_ALL'}])
+    expect(()=>validateBackendDownloadRequest({...request,query:invalid})).toThrow()
+  expect(()=>validateBackendDownloadRequest({...request,suggestedName:'messages.csv'})).toThrow()
+})
+
+it('allows exact selected AP connection event export through 31 days on the enrolled address',()=>{
+  const query={site_id:'19',requested_launch_id:'a'.repeat(32),device_id:'17',address_id:'14',role:'BACKUP',
+    from_at:'2026-12-01T00:00:00.000Z',before_at:'2027-01-01T00:00:00.000Z',event_type:'APMGR_ALL',format:'json'}
+  const request={apiPath:'/api/v2/integer/history-index/wmesh-event-export',query,suggestedName:'netconsole-v2-ap-connection-events.json'}
+  expect(validateBackendDownloadRequest(request)).toMatchObject({query})
+  for(const invalid of [{...query,before_at:'2027-01-01T00:00:00.001Z'},{...query,device_id:''},{...query,address_id:'0'},
+    {...query,role:'ALL'},{...query,targets:'[["17","14"]]'},{...query,event_type:'WMESH_ALL'}])
+    expect(()=>validateBackendDownloadRequest({...request,query:invalid})).toThrow()
+  expect(()=>validateBackendDownloadRequest({...request,suggestedName:'events.csv'})).toThrow()
+})
+
+it('accepts exact local or peer Mesh-Link observation downloads, never mixed scope',()=>{
+  const query={site_id:'19',requested_launch_id:'a'.repeat(32),device_id:'17',address_id:'14',role:'BACKUP',from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-22T00:00:00.000Z',operation:'MR_MESH_LINK',origin:'MACHINE_RETURN',format:'json'}
+  const request={apiPath:'/api/v2/integer/history-index/mesh-observation-export',query,suggestedName:'mesh.json'}
+  expect(validateBackendDownloadRequest(request)).toMatchObject({query})
+  expect(validateBackendDownloadRequest({...request,query:{...query,operation:'AC_MESH_LINK',origin:'NATIVE_CAPTURE'}})).toMatchObject({apiPath:request.apiPath})
+  const archive = {...query,origin:'NATIVE_CAPTURE',include_raw_only:'true'}
+  for (const operation of ['MR_MESH_LINK','MR_MESH_SWITCH_HISTORY','MR_CHANNEL_BUSY']) {
+    const archiveQuery = {...archive,operation}
+    expect(validateBackendDownloadRequest({...request,query:archiveQuery})).toMatchObject({query:archiveQuery})
+  }
+  for(const invalid of [{...query,device_id:''},{...query,role:'ALL'},{...query,origin:'ALL'},{...query,operation:'SYSLOG'},{...query,scope:'site'},
+    {...query,operation:'MR_CHANNEL_BUSY',origin:'NATIVE_CAPTURE'}, {...archive,include_raw_only:'false'},
+    {...archive,operation:'AC_MESH_LINK'}, {...archive,origin:'MACHINE_RETURN'}])
+    expect(()=>validateBackendDownloadRequest({...request,query:invalid})).toThrow()
+})
+
+it('permits only exact unassociated Syslog source and saved state in the local JSON save route',()=>{
+  const query={site_id:'19',requested_launch_id:'a'.repeat(32),source_ip:'192.0.2.5',mapping_state:'AMBIGUOUS',
+    from_at:'2026-12-01T00:00:00.000Z',before_at:'2027-01-01T00:00:00.000Z',format:'json'}
+  const request={apiPath:'/api/v2/integer/history-index/syslog-unassociated-export',query,suggestedName:'netconsole-v2-syslog-unassociated.json'}
+  expect(validateBackendDownloadRequest(request)).toMatchObject({query})
+  for(const invalid of [{...query,mapping_state:'MAPPED'},{...query,source_ip:'*'},{...query,device_id:'17'},{...query,role:'PRIMARY'},
+    {...query,keyword:'x'},{...query,before_at:'2027-01-01T00:00:00.001Z'}])
+    expect(()=>validateBackendDownloadRequest({...request,query:invalid})).toThrow()
+  expect(()=>validateBackendDownloadRequest({...request,suggestedName:'unassociated.csv'})).toThrow()
+})
+
+it('permits source-bound local MESH analysis JSON and ZIP reports through the integrity-checked download route',()=>{
+  const request={apiPath:'/api/v2/integer/local-mesh-log/inspect/reports/'+'a'.repeat(32),
+    query:{site_id:'19',requested_launch_id:'b'.repeat(32)},suggestedName:'mesh-analysis.json',
+    expectedSizeBytes:128,expectedSha256:'c'.repeat(64)}
+  expect(validateBackendDownloadRequest(request)).toMatchObject(request)
+  expect(validateBackendDownloadRequest({...request,suggestedName:'mesh-analysis.zip'}).suggestedName).toBe('mesh-analysis.zip')
+  expect(()=>validateBackendDownloadRequest({...request,expectedSizeBytes:0})).toThrow()
+  expect(()=>validateBackendDownloadRequest({...request,expectedSizeBytes:100*1024*1024+1})).toThrow()
+  expect(() => validateBackendDownloadRequest({ ...request, expectedSizeBytes: undefined, expectedSha256: undefined }))
+    .toThrow('download integrity metadata must include size and SHA-256')
+  expect(() => validateBackendDownloadRequest({ ...request, expectedSizeBytes: undefined })).toThrow()
+  expect(() => validateBackendDownloadRequest({ ...request, expectedSha256: undefined })).toThrow()
+  expect(()=>validateBackendDownloadRequest({...request,suggestedName:'mesh-analysis.csv'})).toThrow()
+  expect(()=>validateBackendDownloadRequest({...request,query:{...request.query,site_id:'0'}})).toThrow()
+  expect(()=>validateBackendDownloadRequest({...request,query:{...request.query,extra:'x'}})).toThrow()
+})

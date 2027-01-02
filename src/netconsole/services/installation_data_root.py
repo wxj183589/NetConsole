@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -241,6 +242,31 @@ def _rollback_failed_installation_attempt(
         pass
 
 
+def _only_first_run_pointer_lock(runtime: Path) -> bool:
+    """A retained installer lock is not business data and must not be unlinked."""
+    locked = runtime / "locks"
+    pointer = locked / "site-pointer.lock"
+    try:
+        for path in (runtime, locked, pointer):
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                return False
+            if path == pointer:
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != 1:
+                    return False
+            elif not stat.S_ISDIR(info.st_mode):
+                return False
+        if (
+            {entry.name for entry in runtime.iterdir()} != {"locks"}
+            or {entry.name for entry in locked.iterdir()} != {"site-pointer.lock"}
+        ):
+            return False
+        with pointer.open("rb") as marker:
+            return marker.read(2) == b"0"
+    except OSError:
+        return False
+
+
 def _reject_existing_netconsole_business_data(root: Path) -> None:
     try:
         entries = tuple(root.iterdir())
@@ -249,8 +275,11 @@ def _reject_existing_netconsole_business_data(root: Path) -> None:
     protected = [
         entry.name
         for entry in entries
-        if entry.name.casefold() in _CLEAN_INSTALL_PROTECTED_ENTRIES
-        or entry.name.casefold().startswith("netconsole")
+        if (
+            entry.name.casefold() in _CLEAN_INSTALL_PROTECTED_ENTRIES
+            or entry.name.casefold().startswith("netconsole")
+        )
+        and not (entry.name == "runtime" and _only_first_run_pointer_lock(entry))
     ]
     if protected:
         raise DataRootConfigurationError(

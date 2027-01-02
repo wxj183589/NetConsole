@@ -24,6 +24,7 @@ class FakeChild extends EventEmitter implements ManagedChildProcess {
   constructor(
     respondToShutdown = true,
     private readonly respondToKill = true,
+    private readonly endOutputOnExit = true,
   ) {
     super()
     if (respondToShutdown) {
@@ -65,13 +66,17 @@ class FakeChild extends EventEmitter implements ManagedChildProcess {
   exit(code: number | null, signal: NodeJS.Signals | null = null): void {
     this.exitCode = code
     this.emit('exit', code, signal)
-    this.stdout.end()
-    this.stderr.end()
+    if (this.endOutputOnExit) {
+      this.stdout.end()
+      this.stderr.end()
+    }
   }
 }
 
 function createManager(options: {
   child?: FakeChild
+  replacementChild?: FakeChild
+  onStartupProgress?: (progress: { stage: string }) => void
   fetchImpl?: typeof fetch
   logger?: (event: string, detail?: string) => void
   awaitProcessExit?: boolean
@@ -102,16 +107,17 @@ function createManager(options: {
   const spawnCalls: Array<{ command: string; args: string[]; options: Record<string, unknown> }> = []
   const spawnProcess: SpawnProcess = (command, args, spawnOptions) => {
     spawnCalls.push({ command, args, options: spawnOptions as Record<string, unknown> })
+    const spawned = spawnCalls.length > 1 && options.replacementChild ? options.replacementChild : child
     const developmentPort = options.runtimeMode !== 'desktop-packaged'
       && options.environment?.NETCONSOLE_DEV_MODE === '1'
       ? Number(options.environment.NETCONSOLE_DEV_BACKEND_PORT || 0)
       : 0
     queueMicrotask(() => {
       if (options.autoAnnounce === false) return
-      if (options.startupFailure) child.announceStartupFailure(options.startupFailure)
-      else child.announce((options.announcedPort ?? developmentPort) || 43123)
+      if (options.startupFailure) spawned.announceStartupFailure(options.startupFailure)
+      else spawned.announce((options.announcedPort ?? developmentPort) || 43123)
     })
-    return child
+    return spawned
   }
   const manager = new PythonBackendManager({
     executable: 'C:\\Python\\python.exe',
@@ -141,6 +147,7 @@ function createManager(options: {
       })
     }) as typeof fetch,
     logger: options.logger,
+    onStartupProgress: options.onStartupProgress,
     onShutdownProgress: options.onShutdownProgress,
     onShutdownComponent: options.onShutdownComponent,
     awaitProcessExit: options.awaitProcessExit,
@@ -169,6 +176,80 @@ describe('PythonBackendManager', () => {
 
     expect(fetchImpl).toHaveBeenCalledTimes(1)
     expect(manager.getStatus().state).toBe('failed')
+  })
+
+  it.each([
+    { failure: 'exited', diagnostic: /code=7/ },
+    { failure: 'startup_failed', diagnostic: /startup became unavailable/ },
+  ])('does not adopt a valid health body after the child $failure', async ({ failure, diagnostic }) => {
+    const child = new FakeChild(false)
+    const fetchImpl = vi.fn(async () => {
+      const response = new Response(JSON.stringify({ status: 'ok' }), { status: 200 })
+      const readHealth = response.json.bind(response)
+      response.json = async () => {
+        const body = await readHealth()
+        if (failure === 'exited') child.exit(7)
+        else child.announceStartupFailure('startup became unavailable')
+        return body
+      }
+      return response
+    }) as typeof fetch
+    const logs: string[] = []
+    const { manager } = createManager({
+      child, fetchImpl, startupTimeoutMs: 10_000, logger: event => logs.push(event),
+    })
+    const states: string[] = []
+    manager.onStatusChange(value => states.push(value.state))
+
+    await expect(manager.start()).rejects.toThrow(diagnostic)
+    expect(states).not.toContain('ready')
+    expect(manager.getStatus()).toMatchObject({ state: 'failed' })
+    expect(manager.getStatus()).not.toHaveProperty('baseUrl')
+    expect(logs).not.toContain('ELECTRON_BACKEND_READY')
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    if (failure === 'exited') expect(child.signals).toEqual([])
+  })
+
+  it.each(['confirmed stop', 'unexpected exit'])('isolates replacement startup from retired output after %s', async (retirement) => {
+    const retired = new FakeChild(true, true, false)
+    const replacement = new FakeChild()
+    let requests = 0
+    const stages: string[] = []
+    const fetchImpl = vi.fn(async () => {
+      const body = new Response(JSON.stringify({ status: 'ok' }), { status: 200 })
+      if (++requests === 2) {
+        replacement.stdout.write('{"event":"netconsole.electron_backend.startup_stage","stage":"current_build","elapsed_ms":2}\n')
+        // Node's process exit is independent from delivery of buffered stdout.
+        expect(retired.exitCode).toBe(retirement === 'confirmed stop' ? 0 : 7)
+        retired.stdout.write('{"event":"netconsole.electron_backend.startup_stage","stage":"retired_stage","elapsed_ms":99}\n')
+        retired.announceStartupFailure('retired backend failure')
+        if (retirement === 'unexpected exit') retired.emit('error', new Error('retired pipe error'))
+        retired.stdout.end()
+        retired.stderr.end()
+      }
+      return body
+    }) as typeof fetch
+    const { manager, spawnCalls } = createManager({
+      child: retired, replacementChild: replacement, fetchImpl, startupTimeoutMs: 10_000,
+      onStartupProgress: value => stages.push(value.stage),
+    })
+    await manager.start()
+    if (retirement === 'confirmed stop') {
+      await manager.stop()
+      manager.configureStorage('/isolated/replacement', 'replacement')
+    } else {
+      retired.exit(7)
+      expect(manager.getStatus().error).toContain('code=7')
+    }
+    await expect(manager.start()).resolves.toHaveProperty('baseUrl')
+    expect(manager.getStatus().state).toBe('ready')
+    expect(stages).toEqual(['current_build'])
+    if (retirement === 'confirmed stop') {
+      expect(spawnCalls[1].options.env).toMatchObject({ NETCONSOLE_ACTIVE_SITE_ID: 'replacement' })
+    }
+    await manager.stop()
+    expect(retired.signals).toEqual([])
+    expect(replacement.signals).toEqual([])
   })
 
   it('preserves valid registered choices for an Active Site startup failure', async () => {
@@ -344,9 +425,23 @@ describe('PythonBackendManager', () => {
     expect(manager.getStatus()).not.toHaveProperty('baseUrl')
     expect(() => manager.getRuntimeInfo()).toThrow('not ready')
     expect(statuses).toEqual(['starting', 'ready', 'failed'])
+    await expect(manager.stop()).rejects.toThrow('code=7')
+    expect(child.signals).toEqual([])
+    expect(manager.getStatus().state).toBe('failed')
   })
 
-  it('escalates after shutdown completion when the backend process never exits', async () => {
+  it('contains a Windows child-pipe close error during runtime teardown', async () => {
+    const logs: string[] = []
+    const { manager, child } = createManager({ logger: event => logs.push(event) })
+    await manager.start()
+
+    expect(() => child.stderr.emit('error', new Error('pipe closed during process exit'))).not.toThrow()
+    expect(logs).toContain('ELECTRON_BACKEND_PIPE_ERROR')
+
+    await manager.stop()
+  })
+
+  it('reports escalation as failure even after a shutdown marker', async () => {
     const child = new FakeChild(false)
     child.stdin.on('data', (chunk) => {
       if (chunk.toString('utf8').includes('"command":"shutdown"')) {
@@ -357,11 +452,132 @@ describe('PythonBackendManager', () => {
     const { manager } = createManager({ child, processExitTimeoutMs: 5 })
 
     await manager.start()
-    await manager.stop()
+    await expect(manager.stop()).rejects.toThrow('required forced termination')
 
     expect(child.signals).toContain('SIGTERM')
+    expect(manager.hasExitedAfterUnconfirmedDrain()).toBe(false)
     expect(manager.isOwnedProcessAlive()).toBe(false)
-    expect(manager.getStatus().state).toBe('stopped')
+    expect(manager.getStatus().state).toBe('failed')
+  })
+
+  it('releases timed-out exit observers without forgetting a still-owned child', async () => {
+    const child = new FakeChild(false, false)
+    child.stdin.on('data', (chunk) => {
+      if (!chunk.toString('utf8').includes('"command":"shutdown"')) return
+      child.stdout.write('{"event":"netconsole.electron_backend.shutdown_received"}\n')
+      child.stdout.write('{"event":"netconsole.electron_backend.shutdown_complete"}\n')
+    })
+    const { manager } = createManager({ child, processExitTimeoutMs: 5 })
+    await manager.start()
+    const exitObservers = child.listeners('exit')
+    const closeObservers = child.listeners('close')
+
+    await expect(manager.stop()).rejects.toThrow('did not exit after termination escalation')
+    expect(child.signals).toEqual(['SIGTERM', 'SIGKILL'])
+    expect(child.listeners('exit')).toEqual(exitObservers)
+    expect(child.listeners('close')).toEqual(closeObservers)
+    expect(manager.isOwnedProcessAlive()).toBe(true)
+    expect(manager.getStatus().state).toBe('failed')
+
+    child.exit(4)
+    expect(manager.isOwnedProcessAlive()).toBe(false)
+  })
+
+  it.each([
+    { ack: false, explicit: true, code: 4, reason: /unconfirmed shutdown drain/ },
+    { ack: true, explicit: false, code: 7, reason: /code=7/ },
+    { ack: false, explicit: false, code: 9, reason: /code=9/ },
+    { ack: true, explicit: false, code: null, reason: /signal=SIGTERM/ },
+  ])('fails promptly without forcing an already exiting ordinary child ($ack/$explicit/$code)', async (
+    { ack, explicit, code, reason },
+  ) => {
+    const child = new FakeChild(false)
+    child.stdin.on('data', (chunk) => {
+      if (!chunk.toString('utf8').includes('"command":"shutdown"')) return
+      if (ack) child.stdout.write('{"event":"netconsole.electron_backend.shutdown_received"}\n')
+      if (explicit) child.stdout.write('{"event":"netconsole.electron_backend.shutdown_failed","reason":"DRAIN_UNCONFIRMED"}\n')
+      queueMicrotask(() => child.exit(code, code === null ? 'SIGTERM' : null))
+    })
+    const logs: string[] = []
+    const { manager } = createManager({
+      child, shutdownAckTimeoutMs: 5_000, shutdownGracefulTimeoutMs: 5_000,
+      logger: event => logs.push(event),
+    })
+    await manager.start()
+    await expect(manager.stop()).rejects.toThrow(reason)
+    await expect(manager.stop()).rejects.toThrow(reason) // Preserve the failed exit result, without another kill.
+    expect(manager.hasExitedAfterUnconfirmedDrain()).toBe(code !== null)
+    expect(manager.getStatus().state).toBe('failed')
+    expect(manager.isOwnedProcessAlive()).toBe(false)
+    expect(child.signals).toEqual([])
+    expect(logs).not.toContain('ELECTRON_BACKEND_STOPPED')
+    expect(logs).not.toContain('ELECTRON_BACKEND_SHUTDOWN_COMPLETE_TIMEOUT')
+    expect(logs).not.toContain('ELECTRON_BACKEND_SHUTDOWN_RECEIVED_TIMEOUT')
+  })
+
+  it('tracks an unconfirmed drain until natural exit without resending or killing', async () => {
+    const child = new FakeChild(false)
+    const commands: string[] = []
+    child.stdin.on('data', (chunk) => {
+      const { command } = JSON.parse(chunk.toString('utf8')) as { command: string }
+      if (command) commands.push(command)
+      if (command === 'shutdown') {
+        child.stdout.write('{"event":"netconsole.electron_backend.shutdown_received"}\n')
+        child.stdout.write('{"event":"netconsole.electron_backend.shutdown_failed","reason":"DRAIN_UNCONFIRMED"}\n')
+      }
+    })
+    const { manager } = createManager({ child, processExitTimeoutMs: 5 })
+    await manager.start()
+    await expect(manager.stop()).rejects.toThrow('unconfirmed shutdown drain')
+    expect(manager.isOwnedProcessAlive()).toBe(true)
+    expect(manager.hasExitedAfterUnconfirmedDrain()).toBe(false)
+    await expect(manager.start()).rejects.toThrow('still running after a failed stop')
+    await expect(manager.stop()).rejects.toThrow('unconfirmed shutdown drain')
+    expect(commands).toEqual(['shutdown'])
+    expect(child.signals).toEqual([])
+
+    child.exit(4)
+    expect(manager.isOwnedProcessAlive()).toBe(false)
+    expect(manager.hasExitedAfterUnconfirmedDrain()).toBe(true)
+    await expect(manager.stop()).rejects.toThrow('unconfirmed shutdown drain')
+    expect(manager.getStatus().state).toBe('failed')
+    expect(commands).toEqual(['shutdown'])
+    expect(child.signals).toEqual([])
+  })
+
+  it('does not promote a graceful marker with a nonzero natural process exit', async () => {
+    const child = new FakeChild(false)
+    child.stdin.on('data', (chunk) => {
+      const { command } = JSON.parse(chunk.toString('utf8')) as { command?: string }
+      if (command === 'shutdown') {
+        child.stdout.write('{"event":"netconsole.electron_backend.shutdown_received"}\n')
+        child.stdout.write('{"event":"netconsole.electron_backend.shutdown_complete"}\n')
+      }
+      if (command === 'exit') queueMicrotask(() => child.exit(6))
+    })
+    const { manager } = createManager({ child })
+    await manager.start()
+    await expect(manager.stop()).rejects.toThrow('code=6')
+    expect(manager.getStatus().state).toBe('failed')
+    expect(child.signals).toEqual([])
+  })
+
+  it('requires an actual zero exit even if a process emits close after the graceful marker', async () => {
+    const child = new FakeChild(false)
+    child.stdin.on('data', (chunk) => {
+      const { command } = JSON.parse(chunk.toString('utf8')) as { command?: string }
+      if (command === 'shutdown') {
+        child.stdout.write('{"event":"netconsole.electron_backend.shutdown_received"}\n')
+        child.stdout.write('{"event":"netconsole.electron_backend.shutdown_complete"}\n')
+      }
+      if (command === 'exit') queueMicrotask(() => child.emit('close', null, null))
+    })
+    const { manager } = createManager({ child })
+    await manager.start()
+    await expect(manager.stop()).rejects.toThrow('without confirmed graceful shutdown')
+    expect(manager.getStatus().state).toBe('failed')
+    expect(child.signals).toEqual([])
+    child.exit(0)
   })
 
   it.each([
@@ -570,6 +786,48 @@ describe('PythonBackendManager', () => {
     }])
   })
 
+  it.each(['before handshake', 'during health check'])('cancels replacement startup %s using its own stop path', async (phase) => {
+    const retired = new FakeChild()
+    const replacement = new FakeChild(false)
+    const commands: string[] = []
+    replacement.stdin.on('data', chunk => {
+      const value = JSON.parse(chunk.toString('utf8')) as { command?: string }
+      if (value.command) commands.push(value.command)
+    })
+    let enteredHealth!: () => void
+    const healthStarted = new Promise<void>(resolve => { enteredHealth = resolve })
+    let calls = 0
+    const fetchImpl = vi.fn(async (_url, request) => {
+      if (++calls === 1) return new Response('{"status":"ok"}', { status: 200 })
+      enteredHealth()
+      return new Promise<Response>((_resolve, reject) => {
+        request?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+      })
+    }) as typeof fetch
+    const logs: string[] = []
+    const { manager } = createManager({
+      child: retired, replacementChild: replacement, fetchImpl,
+      startupTimeoutMs: 10_000, shutdownAckTimeoutMs: 10, processExitTimeoutMs: 30,
+      logger: event => logs.push(event),
+    })
+    await manager.start()
+    await manager.stop()
+    expect(retired.signals).toEqual([])
+    expect(logs).toContain('ELECTRON_BACKEND_SHUTDOWN_ACKNOWLEDGED')
+
+    manager.configureStorage('/isolated/replacement', 'replacement')
+    const startup = expect(manager.start()).rejects.toThrow('cancelled')
+    if (phase === 'during health check') await healthStarted
+    await Promise.all([expect(manager.stop()).resolves.toBeUndefined(), startup])
+
+    expect(commands).toEqual([])
+    expect(replacement.signals).toEqual(['SIGTERM'])
+    expect(retired.signals).toEqual([])
+    expect(logs).not.toContain('ELECTRON_BACKEND_SHUTDOWN_RECEIVED_TIMEOUT')
+    expect(manager.isOwnedProcessAlive()).toBe(false)
+    expect(manager.getStatus().state).toBe('stopped')
+  })
+
   it('cancels a pre-handshake startup without waiting for the startup watchdog', async () => {
     const child = new FakeChild(false)
     const { manager } = createManager({
@@ -587,6 +845,34 @@ describe('PythonBackendManager', () => {
     await expect(starting).rejects.toThrow()
     expect(child.signals.length).toBeGreaterThan(0)
     expect(manager.getStatus().state).toBe('stopped')
+  })
+
+  it('does not leak a child when stop wins during spawn', async () => {
+    const child = new FakeChild(false)
+    let manager: PythonBackendManager | undefined
+    const original = createManager({ child, autoAnnounce: false, fetchImpl: vi.fn() as typeof fetch })
+    manager = original.manager
+    const spawnProcess = vi.fn(() => {
+      void manager?.stop()
+      return child
+    })
+    const raced = new PythonBackendManager({
+      executable: 'C:\\Python\\python.exe',
+      argumentsPrefix: ['-m', 'netconsole.backend.electron_runtime'],
+      projectRoot: 'C:\\NetConsole',
+      dataRoot: 'D:\\NetConsoleData',
+      runtimeMode: 'desktop-development',
+      startupTimeoutMs: 50,
+      pollIntervalMs: 1,
+      createToken: () => TOKEN,
+      spawnProcess,
+      fetchImpl: vi.fn() as typeof fetch,
+    })
+    manager = raced
+
+    await expect(raced.start()).rejects.toThrow()
+    expect(child.signals.length).toBeGreaterThan(0)
+    expect(raced.isOwnedProcessAlive()).toBe(false)
   })
 
   it('cancels a slow application build health wait and terminates its startup child', async () => {
@@ -683,5 +969,138 @@ describe('PythonBackendManager', () => {
     await manager.stop()
 
     expect(logs).toContain('ELECTRON_BACKEND_PROCESS_EXITED pid=24680 code=0 signal=none')
+  })
+})
+
+const SIDECAR_HOST = {
+  isPackaged: false, runtimeMode: 'desktop-development',
+  executable: '/repo/.venv/bin/python', projectRoot: '/repo',
+} as const
+const SIDECAR_ROOT = '/test-data/NetConsole/_runs/electron-test/run-test/active'
+const SIDECAR_AUTHORITY = '00000000-0000-0000-0000-000000000001'
+
+function sidecarPin() {
+  return {
+    authority_site: SIDECAR_AUTHORITY, site: 'demo', mode: 'OFFLINE_REPLAY' as const,
+    run_id: 'v2run_' + 'a'.repeat(32), ledger_sha256: 'e'.repeat(64),
+    directory_identity: [0, 1] as const, lock_identity: [0, 2] as const, ledger_identity: [0, 3] as const,
+  }
+}
+
+describe.skipIf(process.platform === 'win32')('explicit development terminal replay sidecar', () => {
+  it('waits for writer exit and sends only the pinned private stdin handoff with a separate token', async () => {
+    const { createServer } = await import('node:http')
+    const child = new FakeChild()
+    const control: unknown[] = []
+    const healthHeaders: unknown[] = []
+    const endpoint = createServer((req, res) => {
+      healthHeaders.push(req.headers[DESKTOP_SESSION_HEADER.toLowerCase()])
+      res.writeHead(req.url === '/api/health' ? 200 : 404, { 'Content-Type': 'application/json' })
+      res.end('{"status":"ok"}')
+    })
+    await new Promise<void>((resolve) => endpoint.listen(0, '127.0.0.1', resolve))
+    const address = endpoint.address()
+    if (!address || typeof address === 'string') throw new Error('no temporary loopback listener')
+    child.stdin.on('data', (chunk) => control.push(JSON.parse(chunk.toString('utf8'))))
+    let finishWriter!: () => void
+    const writerClosed = new Promise<void>((resolve) => { finishWriter = resolve })
+    const spawnProcess = vi.fn<SpawnProcess>(() => {
+      queueMicrotask(() => child.announce(address.port))
+      return child
+    })
+    vi.stubEnv('NETCONSOLE_DEV_SESSION_TOKEN', TOKEN)
+    vi.stubEnv('NETCONSOLE_DEV_BACKEND_PORT', '43434')
+    vi.stubEnv('NETCONSOLE_ALLOW_PRODUCTION_WRITE', '1')
+    vi.stubEnv('PYTHONPATH', '/ordinary/main')
+    const pin = sidecarPin()
+    const expectedPin = sidecarPin()
+    const sidecar = PythonBackendManager.terminalReplaySidecar(
+      SIDECAR_HOST, { activeDataRoot: SIDECAR_ROOT, authoritySite: SIDECAR_AUTHORITY, terminalPin: pin, writerClosed },
+      { spawnProcess },
+    )
+    try {
+      const started = sidecar.start()
+      await Promise.resolve()
+      expect(spawnProcess).not.toHaveBeenCalled()
+      pin.run_id = 'v2run_' + 'b'.repeat(32)
+      finishWriter()
+      const { apiToken } = await started
+      expect(apiToken).not.toBe(TOKEN)
+      expect(healthHeaders).toEqual([apiToken])
+      expect(control).toEqual([{ session_token: apiToken, ground_terminal_pin: expectedPin }])
+      const [[command, args, options]] = spawnProcess.mock.calls
+      expect(command).toBe(SIDECAR_HOST.executable)
+      expect(args).toEqual([
+        '-m', 'netconsole.backend.electron_runtime', '--v2-repository-replay',
+        '--host', '127.0.0.1', '--port', '0', '--dev-mode',
+      ])
+      expect(options.env).toMatchObject({
+        NETCONSOLE_COLLECTION_MODE: 'disabled', NETCONSOLE_ALLOW_PRODUCTION_WRITE: '0',
+        NETCONSOLE_STORAGE_MODE: 'isolated_test', NETCONSOLE_RUNTIME_MODE: 'test',
+        NETCONSOLE_DATA_ROOT: SIDECAR_ROOT,
+        NETCONSOLE_V2_REPOSITORY_ROOT: '/test-data/NetConsole/_runs/electron-test/run-test/v2-shadow',
+        PYTHONPATH: '/repo/src',
+      })
+      const processInputs = JSON.stringify([args, options.env])
+      for (const value of [expectedPin.ledger_sha256, expectedPin.run_id, pin.run_id, apiToken, TOKEN, 'ground_terminal_pin']) {
+        expect(processInputs).not.toContain(value)
+      }
+      await sidecar.stop()
+      expect(control.slice(1)).toEqual([{ command: 'shutdown' }, { command: 'exit' }])
+      expect(child.exitCode).toBe(0)
+      expect(child.signals).toEqual([])
+      await expect(sidecar.start()).rejects.toThrow('has been stopped')
+    } finally {
+      await sidecar.stop()
+      vi.unstubAllEnvs()
+      endpoint.closeAllConnections()
+      await new Promise<void>((resolve) => endpoint.close(() => resolve()))
+    }
+  })
+
+  it('does not spawn on failed writer exit, cancellation, malformed handoff or packaged host', async () => {
+    const spawnProcess = vi.fn<SpawnProcess>(() => new FakeChild())
+    const activeDataRoot = SIDECAR_ROOT
+    const rejected = PythonBackendManager.terminalReplaySidecar(
+      SIDECAR_HOST,
+      { activeDataRoot, authoritySite: SIDECAR_AUTHORITY, terminalPin: sidecarPin(), writerClosed: Promise.reject(new Error('writer did not exit')) },
+      { spawnProcess },
+    )
+    await expect(rejected.start()).rejects.toThrow('writer exit was not confirmed')
+    let finishWriter!: () => void
+    const writerClosed = new Promise<void>((resolve) => { finishWriter = resolve })
+    const descriptor = { activeDataRoot, authoritySite: SIDECAR_AUTHORITY, terminalPin: sidecarPin(), writerClosed }
+    const cancelled = PythonBackendManager.terminalReplaySidecar(SIDECAR_HOST, descriptor, { spawnProcess })
+    const started = cancelled.start()
+    await cancelled.stop()
+    finishWriter()
+    await expect(started).rejects.toThrow('has been stopped')
+    expect(() => PythonBackendManager.terminalReplaySidecar(
+      { ...SIDECAR_HOST, isPackaged: true }, descriptor, { spawnProcess },
+    )).toThrow('development host')
+    const terminalPin = { ...sidecarPin(), ledger_path: '/not-registered' }
+    expect(() => PythonBackendManager.terminalReplaySidecar(
+      SIDECAR_HOST, { ...descriptor, terminalPin }, { spawnProcess },
+    )).toThrow('Invalid writer terminal pin')
+    expect(() => PythonBackendManager.terminalReplaySidecar(
+      SIDECAR_HOST, { ...descriptor, authoritySite: 'not-enrolled' }, { spawnProcess },
+    )).toThrow('differs from the enrolled repository')
+    expect(spawnProcess).not.toHaveBeenCalled()
+  })
+
+  it('keeps a normal manager on its unchanged argument and handshake path', async () => {
+    const child = new FakeChild()
+    const control: unknown[] = []
+    child.stdin.on('data', (chunk) => control.push(JSON.parse(chunk.toString('utf8'))))
+    const { manager, spawnCalls } = createManager({
+      child, environment: { NETCONSOLE_DEV_MODE: '1', NETCONSOLE_DEV_SESSION_TOKEN: TOKEN },
+    })
+    try {
+      await manager.start()
+      expect(control).toEqual([{ session_token: TOKEN }])
+      expect(spawnCalls[0].args).not.toContain('--v2-repository-replay')
+    } finally {
+      await manager.stop()
+    }
   })
 })

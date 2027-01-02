@@ -734,6 +734,22 @@ def update_trackside_ap_optical_lifecycle(
 ) -> dict[str, Any] | None:
     """Maintain one independent attenuation lifecycle per AP optical endpoint."""
 
+    return _update_trackside_ap_optical_lifecycle(
+        conn, site_id=site_id, ap_uuid=ap_uuid, source_row=source_row,
+        now=now, threshold_dbm=threshold_dbm,
+    )
+
+
+def _update_trackside_ap_optical_lifecycle(
+    conn,
+    *,
+    site_id: str,
+    ap_uuid: str,
+    source_row: dict[str, Any],
+    now: str,
+    threshold_dbm: float | None,
+    observed: tuple[tuple[str, str, str], dict[str, dict[str, Any]]] | None = None,
+) -> dict[str, Any] | None:
     site_id = _text(site_id)
     ap_uuid = _text(ap_uuid)
     if not site_id or not ap_uuid:
@@ -746,7 +762,13 @@ def update_trackside_ap_optical_lifecycle(
         return None
 
     ap_identity = _text(source_row.get("ap_identity")) or ap_uuid
-    rows = _current_side_rows(conn, site_id, ap_identity, ap_uuid=ap_uuid)
+    lookup = (site_id, ap_identity, ap_uuid)
+    # In the same transaction both reads see the same SQLite snapshot. A
+    # differing legacy identity or an autocommit caller must still re-read.
+    if observed is not None and observed[0] == lookup and conn.in_transaction:
+        rows = observed[1]
+    else:
+        rows = _current_side_rows(conn, site_id, ap_identity, ap_uuid=ap_uuid)
     ap_row = rows.get("AP") or {}
     switch_row = rows.get("SWITCH") or {}
     ap_status = _canonical_status(ap_row.get("status"))
@@ -883,12 +905,10 @@ def update_ap_optical_treatment(
     now: str,
     threshold_dbm: float | None = None,
 ) -> dict[str, Any] | None:
-    rows = _current_side_rows(
-        conn,
-        site_id,
-        ap_identity,
-        ap_uuid=_text(source_row.get("ap_uuid")),
-    )
+    source_ap_uuid = _text(source_row.get("ap_uuid"))
+    observed_key = (site_id, ap_identity, source_ap_uuid)
+    in_transaction = conn.in_transaction
+    rows = _current_side_rows(conn, site_id, ap_identity, ap_uuid=source_ap_uuid)
     ap_row = rows.get("AP")
     switch_row = rows.get("SWITCH")
     ap_status = _canonical_status(ap_row.get("status") if ap_row else "")
@@ -904,13 +924,14 @@ def update_ap_optical_treatment(
         return None
     if not (ap_abnormal or switch_abnormal) and not any(_has_real_data(row) for row in rows.values()):
         return None
-    update_trackside_ap_optical_lifecycle(
+    _update_trackside_ap_optical_lifecycle(
         conn,
         site_id=site_id,
-        ap_uuid=_text(source_row.get("ap_uuid")) or _text((ap_row or {}).get("ap_uuid")),
+        ap_uuid=source_ap_uuid or _text((ap_row or {}).get("ap_uuid")),
         source_row=source_row,
         now=now,
         threshold_dbm=threshold_dbm,
+        observed=(observed_key, rows) if in_transaction else None,
     )
     abnormal_side = "BOTH" if ap_abnormal and switch_abnormal else "AP" if ap_abnormal else "SWITCH" if switch_abnormal else "NONE"
     current_status = "ABNORMAL" if abnormal_side != "NONE" else "NORMAL"

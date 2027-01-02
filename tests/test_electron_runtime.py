@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import socket
+import subprocess
 import struct
 import sys
 from contextlib import asynccontextmanager
@@ -48,6 +49,230 @@ from netconsole.services.ap_identity import ApIdentityQueryService
 
 
 TOKEN = "electron-test-token-abcdefghijklmnopqrstuvwxyz"
+
+
+@pytest.mark.parametrize(
+    ("mode", "message"),
+    [
+        ("--v2-repository-replay", "V2 repository replay startup refused or failed"),
+        ("--v2-synthetic-syslog", "Synthetic Syslog development startup refused or failed"),
+    ],
+)
+def test_isolated_replay_preflight_does_not_load_legacy_backend(tmp_path, monkeypatch, mode, message):
+    active = tmp_path / "fresh-active"
+    monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(active))
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "isolated_test")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "invalid-fixture-mode")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    code = """
+import sys
+from netconsole.backend import electron_runtime
+
+legacy_modules = {
+    "netconsole.backend.api.main",
+    "netconsole.core.database",
+    "netconsole.core.legacy_startup_environment",
+    "netconsole.repositories.task_repository",
+    "netconsole.services.job_center.task_application_service",
+}
+status = electron_runtime.main(sys.argv[1:])
+loaded = legacy_modules.intersection(sys.modules)
+assert not loaded, f"isolated replay loaded legacy modules: {sorted(loaded)}"
+raise SystemExit(status)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, "--port", "0", "--dev-mode", mode],
+        input=json.dumps({"session_token": TOKEN}) + "\n",
+        text=True, capture_output=True, timeout=20, check=False,
+    )
+    assert result.returncode == 3, result.stderr
+    events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    assert events == [{"event": "netconsole.electron_backend.startup_failed", "message": message}]
+    assert not active.exists()
+
+
+def test_replay_route_modules_do_not_load_legacy_backend(tmp_path):
+    active = tmp_path / "fresh-active"
+    code = """
+import sys
+from pathlib import Path
+from uuid import UUID
+
+from fastapi import FastAPI
+from netconsole.backend import electron_runtime, electron_terminal_receipt
+from netconsole.backend.api import v2_product_repository_router
+from netconsole.backend.electron_loopback_syslog import register_synthetic_syslog
+
+active = Path(sys.argv[1])
+app = FastAPI()
+register_synthetic_syslog(app, active=active, authority_site=str(UUID(int=1)))
+api = "/api/rail-transit/ground-unattended"
+paths = app.openapi()["paths"]
+assert set(paths) == {f"{api}/start", f"{api}/execution-runs/{{run_id}}", f"{api}/execution-runs/{{run_id}}/stop"}
+assert "post" in paths[f"{api}/start"]
+assert "get" in paths[f"{api}/execution-runs/{{run_id}}"]
+assert "post" in paths[f"{api}/execution-runs/{{run_id}}/stop"]
+assert not active.exists()
+assert not (active.parent / "ground-run-ledger").exists()
+assert not (active.parent / "v2-capture").exists()
+
+legacy_modules = {
+    "netconsole.backend.api.main",
+    "netconsole.core.database",
+    "netconsole.core.legacy_startup_environment",
+    "netconsole.repositories.ground_probe_facts",
+    "netconsole.repositories.ground_unattended_repository",
+    "netconsole.repositories.task_repository",
+    "netconsole.services.ap_identity.query_service",
+    "netconsole.services.ground_unattended.application_service",
+    "netconsole.services.ground_unattended.history_query",
+    "netconsole.services.job_center.local_process_adapter",
+    "netconsole.services.job_center.task_application_service",
+}
+loaded = legacy_modules.intersection(sys.modules)
+assert not loaded, f"isolated replay routes loaded legacy modules: {sorted(loaded)}"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(active)],
+        text=True, capture_output=True, timeout=20, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_ground_v2_ports_and_error_remain_available_from_ordinary_backend():
+    from netconsole.services.ground_unattended import application_service, errors, history_query, v2_mode_ports
+
+    assert application_service.GroundV2ModePorts is v2_mode_ports.GroundV2ModePorts
+    assert application_service.GroundUnattendedError is errors.GroundUnattendedError
+    assert application_service.GroundHistoryQueryError is history_query.GroundHistoryQueryError
+    assert history_query.GroundHistoryQueryError is errors.GroundHistoryQueryError
+
+
+def test_terminal_receipt_replays_sealed_ledger_without_legacy_modules(tmp_path, monkeypatch):
+    active = tmp_path / "active"
+    active.mkdir(mode=0o700)
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
+    monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(active))
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    code = """
+import json
+import sys
+from dataclasses import asdict
+from pathlib import Path
+from time import monotonic, sleep
+from uuid import UUID
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from netconsole.backend.electron_terminal_receipt import register_terminal_receipt
+from netconsole.core.v2_collection_engine import CollectionMode, CollectionProgress
+from netconsole.services.v2_ground_run_registry import GroundRunRegistry
+
+active = Path(sys.argv[1])
+ledger = active.parent / "ground-run-ledger"
+ledger.mkdir(mode=0o700)
+site, authority_site = "demo", str(UUID(int=1))
+mode = CollectionMode.OFFLINE_REPLAY
+writer = GroundRunRegistry(ledger, active_data_root=active)
+try:
+    start = writer.submit(site, mode, lambda _stop: CollectionProgress())
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        terminal = writer.status(site, mode, start.run_id)
+        if terminal.state == "COMPLETED":
+            break
+        sleep(0.01)
+    else:
+        raise AssertionError("synthetic terminal receipt was not saved")
+    payload = json.loads(json.dumps(asdict(writer.pin_terminal(authority_site, site, mode, start.run_id))))
+finally:
+    assert writer.close()
+
+app = FastAPI()
+before = {part.name: part.read_bytes() for part in ledger.iterdir()}
+register_terminal_receipt(app, active=active, authority_site=authority_site, payload=payload)
+path = f"/api/rail-transit/ground-unattended/execution-runs/{start.run_id}"
+with TestClient(app) as client:
+    response = client.get(path, params={"expected_site_id": site, "mode": mode.value})
+    assert response.status_code == 200
+    assert response.json() == terminal.model_dump(mode="json")
+    assert response.headers["Cache-Control"] == "no-store"
+    response = client.get(path, params={"expected_site_id": "other", "mode": mode.value})
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "GROUND_V2_SCOPE"
+assert not any(active.iterdir())
+assert {part.name: part.read_bytes() for part in ledger.iterdir()} == before
+legacy_modules = {
+    "netconsole.backend.api.main",
+    "netconsole.core.database",
+    "netconsole.services.ground_unattended.application_service",
+    "netconsole.services.job_center.local_process_adapter",
+    "netconsole.services.job_center.task_application_service",
+    "netconsole.repositories.task_repository",
+}
+loaded = legacy_modules.intersection(sys.modules)
+assert not loaded, f"terminal receipt loaded legacy modules: {sorted(loaded)}"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(active)],
+        text=True, capture_output=True, timeout=20, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("mode", "accepted"),
+    [
+        (None, True), ("", True), ("   ", True),
+        ("enabled", True), ("STANDARD", True), (" DiSaBlEd ", True),
+        ("disable", False), ("OFFLINE_REPLAY", False), ("COLLECT_ONLY", False),
+        ("unrecognized-test-marker", False),
+    ],
+)
+def test_electron_cli_checks_explicit_collection_profile_before_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str | None, accepted: bool,
+) -> None:
+    active = tmp_path / "fresh-active"
+    monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(active))
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "isolated_test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    for name in ("NETCONSOLE_V2_REPOSITORY_ROOT", "NETCONSOLE_V2_SITE_UUID", "NETCONSOLE_V2_REPOSITORY_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    if mode is None:
+        monkeypatch.delenv("NETCONSOLE_COLLECTION_MODE", raising=False)
+    else:
+        monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", mode)
+    code = """
+from netconsole.backend import electron_runtime
+
+def deny_storage():
+    raise RuntimeError("fixture stopped at the storage boundary")
+
+electron_runtime.PathResolver = deny_storage
+raise SystemExit(electron_runtime.main(["--port", "0"]))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        input=json.dumps({"session_token": TOKEN}) + "\n",
+        text=True, capture_output=True, timeout=20, check=False,
+    )
+    assert result.returncode == 3, result.stderr
+    events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    assert all(item["event"] != "netconsole.electron_backend.listening" for item in events)
+    assert events[-1]["event"] == "netconsole.electron_backend.startup_failed"
+    if accepted:
+        assert [event.get("stage") for event in events[:-1]] == ["paths_resolving"]
+        assert events[-1]["message"] == "fixture stopped at the storage boundary"
+    else:
+        assert len(events) == 1
+        assert events[-1]["message"] == "NETCONSOLE_COLLECTION_MODE must be disabled, enabled, or standard for Electron Desktop"
+        assert "unrecognized-test-marker" not in result.stdout
+    assert not active.exists()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows transport shutdown regression")
@@ -367,6 +592,35 @@ def test_restart_reservation_locks_write_admission_until_shutdown(ground_backlog
     assert app.state.restart_reason == "scheduled_restart"
 
 
+def test_restart_waits_for_global_process_budget() -> None:
+    from netconsole.backend import electron_runtime
+
+    app = FastAPI()
+    app.state.restart_admission = RestartAdmission()
+    app.state.accepting_work = True
+    app.state.runtime_services_status = "ready"
+    app.state.task_service = SimpleNamespace(
+        active_task_snapshot=lambda: {
+            "active_tasks": 0, "active_workers": 0, "process_budget_active": 1,
+        },
+    )
+    app.state.terminal_session_manager = SimpleNamespace(list_active=lambda: [])
+    app.state.terminal_sftp_manager = SimpleNamespace(list_sessions=lambda: [])
+    app.state.ground_unattended_supervisor = None
+
+    result = electron_runtime._prepare_runtime_restart(app, "c" * 36)
+
+    assert result == {
+        "active_requests": 0,
+        "active_tasks": 0,
+        "active_workers": 0,
+        "process_budget_active": 1,
+        "active_sessions": 0,
+        "ready": False,
+        "reason": "active_tasks",
+    }
+
+
 def test_shutdown_progress_monitor_emits_only_count_changes() -> None:
     output = io.StringIO()
     values = [{"active_tasks": 6, "active_workers": 2}, {"active_tasks": 3, "active_workers": 1}, {"active_tasks": 0, "active_workers": 0}]
@@ -512,6 +766,36 @@ def test_startup_failure_protocol_is_ascii_and_preserves_chinese(monkeypatch, ca
         "storage_manifest_preparing",
     ]
     assert events[-1]["message"] == "数据目录初始化失败"
+
+
+@pytest.mark.parametrize("setting,value", [
+    ("NETCONSOLE_V2_REPOSITORY_ROOT", "not-a-production-path"),
+    ("NETCONSOLE_V2_SITE_UUID", "not-a-site"),
+    ("NETCONSOLE_V2_REPOSITORY_PROFILE", ""),
+])
+def test_desktop_rejects_isolated_v2_before_any_storage_preflight(
+    monkeypatch, capsys, setting, value,
+) -> None:
+    from netconsole.backend import electron_runtime
+
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "isolated_test")
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv(setting, value)
+
+    def unexpected_storage():
+        pytest.fail("unsupported V2 configuration reached path resolution")
+
+    monkeypatch.setattr(electron_runtime, "PathResolver", unexpected_storage)
+    result = electron_runtime.main(
+        ["--port", "0"],
+        stdin=io.StringIO(f'{{"session_token":"{TOKEN}"}}\n'),
+    )
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert result == 3
+    assert events == [{
+        "event": "netconsole.electron_backend.startup_failed",
+        "message": "V2 repository settings require the isolated TEST backend, not Electron Desktop",
+    }]
 
 
 def test_slow_storage_manifest_is_announced_before_work_starts(monkeypatch, capsys) -> None:
@@ -661,6 +945,7 @@ def test_delayed_collect_run_recovery_waits_for_idle_task_owner(monkeypatch) -> 
     [
         ({"active_tasks": 1, "active_workers": 0}, True),
         ({"active_tasks": 0, "active_workers": 1}, True),
+        ({"active_tasks": 0, "active_workers": 0, "process_budget_active": 1}, True),
         ({"active_tasks": 0, "active_workers": 0}, False),
     ],
 )
@@ -683,10 +968,13 @@ def test_collect_run_recovery_busy_guard_fails_closed_for_unavailable_owner() ->
     ) is True
 
 
-def test_runtime_holds_backend_instance_lock_before_building_application(monkeypatch) -> None:
+@pytest.mark.parametrize("site_recovery", [False, True])
+def test_runtime_holds_backend_instance_lock_before_building_application(monkeypatch, capsys, site_recovery) -> None:
     from netconsole.backend import electron_runtime
+    from netconsole.backend.api.main import ActiveSiteStartupError
 
     events: list[object] = []
+    recovery_sites = [{"locator": "candidate", "name": "恢复局点"}]
 
     class InstanceLock:
         warm_handoff = False
@@ -723,6 +1011,10 @@ def test_runtime_holds_backend_instance_lock_before_building_application(monkeyp
     def build_app_after_lock(*_args, **_kwargs):
         assert events[1] == "lock_acquired"
         events.append("application_building")
+        if site_recovery:
+            error = ActiveSiteStartupError("UNKNOWN_SITE", "局点需要恢复", data_root=Path("isolated-data-root"))
+            error.recovery_sites = recovery_sites
+            raise error
         raise RuntimeError("stop after lock-order assertion")
 
     monkeypatch.setattr(electron_runtime, "build_app", build_app_after_lock)
@@ -733,6 +1025,12 @@ def test_runtime_holds_backend_instance_lock_before_building_application(monkeyp
     )
 
     assert result == 3
+    failure = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert failure["event"] == "netconsole.electron_backend.startup_failed"
+    if site_recovery:
+        assert failure["active_site_recovery"] == recovery_sites
+    else:
+        assert "active_site_recovery" not in failure
     assert events == [
         (
             "lock_constructed",
@@ -1088,3 +1386,60 @@ def test_electron_runtime_cors_is_limited_to_declared_vite_origin(tmp_path, monk
     assert allowed.status_code == 200
     assert allowed.headers["access-control-allow-origin"] == "http://127.0.0.1:5173"
     assert "access-control-allow-origin" not in denied.headers
+
+
+@pytest.mark.parametrize("reservation", ["name", "marker", "explicit"])
+def test_persistent_v2_never_enters_legacy_electron_bootstrap(tmp_path, monkeypatch, reservation):
+    import io
+    from types import SimpleNamespace
+
+    from netconsole.backend import electron_runtime
+
+    path = tmp_path / ("NetConsoleData-dev-v2" if reservation == "name" else "custom-development")
+    if reservation == "marker":
+        path.mkdir()
+        # Corrupt metadata still reserves the directory from legacy writes.
+        (path / ".netconsole-v2-persistent").write_bytes(b"not a ready manifest")
+    if reservation == "explicit":
+        monkeypatch.setenv("NETCONSOLE_V2_PERSISTENT", "1")
+    monkeypatch.setattr(electron_runtime, "PathResolver", lambda: SimpleNamespace(data_root=path))
+    monkeypatch.setattr(
+        electron_runtime, "read_runtime_handshake",
+        lambda _: SimpleNamespace(session_token="a" * 32, ground_terminal_pin=None, synthetic_syslog_alias=None),
+    )
+    for operation in ("data_environment", "prepare_storage_manifest", "BackendInstanceLock", "create_app"):
+        monkeypatch.setattr(electron_runtime, operation, lambda *_a, **_k: pytest.fail("legacy bootstrap invoked"))
+    monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(path))
+    with pytest.raises(RuntimeError, match="V2_PERSISTENT_RUNTIME_NOT_WIRED"):
+        electron_runtime.build_app(electron_runtime.ElectronRuntimeOptions("127.0.0.1", 43123), "a" * 32)
+    # Real CLI reports the controlled backend startup failure instead of binding.
+    assert electron_runtime.main(["--port", "43123"], stdin=io.StringIO()) != 0
+    assert not (path / "runtime").exists()
+    assert not (path / "sites").exists()
+
+
+@pytest.mark.parametrize("reservation", ["name", "marker", "explicit"])
+@pytest.mark.parametrize("injected", [False, True])
+def test_direct_backend_factory_refuses_reserved_v2_before_storage(tmp_path, monkeypatch, reservation, injected):
+    from types import SimpleNamespace
+
+    from netconsole.backend.api import main
+    from netconsole.core.runtime_mode import RuntimeMode
+
+    path = tmp_path / ("NetConsoleData-dev-v2" if reservation == "name" else "custom-development")
+    if reservation == "marker":
+        path.mkdir()
+        (path / ".netconsole-v2-persistent").write_bytes(b"not a ready manifest")
+    if reservation == "explicit":
+        monkeypatch.setenv("NETCONSOLE_V2_PERSISTENT", "1")
+
+    def storage_entered(*_args, **_kwargs):
+        pytest.fail("legacy storage entered before reserved-root admission")
+
+    paths = SimpleNamespace(data_root=path)
+    monkeypatch.setattr(main, "PathResolver", lambda: paths)
+    monkeypatch.setattr(main, "prepare_startup_environment", storage_entered)
+    with pytest.raises(RuntimeError, match="V2_PERSISTENT_RUNTIME_NOT_WIRED"):
+        main.create_app(RuntimeMode.SERVER, paths=paths if injected else None)
+    assert not (path / "runtime").exists()
+    assert not (path / "sites").exists()

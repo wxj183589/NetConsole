@@ -21,6 +21,14 @@ FIT_AP_SNAPSHOT_STATUSES = frozenset(
 )
 
 
+def fit_ap_persisted_components(snapshot_status: str, rows: int, unauthenticated_status: str) -> list[str]:
+    """Main inventory and unauthenticated APs are independent writes, not parser counts."""
+    successful = {FIT_AP_SNAPSHOT_STATUS_SUCCESS_WITH_ROWS, FIT_AP_SNAPSHOT_STATUS_SUCCESS_EMPTY}
+    if snapshot_status in successful or (snapshot_status == FIT_AP_SNAPSHOT_STATUS_NOT_COLLECTED and rows > 0):
+        return ["FIT_AP"]
+    return ["FIT_AP_UNAUTHENTICATED"] if unauthenticated_status in successful else []
+
+
 def is_ac_device_type(
     value: object,
     *,
@@ -103,14 +111,10 @@ class AcResourceRefreshResult:
                     persisted.append("AP_DETAIL")
             elif self.summary_updated or self.https_port_persisted:
                 persisted.append("AC_BASIC")
-            elif (
-                self.fit_ap_resources_updated > 0
-                or self.bbssid_rows_parsed > 0
-                or self.lldp_rows_parsed > 0
-                or self.fit_ap_snapshot_status != FIT_AP_SNAPSHOT_STATUS_NOT_COLLECTED
-                or self.unauthenticated_status != "NOT_COLLECTED"
-            ):
-                persisted.append("FIT_AP")
+            else:
+                persisted.extend(fit_ap_persisted_components(
+                    self.fit_ap_snapshot_status, self.fit_ap_resources_updated, self.unauthenticated_status
+                ))
         if not failed and not self.success:
             if self.target_ap_uuid:
                 failed.append("AP_DETAIL")

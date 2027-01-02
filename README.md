@@ -1,5 +1,7 @@
 # NetConsole
 
+NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。 [V2](docs/architecture/netconsole-v2/README.md)
+
 简体中文 | [English](README_EN.md)
 
 [![Python 3.13](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)](https://www.python.org/) [![Windows desktop](https://img.shields.io/badge/desktop-Windows-0078D6?logo=windows&logoColor=white)](https://github.com/wxj183589/NetConsole)
@@ -47,6 +49,7 @@ IP、VLAN、拓扑与配置         AP 规划、车载资料、业务关系     
 ### 2. 网络与 WLAN 基础设施
 
 - 网络设备、分组、地址和连接信息管理
+- V2 设备台账的“复制为新建”仅在当前局点具备普通新建设备权限时开放，只预填有效设备的类型和组织。名称与主备地址需重新填写，不继承身份、凭据、采集证据、状态、任务或历史。复制只打开草稿，明确保存后才通过现有新建接口写入。
 - H3C/Comware SSH 采集与 AC/FIT-AP 资源管理
 - 交换机、接口、VLAN、链路和配置快照上下文
 - SNMP v1/v2c 只读基础识别；不提供 SNMPv3、通用 MIB/OID 平台或 SNMP Center
@@ -123,7 +126,7 @@ Infrastructure & Network Tooling 路线会持续补充更多厂商适配、交�
 
 ## 开发运行
 
-当前开发与构建目标为 Windows 11、CPython 3.13、Node.js 24 和 pnpm 11。下面的快速启动使用隔离测试根，不读取或修改正式业务数据。普通 `pnpm dev` 才使用持久化数据根，其规则见 [数据根](docs/storage/DATA_ROOT.md)。不要把运行数据、凭据或真实现场日志放入仓库。
+开发目标为 Windows 11、CPython 3.13、Node.js 24 和 pnpm 11.16.0。
 
 ```powershell
 # 1. 创建项目虚拟环境，并安装锁定的开发依赖
@@ -137,17 +140,15 @@ pnpm install --frozen-lockfile
 cd ..\desktop_electron
 pnpm install --frozen-lockfile
 
-# 3. 使用隔离测试数据启动 Electron 开发链
-pnpm dev:codex
 ```
 
-`pnpm dev:codex` 和 `pnpm smoke:dev` 使用 `<repository-parent>\test-data\NetConsole\<run-id>` 下的临时测试根，不读取正式业务根。需要持久保存开发数据且机器已配置数据根时，才使用 `pnpm dev`。Python 定向测试：
+V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。在 `apps/desktop_electron` 执行 `pnpm dev:v2-product`。回到仓库根目录运行定向测试。
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests\test_web_architecture.py tests\test_mesh_analysis_web_api.py -q
+.\.venv\Scripts\python.exe -m pytest tests\test_v2_integer_foundation.py tests\test_v2_product_tasks_history_exact.py -q
 ```
 
-提交前按 Change Impact 自动选择本地质量门；L4 或最终 `main` baseline 显式执行 FULL：
+提交前按 Change Impact 自动选择本地质量门；L4 或最终 `nc-v2` baseline 显式执行 FULL：
 
 ```powershell
 .\.venv\Scripts\python.exe -m scripts.quality.local_gate --mode auto

@@ -7,6 +7,12 @@ const healthType = (status?: GroundHealthStatus) => ({ HEALTHY: 'success', DEGRA
 const alive = (value?: boolean | null) => value == null ? '—' : value ? t('ground.v2.dynamic_221', '运行') : t('ground.v2.dynamic_222', '停止')
 const seconds = (value?: number | null) => value == null ? '—' : `${value.toFixed(1)} ${t('ground.v2.dynamic_223', '秒')}`
 const milliseconds = (value?: number | null) => value == null ? '—' : `${value.toFixed(1)} ms`
+
+function projectionDeferReason(code: string | undefined): string {
+  if (code === 'SYSLOG_PARSER_SPOOL_CORRUPT') return t('ground.v2.parser_spool_corrupt', '解析副本损坏，需从原始记录恢复')
+  if (code === 'SYSLOG_PARSER_SPOOL_READ_FAILED') return t('ground.v2.parser_spool_read_failed', '解析副本不可读，需从原始记录恢复')
+  return code || ''
+}
 </script>
 
 <template>
@@ -34,13 +40,26 @@ const milliseconds = (value?: number | null) => value == null ? '—' : `${value
         <article><span>{{ t('ground.v2.syslog_received_written_parsed', 'Syslog 接收 / 原始写入 / 解析') }}</span><strong>{{ health?.received ?? '—' }} / {{ health?.written ?? '—' }} / {{ health?.parsed ?? '—' }}</strong><small>{{ t('ground.v2.ingested', '入库') }} {{ health?.db_saved ?? '—' }} · {{ t('ground.v2.health_dropped', '丢弃') }} {{ health?.dropped ?? '—' }}</small></article>
         <article><span>UDP Receiver / Writer / Parser</span><strong>{{ alive(health?.receiver_alive) }} / {{ alive(health?.writer_alive) }} / {{ alive(health?.parser_alive) }}</strong><small>{{ health?.udp_listen_address || '—' }}</small></article>
         <article><span>Raw Queue</span><strong>{{ health?.memory_queue_size ?? '—' }} / {{ health?.memory_queue_capacity ?? '—' }}</strong></article>
+        <article v-if="health?.ingress_spool_limit_bytes || health?.ingress_gap_recorded || health?.ingress_spool_state === 'RECOVERY_REQUIRED'">
+          <span>{{ t('ground.v2.ingress_spool_budget', 'Syslog 入口暂存（不是原始档案）') }}</span>
+          <strong>{{ bytes(health.ingress_spool_bytes ?? 0) }} / {{ health.ingress_spool_limit_bytes ? bytes(health.ingress_spool_limit_bytes) : '—' }}</strong>
+          <small>{{ t('ground.v2.ingress_pending', '待原始落盘') }} {{ health?.ingress_spool_pending_count ?? '—' }} · {{ t('ground.v2.ingress_rejected', '本次拒收') }} {{ health?.ingress_spool_rejected_count ?? '—' }}</small>
+          <small v-if="health.ingress_spool_reason">{{ health.ingress_spool_reason }}</small>
+          <small v-if="health.ingress_gap_witness_failed" class="health-error">{{ t('ground.v2.ingress_gap_witness_failed', '磁盘未能保存缺口标记') }}</small>
+          <small v-if="health.ingress_gap_recorded || health.ingress_spool_rejected_count" class="health-error">{{ t('ground.v2.ingress_gap', '曾发生接收缺口，本轮不能完整归档') }}</small>
+          <small v-if="health.ingress_spool_state === 'RECOVERY_REQUIRED'" class="health-error">{{ t('ground.v2.ingress_recovery_required', '暂存记录未确认，已保留待核验') }}</small>
+        </article>
         <article><span>Parser Queue</span><strong>{{ health?.parser_queue_size ?? '—' }} / {{ health?.parser_queue_capacity ?? '—' }}</strong><small>{{ t('ground.v2.spool_pending', '待回放 Spool') }} {{ t('ground.v2.health_item_count', '{count} 个').replace('{count}', String(health?.disk_queue_count ?? '—')) }}</small></article>
         <article><span>{{ t('ground.v2.spool_disk', 'Spool / 磁盘') }}</span><strong>{{ health ? bytes(health.spool_bytes) : '—' }} / {{ health?.disk_usage_percent ?? '—' }}%</strong><small>{{ t('ground.v2.health_file_count', '{count} 个文件').replace('{count}', String(health?.spool_files ?? '—')) }} · {{ t('ground.v2.health_protection', '保护') }} {{ groundStatusLabel(health?.spool_guard_state) }}</small></article>
         <article><span>{{ t('ground.v2.last_write_segment', '最近写入 / 当前分段') }}</span><strong>{{ health?.last_write_time || '—' }}</strong><small>{{ health?.raw_file || '—' }} · {{ health ? bytes(health.raw_file_size) : '—' }}</small></article>
         <article><span>{{ t('ground.v2.write_fsync_latency', '写入 / fsync 延迟') }}</span><strong>{{ milliseconds(health?.raw_last_write_duration_ms) }} / {{ milliseconds(health?.durable_sync_latency_ms) }}</strong><small>{{ t('ground.v2.batch_average', '批次均值') }} {{ health ? bytes(health.raw_batch_bytes_avg) : '—' }}</small></article>
         <article><span>{{ t('ground.v2.udp_rate', 'UDP 平均接收速率') }}</span><strong>{{ health?.udp_receive_rate_per_second ?? '—' }} /s</strong><small>{{ t('ground.v2.unknown_source', '未知来源') }} {{ health?.udp_unidentified_count ?? '—' }}</small></article>
         <article><span>{{ t('ground.v2.raw_write_failed', '原始写入 / 失败') }}</span><strong>{{ health?.raw_records_written ?? '—' }} / {{ health?.raw_write_failed_count ?? '—' }}</strong><small>{{ health ? bytes(health.raw_bytes_written) : '—' }}</small></article>
-        <article><span>{{ t('ground.v2.database_pending_batch_duration', '数据库待写 / 批次耗时') }}</span><strong>{{ health?.database_pending_count ?? '—' }} / {{ milliseconds(health?.database_last_batch_duration_ms) }}</strong></article>
+        <article><span>{{ t('ground.v2.database_pending_batch_duration', '数据库待写 / 批次耗时') }}</span><strong>{{ health?.database_pending_count ?? '—' }} / {{ milliseconds(health?.database_last_batch_duration_ms) }}</strong>
+          <small v-if="health?.projection_index_state === 'CORRUPT'">{{ t('ground.v2.projection_index_corrupt', 'SQLite 报告投影索引损坏') }}</small>
+          <small v-if="health?.projection_backpressured">{{ t('ground.v2.projection_waiting', '解析暂停，等待当前批次确认') }}</small>
+          <small v-if="health?.projection_deferred_count">{{ t('ground.v2.projection_deferred', '已保留原始记录，待恢复解析') }}：{{ health.projection_deferred_count }} · {{ projectionDeferReason(health.projection_defer_reason) }}</small>
+        </article>
       </div>
     </section>
     <section class="content-card">

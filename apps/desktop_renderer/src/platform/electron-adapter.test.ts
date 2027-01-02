@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import type { NetConsoleDesktopBridge } from '../../../desktop_electron/src/shared/bridge'
+import type { DesktopRuntimeConfig, NetConsoleDesktopBridge } from '../../../desktop_electron/src/shared/bridge'
 import { createElectronAdapter } from './electron-adapter'
 
-function bridge(runtime = {
+function bridge(runtime: DesktopRuntimeConfig = {
   apiBaseUrl: 'http://127.0.0.1:43123',
   apiToken: 'electron-test-token-abcdefghijklmnopqrstuvwxyz',
 }): NetConsoleDesktopBridge {
@@ -99,4 +99,72 @@ describe('Electron platform adapter', () => {
   ])('rejects unsafe runtime config %#', async (runtime) => {
     await expect(createElectronAdapter(bridge(runtime)).getRuntimeConfig()).rejects.toThrow()
   })
+})
+
+describe('Electron integer TEST scope', () => {
+  const config = {
+    apiBaseUrl: 'http://127.0.0.1:43123',
+    apiToken: 'electron-test-token-abcdefghijklmnopqrstuvwxyz',
+  }
+
+  it('preserves both canonical site and launch IDs from the native bridge', async () => {
+    const runtime = { ...config, integerTest: { siteId: '9007199254740993', launchId: 'a'.repeat(32) } }
+    await expect(createElectronAdapter(bridge(runtime)).getRuntimeConfig()).resolves.toEqual(runtime)
+  })
+
+  it.each(['01', '9223372036854775808', '９'])('rejects an invalid integer site ID %s', async (siteId) => {
+    const runtime = { ...config, integerTest: { siteId, launchId: 'a'.repeat(32) } }
+    await expect(createElectronAdapter(bridge(runtime)).getRuntimeConfig()).rejects.toThrow()
+  })
+})
+
+it('keeps the trusted persistent scope distinct and rejects a mixed TEST binding', async () => {
+  const runtime = {
+    apiBaseUrl: 'http://127.0.0.1:43123',
+    apiToken: 'electron-test-token-abcdefghijklmnopqrstuvwxyz',
+    integerPersistentReadOnly: { siteId: '9007199254740993', launchId: '9'.repeat(32) },
+  }
+  await expect(createElectronAdapter(bridge(runtime)).getRuntimeConfig()).resolves.toEqual(runtime)
+  await expect(createElectronAdapter(bridge({ ...runtime, integerTest: runtime.integerPersistentReadOnly }))
+    .getRuntimeConfig()).rejects.toThrow()
+})
+
+it('preserves only exact approved V2 native collection scopes', async () => {
+  const runtime = {
+    apiBaseUrl: 'http://127.0.0.1:43123',
+    apiToken: 'electron-test-token-abcdefghijklmnopqrstuvwxyz',
+    integerPersistentReadOnly: { siteId: '9007199254740993', launchId: '9'.repeat(32) },
+    v2NativeCollectionScopes: [
+      { operation: 'fit-ap' as const, deviceId: '41', addressId: '43' },
+      { operation: 'switch-port-inventory' as const, deviceId: '51', addressId: '53' },
+      { operation: 'ac-fit-ap-resources' as const, deviceId: '61', addressId: '63' },
+      { operation: 'device-diagnostic' as const, deviceId: '71', addressId: '73' },
+    ],
+  }
+  await expect(createElectronAdapter(bridge(runtime)).getRuntimeConfig()).resolves.toEqual(runtime)
+  await expect(createElectronAdapter(bridge({ ...runtime, v2NativeCollectionScopes: [{
+    operation: 'fit-ap' as const, deviceId: '0', addressId: '43',
+  }] })).getRuntimeConfig()).rejects.toThrow()
+})
+
+it('accepts the V2 device diagnostic runtime capability', async () => {
+  const runtime = {
+    apiBaseUrl: 'http://127.0.0.1:43123',
+    apiToken: 'electron-test-token-abcdefghijklmnopqrstuvwxyz',
+    integerPersistentReadOnly: { siteId: '8', launchId: 'a'.repeat(32) },
+    v2LocalSshConfiguration: true as const,
+    v2RuntimeCollectionOperations: ['device-diagnostic' as const],
+  }
+  await expect(createElectronAdapter(bridge(runtime)).getRuntimeConfig()).resolves.toEqual(runtime)
+})
+
+it('accepts Mesh-Link cycle capability only alongside trusted integer runtime owner and local SSH configuration',async()=>{
+  const runtime={apiBaseUrl:'http://127.0.0.1:43123',apiToken:'electron-test-token-abcdefghijklmnopqrstuvwxyz',integerPersistentReadOnly:{siteId:'8',launchId:'a'.repeat(32)},
+    v2MeshCycle:true as const,v2LocalSshConfiguration:true as const,v2RuntimeCollectionOperations:['mr-mesh-link' as const]}
+  await expect(createElectronAdapter(bridge(runtime)).getRuntimeConfig()).resolves.toEqual(runtime)
+  const radioRuntime = { ...runtime, v2RuntimeCollectionOperations: ['mr-radio-statistics' as const] }
+  await expect(createElectronAdapter(bridge(radioRuntime)).getRuntimeConfig()).resolves.toEqual(radioRuntime)
+  await expect(createElectronAdapter(bridge({...runtime,v2RuntimeCollectionOperations:['fit-ap' as const]})).getRuntimeConfig()).rejects.toThrow()
+  await expect(createElectronAdapter(bridge({...runtime,v2LocalSshConfiguration:undefined})).getRuntimeConfig()).rejects.toThrow()
+  await expect(createElectronAdapter(bridge({...runtime,integerPersistentReadOnly:undefined})).getRuntimeConfig()).rejects.toThrow()
 })

@@ -5,6 +5,8 @@ description: "NetConsole README、docs、架构说明、REFACTOR_MAP、Job/Expor
 
 # 目标
 
+NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。 首查 `docs/architecture/netconsole-v2/V2-INTEGER-FOUNDATION.md` 与产品入口。AOCI 仅辅助定位，不控制流程或自动化。
+
 根据当前代码、测试和 diff 同步项目文档，清楚区分已完成、兼容层、shadow、部分迁移、未迁移和规划，不把历史方案写成现实。
 
 # 触发与反例

@@ -92,7 +92,7 @@ describe('Web route ownership', () => {
       navigationId: 'device-console',
       featureId: 'module.console',
       moduleId: 'console',
-      workspace: { identity: 'resource', resourceQuery: ['site_id', 'device_uuid'], cache: true, allowDuplicate: false },
+      workspace: { identity: 'resource', resourceQuery: ['site_id', 'device_uuid', 'terminal_device'], cache: true, allowDuplicate: false },
     })
   })
 

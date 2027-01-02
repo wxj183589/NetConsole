@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
 from netconsole.services.site_manager import SiteManager
+from netconsole.utils.text_encoding import read_text_with_fallback
 from netconsole.models.api.ac_management import AcApDetailDTO, AcRadioDTO
 from netconsole.models.api.ac_mesh_link import (
     AcMeshApDTO,
@@ -252,6 +253,25 @@ class AcMeshLinkQueryService:
             ]
         items.sort(key=lambda item: self._link_sort_key(item, sort_by), reverse=sort_order == "desc")
         return self._page_links(items, page, page_size)
+
+    def list_all_current_links(self, site_id: str) -> list[AcMeshLinkRecordDTO]:
+        """Read one complete current snapshot for internal relation consumers."""
+        db_path = self._snapshot_db_path(site_id)
+        if not db_path.is_file():
+            return []
+        with closing(self._connect(db_path)) as conn:
+            # Keep the selected snapshot and its links together even during retention cleanup.
+            conn.execute("BEGIN")
+            row = self._snapshot_row(conn, None)
+            if row is None:
+                return []
+            raw_rows = self._snapshot_link_rows(conn, int(row["id"]))
+        if not raw_rows:
+            return []
+        snapshot = self._snapshot_dto(site_id, dict(row), self._device_rows(site_id))
+        items = self._link_rows(site_id, snapshot=snapshot, raw_rows=raw_rows)
+        items.sort(key=lambda item: self._link_sort_key(item, "mr_name"))
+        return items
 
     def current_links_for_fit_ap(
         self, site_id: str, *, controller_id: str, ap_id: str,
@@ -565,10 +585,42 @@ class AcMeshLinkQueryService:
             if not self._table_exists(conn, "vehicle_mr_online_links"):
                 return [], 0
             device = next((item for item in devices if item.uuid == mr.mr_id), None)
-            # Exact persisted names/MAC only; final filtering uses the same MR resolver as current rows.
-            clauses = ["(peer_name = ? OR peer_name = ? OR peer_mac = ?)"]
-            params: list[object] = [mr.mr_name, device.system_name if device else mr.mr_name,
-                                    mr.mr_mac or "__missing_mac__"]
+            observed_mac = _normalize_vehicle_mac(mr.mr_mac)
+            registered_mac = device.mac_address if device else None
+            history_mac = observed_mac or registered_mac
+            names = (mr.mr_name, device.system_name if device else mr.mr_name)
+            if history_mac:
+                conn.create_function("mesh_peer_mac", 1, _normalize_vehicle_mac, deterministic=True)
+                clauses = [
+                    "(mesh_peer_mac(peer_mac) = ? OR (TRIM(COALESCE(peer_mac, '')) = ''"
+                    " AND (peer_name = ? OR peer_name = ?)))"
+                ]
+                params: list[object] = [history_mac, *names]
+            else:
+                clauses = ["(peer_name = ? OR peer_name = ?)"]
+                params = list(names)
+            if registered_mac and not observed_mac:
+                # An absent current link leaves the catalog as the identity source.
+                # Apply its existing resolution rules before COUNT and pagination.
+                unique_names = {
+                    name for name in names if name and sum(
+                        name.casefold() in {item.name.casefold(), item.system_name.casefold()}
+                        for item in devices
+                    ) == 1
+                }
+
+                def matches_registered_mr(peer_name: str | None, peer_mac: str | None) -> bool:
+                    if not str(peer_mac or "").strip():
+                        return peer_name in unique_names
+                    match = self._match_mr_device(
+                        {"peer_name": peer_name, "peer_mac": peer_mac},
+                        devices,
+                        _parse_train_identity(peer_name or ""),
+                    )
+                    return match is not None and match.uuid == mr.mr_id
+
+                conn.create_function("matches_registered_mr", 2, matches_registered_mr, deterministic=True)
+                clauses.append("matches_registered_mr(peer_name, peer_mac)")
             if start_time:
                 datetime.fromisoformat(start_time)
                 clauses.append("COALESCE(NULLIF(ac_time, ''), created_at) >= ?")
@@ -670,7 +722,8 @@ class AcMeshLinkQueryService:
                 SELECT snapshot.*, session.ac_device_id, session.ac_name
                 FROM vehicle_mr_online_snapshots snapshot
                 LEFT JOIN vehicle_mr_online_sessions session ON session.session_id = snapshot.session_id
-                ORDER BY snapshot.local_time DESC, snapshot.id DESC LIMIT ? OFFSET ?
+                ORDER BY COALESCE(NULLIF(snapshot.local_time, ''), snapshot.created_at) DESC,
+                         snapshot.id DESC LIMIT ? OFFSET ?
                 """,
                 (size, (current - 1) * size),
             ).fetchall()
@@ -685,13 +738,34 @@ class AcMeshLinkQueryService:
     def list_latest_snapshots_by_controller(
         self, site_id: str
     ) -> list[AcMeshSnapshotDTO]:
-        page = self.list_recent_snapshots(
-            site_id,
-            page=1,
-            page_size=100,
-        )
+        db_path = self._snapshot_db_path(site_id)
+        if not db_path.is_file():
+            return []
+        with closing(self._connect(db_path)) as conn:
+            if not self._table_exists(conn, "vehicle_mr_online_snapshots"):
+                return []
+            rows = conn.execute(
+                """
+                SELECT *
+                FROM (
+                    SELECT snapshot.*, session.ac_device_id, session.ac_name,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY COALESCE(CAST(session.ac_device_id AS TEXT), '')
+                               ORDER BY COALESCE(NULLIF(snapshot.local_time, ''), snapshot.created_at) DESC,
+                                        snapshot.id DESC
+                           ) AS controller_rank
+                    FROM vehicle_mr_online_snapshots snapshot
+                    LEFT JOIN vehicle_mr_online_sessions session
+                        ON session.session_id = snapshot.session_id
+                ) ranked
+                WHERE controller_rank = 1
+                ORDER BY COALESCE(NULLIF(local_time, ''), created_at) DESC, id DESC
+                """
+            ).fetchall()
+        devices = self._device_rows(site_id)
         latest: dict[str, AcMeshSnapshotDTO] = {}
-        for snapshot in page.items:
+        for row in rows:
+            snapshot = self._snapshot_dto(site_id, dict(row), devices)
             latest.setdefault(str(snapshot.controller_id or ""), snapshot)
         return list(latest.values())
 
@@ -715,7 +789,15 @@ class AcMeshLinkQueryService:
             return AcMeshRawTailDTO(message="暂无 Mesh-Link 快照。")
         raw_path = self._raw_path(site_id, snapshot)
         if raw_path.is_file():
-            lines = raw_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            try:
+                lines = read_text_with_fallback(raw_path, replace_on_failure=False).splitlines()
+            except ValueError:
+                return AcMeshRawTailDTO(
+                    snapshot_id=snapshot.id,
+                    source_reference=self._raw_reference(site_id, snapshot),
+                    updated_at=snapshot.collected_at,
+                    message="现有 AC Mesh-Link 原始回显编码无法识别，未返回损坏文本。",
+                )
             selected = lines[-max(1, min(int(limit), 300)) :]
             return AcMeshRawTailDTO(
                 snapshot_id=snapshot.id,
@@ -886,11 +968,7 @@ class AcMeshLinkQueryService:
             with closing(self._connect(db_path)) as conn:
                 if not self._table_exists(conn, "vehicle_mr_online_links"):
                     return []
-                rows = conn.execute(
-                    "SELECT * FROM vehicle_mr_online_links WHERE snapshot_id = ? ORDER BY id",
-                    (snapshot.id,),
-                ).fetchall()
-            raw_rows = [dict(row) for row in rows]
+                raw_rows = self._snapshot_link_rows(conn, snapshot.id)
         if preloaded is None:
             devices = self._mr_devices(site_id)
             identity_query = ApIdentityQueryService(
@@ -1227,21 +1305,33 @@ class AcMeshLinkQueryService:
         if not db_path.is_file():
             return None
         with closing(self._connect(db_path)) as conn:
-            if not self._table_exists(conn, "vehicle_mr_online_snapshots"):
-                return None
-            clause = "WHERE snapshot.id = ?" if snapshot_id is not None else ""
-            params = (int(snapshot_id),) if snapshot_id is not None else ()
-            row = conn.execute(
-                f"""
-                SELECT snapshot.*, session.ac_device_id, session.ac_name
-                FROM vehicle_mr_online_snapshots snapshot
-                LEFT JOIN vehicle_mr_online_sessions session ON session.session_id = snapshot.session_id
-                {clause}
-                ORDER BY snapshot.local_time DESC, snapshot.id DESC LIMIT 1
-                """,
-                params,
-            ).fetchone()
+            row = self._snapshot_row(conn, snapshot_id)
         return self._snapshot_dto(site_id, dict(row), self._device_rows(site_id)) if row else None
+
+    def _snapshot_row(self, conn: sqlite3.Connection, snapshot_id: int | None) -> sqlite3.Row | None:
+        if not self._table_exists(conn, "vehicle_mr_online_snapshots"):
+            return None
+        clause = "WHERE snapshot.id = ?" if snapshot_id is not None else ""
+        params = (int(snapshot_id),) if snapshot_id is not None else ()
+        return conn.execute(
+            f"""
+            SELECT snapshot.*, session.ac_device_id, session.ac_name
+            FROM vehicle_mr_online_snapshots snapshot
+            LEFT JOIN vehicle_mr_online_sessions session ON session.session_id = snapshot.session_id
+            {clause}
+            ORDER BY COALESCE(NULLIF(snapshot.local_time, ''), snapshot.created_at) DESC,
+                     snapshot.id DESC LIMIT 1
+            """,
+            params,
+        ).fetchone()
+
+    @staticmethod
+    def _snapshot_link_rows(conn: sqlite3.Connection, snapshot_id: int) -> list[dict[str, object]]:
+        rows = conn.execute(
+            "SELECT * FROM vehicle_mr_online_links WHERE snapshot_id = ? ORDER BY id",
+            (snapshot_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def _snapshot_dto(
         self,

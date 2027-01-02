@@ -1472,10 +1472,7 @@ class RailTransitBaseDataQueryService:
     def list_relations(
         self, site_id: str, *, query: str = "", page: int = 1, page_size: int = 50
     ) -> RailTransitRelationPageDTO:
-        try:
-            links = self.mesh_query.list_current_links(site_id, page=1, page_size=200).items
-        except (OSError, ValueError, sqlite3.Error):
-            links = []
+        links = self.mesh_query.list_all_current_links(site_id)
         items = [
             RailTransitRelationDTO(
                 mr_id=item.mr_device_id or item.mr_id,
@@ -1524,11 +1521,11 @@ class RailTransitBaseDataQueryService:
             except (OSError, ValueError, sqlite3.Error):
                 pass
             try:
-                for link in self.mesh_query.list_current_links(site_id, page=1, page_size=200).items:
+                for link in self.mesh_query.list_all_current_links(site_id):
                     for key in (self._mac_key(link.peer_ap_mac), link.peer_ap_name.casefold()):
                         if key:
                             links_by_ap[key].append(link)
-            except (OSError, ValueError, sqlite3.Error):
+            except (OSError, ValueError, sqlite3.Error, TypeError):
                 pass
         result: list[TracksideApDTO] = []
         identity_query: ApIdentityQueryService | None = None
@@ -2639,7 +2636,7 @@ class RailTransitBaseDataQueryService:
         if not path.is_file():
             return []
         with closing(self._connect(path)) as conn:
-            return self._select_rows(conn, table, fields)
+            return self._select_rows(conn, table, fields, site_id=site_id)
 
     @staticmethod
     def _connect(path: Path) -> sqlite3.Connection:
@@ -2650,7 +2647,13 @@ class RailTransitBaseDataQueryService:
         return conn
 
     @staticmethod
-    def _select_rows(conn: sqlite3.Connection, table: str, fields: Iterable[str]) -> list[dict[str, Any]]:
+    def _select_rows(
+        conn: sqlite3.Connection,
+        table: str,
+        fields: Iterable[str],
+        *,
+        site_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
         if not exists:
             return []
@@ -2659,7 +2662,12 @@ class RailTransitBaseDataQueryService:
         if not selected:
             return []
         sql = ", ".join(f'"{field}"' for field in selected)
-        return [dict(row) for row in conn.execute(f'SELECT {sql} FROM "{table}"')]
+        statement = f'SELECT {sql} FROM "{table}"'
+        parameters: tuple[str, ...] = ()
+        if site_id is not None and "site_id" in columns:
+            statement += ' WHERE "site_id" = ?'
+            parameters = (site_id,)
+        return [dict(row) for row in conn.execute(statement, parameters)]
 
     def _site_meta(self, site_id: str) -> dict[str, Any]:
         path = self.paths.site_dir(site_id) / "site_meta.json"

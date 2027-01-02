@@ -22,10 +22,17 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from types import MappingProxyType
+from typing import Any, Callable, Iterator, Mapping
 
+from netconsole.services.ground_unattended.byte_digest import file_sha256 as _file_sha256
 from netconsole.core.ping.fping_v5_models import FpingV5Sample
-from netconsole.core.ping.fping_v5_runner import run_fping_v5_json
+from netconsole.core.ping.fping_v5_runner import (
+    FpingOutputError, FpingProcessExitUnconfirmed, run_fping_v5_json,
+)
+from netconsole.core.v2_collection_engine import CollectionMode
+from netconsole.core.v2_identity_contract import StreamKey
+from netconsole.services.ground_unattended.quick_ping_v2 import QuickPingOutputScope, QuickPingV2Output
 from netconsole.core.paths import PathResolver
 from netconsole.core.startup_detailed_profile import startup_profile
 from netconsole.core.tool_path_resolver import resolve_network_tool
@@ -290,6 +297,7 @@ class QuickPingRun:
     _target_threads: dict[str, threading.Thread] = field(default_factory=dict, repr=False)
     _stop_event: threading.Event = field(default_factory=threading.Event, repr=False)
     _time_limit_reached: bool = field(default=False, repr=False)
+    _terminal_persistence_unconfirmed: bool = field(default=False, repr=False)
     _thread: threading.Thread | None = field(default=None, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
     _persistence_lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
@@ -298,6 +306,7 @@ class QuickPingRun:
     _loss_trackers: dict[str, PingLossTracker] = field(default_factory=dict, repr=False)
     _pending_loss_events: list[dict[str, Any]] = field(default_factory=list, repr=False)
     _fping_path: Path | None = field(default=None, repr=False)
+    _v2_streams: Mapping[str, StreamKey] = field(default_factory=dict, repr=False)
 
     def as_dict(self) -> dict[str, Any]:
         with self._lock:
@@ -347,6 +356,7 @@ class QuickPingService:
         max_active_runs: int = 4,
         repository: GroundUnattendedRepository | None = None,
         persist_interval_seconds: float = 1.0,
+        v2_output: QuickPingV2Output | None = None,
     ) -> None:
         if not site_id or Path(site_id).name != site_id or "/" in site_id or "\\" in site_id:
             raise ValueError("invalid quick ping site id")
@@ -354,6 +364,11 @@ class QuickPingService:
             raise ValueError(f"max_active_runs must be between 1 and {MAX_QUICK_PING_ACTIVE_RUNS}")
         self.site_id = site_id
         self.output_root = Path(output_root)
+        self.v2_output = v2_output
+        if v2_output is not None:
+            v2_output.guard(site_id, self.output_root)
+            if runner is not run_fping_v5_json:
+                raise ValueError("V2 Quick Ping requires the bytes-capable fping runner")
         self.runner = runner
         self.paths = paths
         self.max_active_runs = int(max_active_runs)
@@ -367,6 +382,7 @@ class QuickPingService:
         with startup_profile().stage("ground.quick_ping_restore"):
             self._restore_runs()
         self._maintenance_stop = threading.Event()
+        self._unconfirmed_child_exit = threading.Event()
         self._maintenance_thread: threading.Thread | None = None
         if self.repository is not None:
             self._maintenance_thread = threading.Thread(
@@ -383,6 +399,8 @@ class QuickPingService:
         run_date: str | None = None,
         config: QuickPingConfig | None = None,
     ) -> str:
+        if self.v2_output is not None:
+            self.v2_output.guard(self.site_id, self.output_root)
         config = config or QuickPingConfig()
         if len(targets) > MAX_QUICK_PING_TARGETS:
             raise QuickPingError(
@@ -404,6 +422,16 @@ class QuickPingService:
             datetime.strptime(date_value, "%Y-%m-%d")
         except ValueError as exc:
             raise QuickPingError("QUICK_PING_RUN_DATE_INVALID", "run_date 必须为 YYYY-MM-DD") from exc
+        v2_run_id: str | None = None
+        v2_streams: Mapping[str, StreamKey] = {}
+        if self.v2_output is not None:
+            v2_run_id = f"quick-ping-{uuid.uuid4().hex}"
+            v2_streams = MappingProxyType({
+                target.target_ip: self.v2_output.prepare_stream(
+                    QuickPingOutputScope(self.site_id, v2_run_id, target.mr_id, target.target_ip, target.address_role)
+                )
+                for target in normalized
+            })
         fping_path: Path | None = None
         if self.runner is run_fping_v5_json and self.paths is not None:
             resolution = resolve_network_tool("fping", self.paths)
@@ -415,6 +443,8 @@ class QuickPingService:
                 )
             fping_path = resolution.effective_path
         with self._lock:
+            if self._maintenance_stop.is_set():
+                raise QuickPingError("QUICK_PING_SHUTDOWN", "快速 Ping 服务正在关闭", status_code=503)
             self._recover_reservations()
             for cached_id in list(self._runs):
                 self.status(cached_id)
@@ -422,7 +452,7 @@ class QuickPingService:
             active = len(active_runs)
             if active >= self.max_active_runs:
                 raise QuickPingError("QUICK_PING_ACTIVE_LIMIT", "快速 Ping 活动任务数已达到上限", status_code=409)
-            run_id = f"quick-ping-{uuid.uuid4().hex}"
+            run_id = v2_run_id or f"quick-ping-{uuid.uuid4().hex}"
             self._reserve_ips(run_id, [target.target_ip for target in normalized])
             run = QuickPingRun(
                 run_id=run_id,
@@ -431,6 +461,7 @@ class QuickPingService:
                 targets=tuple(normalized),
                 config=config,
                 _fping_path=fping_path,
+                _v2_streams=v2_streams,
                 started_at=_now(),
                 target_stats={target.target_ip: QuickPingStats() for target in normalized},
                 target_runtime={target.target_ip: {"state": "QUEUED", "started_at": "", "ended_at": "", "error": ""} for target in normalized},
@@ -711,18 +742,30 @@ class QuickPingService:
                 result["total"] = total
         return result
 
-    def close(self) -> None:
-        self._maintenance_stop.set()
-        if self._maintenance_thread is not None:
-            self._maintenance_thread.join(timeout=5)
+    def close(self, *, wait_seconds: float = 5.0) -> None:
+        deadline = time.monotonic() + max(0.0, float(wait_seconds))
         with self._lock:
-            active_runs = [run for run in self._runs.values() if run._thread is not None and run._thread.is_alive()]
-        for run in active_runs:
-            if run.state in {"RUNNING", "STOPPING"}:
-                try:
-                    self.stop(run.run_id)
-                except QuickPingError:
-                    continue
+            self._maintenance_stop.set()
+            runs = tuple(self._runs.values())
+        for run in runs:
+            if run._thread is not None and run._thread.is_alive() and run.state in {
+                "QUEUED", "STARTING", "RUNNING", "STOPPING"
+            }:
+                # Signal every locally owned run before spending the shared
+                # wait budget on any one child.
+                self.stop(run.run_id, wait_seconds=0)
+        threads = [self._maintenance_thread, *(run._thread for run in runs)]
+        for thread in threads:
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        if self._unconfirmed_child_exit.is_set() or any(
+            thread is not None and thread.is_alive() for thread in threads
+        ) or any(
+            target.get("_close_confirmed") is False for run in runs for target in run.target_runtime.values()
+        ):
+            raise RuntimeError("Quick Ping child exit or Raw drain was not confirmed")
+        if any(run._terminal_persistence_unconfirmed for run in runs):
+            raise RuntimeError("Quick Ping terminal persistence was not confirmed")
 
     def _reserve_ips(self, run_id: str, ips: list[str]) -> None:
         with self._reservation_guard:
@@ -753,12 +796,13 @@ class QuickPingService:
         for local in list(self._runs.values()):
             if local._thread is not None and not local._thread.is_alive():
                 confirmed = [ip for ip, runtime in local.target_runtime.items() if runtime.get("_close_confirmed")]
-                if confirmed:
+                if confirmed or local._terminal_persistence_unconfirmed:
                     self._write_manifest(local)
                     self._persist_run(local, event_type="FINALIZE_RETRIED", force=True)
                     for ip in confirmed:
                         self._release_ip(local.run_id, ip)
                         local.target_runtime[ip].pop("_close_confirmed", None)
+                    local._terminal_persistence_unconfirmed = False
         rows = self.repository.quick_ping_reservations()
         interrupted: dict[str, list[str]] = {}
         for row in rows:
@@ -821,7 +865,8 @@ class QuickPingService:
                 run.state = "STOPPING"
                 states = {value["state"] for value in run.target_runtime.values()}
                 terminal = "FAILED" if "FAILED" in states else "CANCELLED" if "CANCELLED" in states else "COMPLETED"
-                if run._time_limit_reached:
+                if (run._time_limit_reached and "FAILED" not in states
+                        and not any(v.get("raw_failed") for v in run.target_runtime.values())):
                     terminal = "TIME_LIMIT"
         except Exception as exc:
             run._stop_event.set()
@@ -860,6 +905,7 @@ class QuickPingService:
                         self._write_manifest(run)
                         self._persist_run(run, event_type="FAILED", force=True)
                     except Exception as retry_error:
+                        run._terminal_persistence_unconfirmed = True
                         self._storage_error(run.run_id, "QUICK_PING_PERSISTENCE_FAILED", str(retry_error))
 
     def _run_target(self, run: QuickPingRun, target: QuickPingTarget, compressor: _QuickPingCompressionWorker) -> None:
@@ -882,6 +928,26 @@ class QuickPingService:
                     if self.repository is not None:
                         self.repository.record_quick_ping_child(run.run_id, ip, process.pid, identity)
                 kwargs["process_observer"] = observe
+            if self.v2_output is not None:
+                output = self.v2_output
+                output.guard(run.site_id, self.output_root)
+                commit = output.bind(
+                    QuickPingOutputScope(run.site_id, run.run_id, target.mr_id, ip, target.address_role),
+                    admitted_stream=run._v2_streams[ip],
+                )
+                with run._lock:
+                    runtime.update(raw_received=0, raw_persisted=0, raw_failed=False, mode=output.mode.value)
+
+                def persist_line(payload: bytes, *parser_inputs) -> None:
+                    with run._lock:
+                        runtime["raw_received"] += 1
+                    commit(payload, *parser_inputs)
+                    with run._lock:
+                        runtime["raw_persisted"] += 1
+
+                key = "persist_timed_output" if output.persist_timed is not None else "persist_output"
+                kwargs[key] = persist_line
+                kwargs["parse_output"] = output.mode is CollectionMode.STANDARD
             with run._lock:
                 runtime["state"] = "RUNNING"
             self._persist_run(run, event_type="TARGET_RUNNING", force=True)
@@ -895,16 +961,30 @@ class QuickPingService:
                 self._record_sample(run, writer, sample)
             if run._target_stops[ip].is_set():
                 terminal = "CANCELLED"
+        except FpingProcessExitUnconfirmed as exc:
+            self._unconfirmed_child_exit.set()
+            closed, terminal, error = False, "FAILED", str(exc)
+            with run._lock:
+                if runtime.get("raw_received", 0) > runtime.get("raw_persisted", 0):
+                    runtime["raw_failed"] = True
+        except FpingOutputError as exc:
+            with run._lock:
+                runtime["raw_failed"] = True
+            terminal, error = "FAILED", str(exc)
         except Exception as exc:
             terminal = "CANCELLED" if run._target_stops[ip].is_set() else "FAILED"
             error = f"{type(exc).__name__}: {exc}"
         finally:
             try:
                 close = getattr(stream, "close", None)
-                if callable(close):
-                    close()
-                writer.close()
+                try:
+                    if callable(close):
+                        close()
+                finally:
+                    writer.close()
             except Exception as exc:
+                if isinstance(exc, FpingProcessExitUnconfirmed):
+                    self._unconfirmed_child_exit.set()
                 closed, terminal, error = False, "FAILED", f"runner/writer close failed: {exc}"
             with run._lock:
                 runtime.update(state=terminal, ended_at=_now(), error=error)
@@ -1134,6 +1214,14 @@ class QuickPingService:
             "sample": sample.as_dict(),
         }
         with run._lock:
+            # Publish results only after this writer accepts and flushes the
+            # record; this legacy buffer flush is not an fsync receipt.
+            writer.write(payload, sample.ts)
+            current = Path(writer.paths[-1])
+            relative = current.relative_to(self.output_root).as_posix()
+            if relative != run._active_segment_paths.get(target.target_ip):
+                run.segment_paths.append(relative)
+                run._active_segment_paths[target.target_ip] = relative
             run.stats.add(sample)
             run.target_stats[target.target_ip].add(sample)
             try:
@@ -1167,12 +1255,6 @@ class QuickPingService:
             run.recent_samples.append(payload)
             if len(run.recent_samples) > 256:
                 del run.recent_samples[:-256]
-            writer.write(payload, sample.ts)
-            current = Path(writer.paths[-1])
-            relative = current.relative_to(self.output_root).as_posix()
-            if relative != run._active_segment_paths.get(target.target_ip):
-                run.segment_paths.append(relative)
-                run._active_segment_paths[target.target_ip] = relative
         self._persist_run(run)
 
     def _persist_run(self, run: QuickPingRun, *, event_type: str = "", force: bool = False) -> None:
@@ -1559,14 +1641,6 @@ def _dedupe_targets(targets: list[QuickPingTarget] | tuple[QuickPingTarget, ...]
 def _safe_segment(value: str) -> str:
     value = "".join(char if char.isalnum() or char in "._-" else "_" for char in str(value))
     return value[:160] or "unknown"
-
-
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _timestamp_hour(value: str) -> str:

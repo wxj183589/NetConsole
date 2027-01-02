@@ -1,8 +1,21 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
+
+
+CancelCallback = Callable[[], bool]
+
+
+class ExportCancelled(RuntimeError):
+    pass
+
+
+def check_export_cancelled(should_cancel: CancelCallback | None) -> None:
+    if should_cancel and should_cancel():
+        raise ExportCancelled("导出已取消")
 
 
 @dataclass(frozen=True, init=False)

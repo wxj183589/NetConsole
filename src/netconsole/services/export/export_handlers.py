@@ -67,6 +67,7 @@ GENERIC_EXPORT_TASK_TYPES = {
     "car_network_point_table",
     "command_reference_markdown",
     "vehicle_mr_history_xlsx",
+    "v2_vehicle_quality_xlsx",
     "ground_history_csv",
     "trackside_ap_base_xlsx",
     "ap_design_xlsx",
@@ -83,6 +84,16 @@ def run_generic_export_handler(job: ExportJob, progress_callback: ProgressCallba
     output_path = Path(job.output_path)
     tmp_path.parent.mkdir(parents=True, exist_ok=True)
     row_count = 0
+    if job.job_type == "v2_vehicle_quality_xlsx":
+        from netconsole.backend.v2_vehicle_quality_workbook import render_vehicle_quality_report
+
+        report = render_vehicle_quality_report(Path(payload["snapshot_path"]), payload["snapshot_sha256"], tmp_path,
+                                                should_cancel=should_cancel)
+        if should_cancel and should_cancel():
+            raise ExportCancelled("导出已取消")
+        replace_output(tmp_path, output_path)
+        return {"path": str(output_path), "row_count": report.row_count,
+                "size_bytes": report.size_bytes, "sha256": report.sha256}
     if job.job_type == "table_xlsx":
         row_count = export_table_xlsx(tmp_path, payload, progress_callback, should_cancel)
     elif job.job_type == "multi_sheet_xlsx":
@@ -133,11 +144,14 @@ def run_generic_export_handler(job: ExportJob, progress_callback: ProgressCallba
     elif job.job_type == "command_reference_markdown":
         row_count = export_command_reference_markdown(tmp_path, payload, progress_callback, should_cancel)
     elif job.job_type == "ground_history_csv":
-        from netconsole.services.ground_unattended.history_export import export_ground_archive_syslog, export_ground_history_csv, export_ground_history_json
-
-        exporter = {"json": export_ground_history_json, "syslog_zip": export_ground_archive_syslog}.get(
-            payload.get("output_format"), export_ground_history_csv,
+        from netconsole.services.ground_unattended.history_export import (
+            export_ground_archive_syslog, export_ground_history_csv,
+            export_ground_history_json, export_vehicle_quality_history_csv,
         )
+
+        exporter = export_vehicle_quality_history_csv if payload.get("vehicle_quality_report") else {
+            "json": export_ground_history_json, "syslog_zip": export_ground_archive_syslog,
+        }.get(payload.get("output_format"), export_ground_history_csv)
         row_count = exporter(tmp_path, payload, progress_callback, should_cancel)
     elif job.job_type == "vehicle_mr_history_xlsx":
         row_count = export_vehicle_mr_history_xlsx(tmp_path, payload, progress_callback, should_cancel)

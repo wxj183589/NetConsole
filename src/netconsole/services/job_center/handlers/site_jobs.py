@@ -9,6 +9,7 @@ from netconsole.services.site_lifecycle import (
     SiteCleanupApplicationService,
 )
 from netconsole.services.site_retention import SiteRetentionService
+from netconsole.services.site_import_scope import verify_site_import_scope
 from netconsole.services.site_operation_authority import require_site_operation
 from netconsole.services.storage_production_authority import StorageAuthorityError
 from netconsole.services.site_storage import (
@@ -204,6 +205,7 @@ def site_export(context: JobContext) -> dict[str, object]:
             ),
             check_cancel=context.check_cancelled,
             progress=context.progress,
+            **({"exporting_task_id": context.job_id} if package_type == "collection_return" else {}),
         )
     except SiteStorageError as exc:
         context.structured_progress(
@@ -265,6 +267,10 @@ def site_migration(context: JobContext) -> dict[str, object]:
 def site_import(context: JobContext) -> dict[str, object]:
     context.check_cancelled()
     _require_operation(context, "SITE_IMPORT")
+    scope = context.params.get("site_import_scope")
+    def verify_scope() -> None:
+        verify_site_import_scope(context.paths, scope)
+
     sites = SiteApplicationService(context.paths)
     result = SitePackageService(context.paths, sites).import_site(
         Path(str(context.params.get("package_path") or "")),
@@ -274,6 +280,9 @@ def site_import(context: JobContext) -> dict[str, object]:
         raw_only=bool(context.params.get("raw_only")),
         engineering_preview_token=str(context.params.get("engineering_preview_token") or ""),
         check_cancel=context.check_cancelled,
+        verify_scope=verify_scope if "site_import_scope" in context.params else None,
+        **({"return_authority": context.params["return_authority"]}
+           if context.params.get("return_authority") is not None else {}),
         conflict_resolutions=[
             item
             for item in context.params.get("conflict_resolutions", [])

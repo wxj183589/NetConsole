@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 import hashlib
@@ -418,6 +419,7 @@ class EffectiveTracksideApScope:
     )
     optical_problem_counts: dict[str, int] = field(default_factory=dict)
     maintenance_station_ids: set[str] = field(default_factory=set)
+    _plan_warnings_by_name: dict[str, tuple[str, ...]] = field(default_factory=dict, repr=False)
 
     @property
     def eligible_station_ids(self) -> set[str]:
@@ -428,6 +430,21 @@ class EffectiveTracksideApScope:
         if not self.maintenance_station_ids:
             return set(self.station_names)
         return set(self.maintenance_station_ids) | set(self.plans_by_station)
+
+    @property
+    def station_statistics_names_by_id(self) -> dict[str, str]:
+        # Only stations actually represented by station_statistics. A known
+        # but non-reportable ID must not silently drop a row from the total.
+        station_ids = (
+            self.plans_by_station.keys()
+            | self.maintenance_station_ids
+            | {
+                reference.station_id
+                for reference in self._reference_by_id.values()
+                if reference.station_id
+            }
+        )
+        return {station_id: self.station_names.get(station_id, "") for station_id in station_ids}
 
     @property
     def scope_station_count(self) -> int:
@@ -753,19 +770,19 @@ class EffectiveTracksideApScope:
     def station_statistics(
         self,
         optical_problem_counts: Mapping[str, int] | None = None,
+        *,
+        optical_counts_use_station_ids: bool = False,
     ) -> list[dict[str, object | None]]:
         online_by_station: dict[str, int] = defaultdict(int)
-        optical_counts = optical_problem_counts or self.optical_problem_counts
+        optical_counts = self.optical_problem_counts if optical_problem_counts is None else optical_problem_counts
         for reference_id in self.online_reference_ids:
             reference = self._reference_by_id.get(reference_id)
             if reference is not None:
                 online_by_station[reference.station_id] += 1
 
         rows: list[dict[str, object | None]] = []
-        station_ids = set(self.plans_by_station)
-        station_ids.update(self.maintenance_station_ids)
         for station_id in sorted(
-            station_ids,
+            self.station_statistics_names_by_id,
             key=lambda value: (
                 self.station_sort_orders.get(value, 2**31 - 1),
                 self.station_names.get(value, ""),
@@ -780,14 +797,15 @@ class EffectiveTracksideApScope:
             actual = observed_online
             station_name = self.station_names.get(station_id, "")
             optical_problem_count = int(
-                optical_counts.get(station_id)
-                or optical_counts.get(station_name)
-                or 0
+                optical_counts.get(station_id, 0)
+                if optical_counts_use_station_ids
+                else optical_counts.get(station_id) or optical_counts.get(station_name) or 0
             )
             status = "planning_missing" if planning_missing else "normal"
             warning_parts: list[str] = []
             if planning_missing:
                 warning_parts.append("当前运维站点缺少有效正式 AP 规划。")
+                warning_parts.extend(self._plan_warnings_by_name.get(_station_key(station_name), ()))
             if planned == 0 and observed_online > 0:
                 status = "unplanned_online"
                 warning_parts.append("存在未纳入规划的在线 AP。")
@@ -820,7 +838,9 @@ class EffectiveTracksideApScope:
                 }
             )
         unassigned_optical_problem_count = int(
-            optical_counts.get("未归属") or optical_counts.get("") or 0
+            optical_counts.get("", 0)
+            if optical_counts_use_station_ids
+            else optical_counts.get("未归属") or optical_counts.get("") or 0
         )
         if unassigned_optical_problem_count > 0:
             rows.append(
@@ -841,11 +861,24 @@ class EffectiveTracksideApScope:
             )
         return rows
 
+    def export_planning_missing(self, station_names: set[str] | None = None) -> bool:
+        """Distinguish no formal plan from a formal plan with zero APs."""
+        station_ids = {
+            station_id
+            for station_id, name in self.station_statistics_names_by_id.items()
+            if station_names is None or name in station_names
+        }
+        return bool(station_ids) and self.plans_by_station.keys().isdisjoint(station_ids)
+
     def overview_export_rows(
         self,
         optical_problem_counts: Mapping[str, int] | None = None,
+        *,
+        optical_counts_use_station_ids: bool = False,
     ) -> list[dict[str, object | None]]:
-        station_rows = self.station_statistics(optical_problem_counts)
+        station_rows = self.station_statistics(
+            optical_problem_counts, optical_counts_use_station_ids=optical_counts_use_station_ids,
+        )
         result: list[dict[str, object | None]] = []
         for row in station_rows:
             remark = str(row.get("remark") or "")
@@ -859,7 +892,7 @@ class EffectiveTracksideApScope:
                         else row["planned_ap_count"]
                     ),
                     "online": row["actual_online_count"],
-                    "offline": row["offline_count"],
+                    "offline": None if row.get("planning_missing") else row["offline_count"],
                     "online_rate": (
                         f"{float(row['online_rate']):.1f}%"
                         if row.get("online_rate") is not None
@@ -901,12 +934,13 @@ class EffectiveTracksideApScope:
             total_remark = f"{total_remark} {summary}"
         if total_anomaly:
             total_remark = f"{total_remark} 统计范围存在数量异常，请查看分站状态。"
+        planning_missing = self.export_planning_missing()
         result.append(
             {
                 "site": "合计",
-                "total": planned_total,
+                "total": None if planning_missing else planned_total,
                 "online": online_total,
-                "offline": max(planned_total - online_total, 0),
+                "offline": None if planning_missing else max(planned_total - online_total, 0),
                 "online_rate": (
                     f"{online_total / planned_total:.1%}"
                     if planned_total > 0 and not total_anomaly
@@ -1106,7 +1140,10 @@ def _apply_published_business_allocations(
         return
     placeholders = ",".join("?" for _ in version_ids)
     allocations: list[dict[str, object]] = []
-    with database.connect_readonly() as connection:
+    resource = database.connect_readonly()
+    managed_resource = not hasattr(resource, "execute")
+    connection = resource.__enter__() if managed_resource else resource
+    try:
         for row in connection.execute(
             f"SELECT id, data_json FROM rail_ap_design_version WHERE id IN ({placeholders})",
             tuple(sorted(version_ids)),
@@ -1138,6 +1175,11 @@ def _apply_published_business_allocations(
                         "quantity": quantity,
                     }
                 )
+    finally:
+        if managed_resource:
+            resource.__exit__(None, None, None)
+        else:
+            connection.close()
     seen: set[tuple[str, str, str, int]] = set()
     rows_by_station: dict[str, list[dict[str, object | None]]] = defaultdict(list)
     for row in rows:
@@ -1188,7 +1230,7 @@ def _published_formal_reference_rows(
     published_points: Iterable[PublishedDesignPoint],
 ) -> list[dict[str, object | None]]:
     resources_by_uuid: dict[str, dict[str, object | None]] = {}
-    with database.connect_readonly() as connection:
+    with closing(database.connect_readonly()) as connection, connection:
         for row in connection.execute(
             "SELECT ap_uuid, ap_name, ap_mac FROM ac_fit_ap_resources"
         ):
@@ -1247,7 +1289,7 @@ def resolve_effective_trackside_ap_scope(
     station_names, station_sort_orders, station_aliases, station_node_uids = (
         _build_station_index(context.site_id, all_station_rows, plans)
     )
-    plans_by_station, plan_rows_by_station_name = _build_plan_index(
+    plans_by_station, plan_rows_by_station_name, plan_warnings_by_name = _build_plan_index(
         plans,
         station_names,
         station_aliases,
@@ -1554,30 +1596,29 @@ def resolve_effective_trackside_ap_scope(
                             association_diagnostic = _missing_plan_diagnostic(
                                 plan_candidates
                             )
-                        else:
-                            reference_id = f"runtime-lldp:{mac}"
-                            if reference_id not in scope_references:
-                                runtime_reference = EffectiveTracksideApReference(
-                                    reference_id=reference_id,
-                                    station_id=resolved_plan_station_id,
-                                    station_name=station_names[resolved_plan_station_id],
-                                    ap_name=str(resource.get("ap_name") or "").strip(),
-                                    ap_mac=mac,
-                                    ap_uuid=str(resource.get("ap_uuid") or "").strip(),
-                                    operation_status="included",
-                                    project_phase=context.project_phase,
-                                    row={
-                                        "_scope_binding_source": "ac_lldp_switch_identity",
-                                        "switch_device_uuid": switch_match.device_uuid,
-                                        "switch_match_method": switch_match.matched_by,
-                                    },
-                                )
-                                scope_references[reference_id] = runtime_reference
-                                eligible_identity_index.setdefault(
-                                    ("mac", mac), set()
-                                ).add(reference_id)
-                            binding_source = "ac_lldp_switch_identity"
-                            reason = ""
+                        reference_id = f"runtime-lldp:{mac}"
+                        if reference_id not in scope_references:
+                            runtime_reference = EffectiveTracksideApReference(
+                                reference_id=reference_id,
+                                station_id=resolved_plan_station_id,
+                                station_name=station_names[resolved_plan_station_id],
+                                ap_name=str(resource.get("ap_name") or "").strip(),
+                                ap_mac=mac,
+                                ap_uuid=str(resource.get("ap_uuid") or "").strip(),
+                                operation_status="included",
+                                project_phase=context.project_phase,
+                                row={
+                                    "_scope_binding_source": "ac_lldp_switch_identity",
+                                    "switch_device_uuid": switch_match.device_uuid,
+                                    "switch_match_method": switch_match.matched_by,
+                                },
+                            )
+                            scope_references[reference_id] = runtime_reference
+                            eligible_identity_index.setdefault(
+                                ("mac", mac), set()
+                            ).add(reference_id)
+                        binding_source = "ac_lldp_switch_identity"
+                        reason = ""
         online = is_fit_ap_online(resource)
         if online:
             online_resource_total += 1
@@ -1863,6 +1904,7 @@ def resolve_effective_trackside_ap_scope(
         runtime_snapshot=snapshot,
         optical_problem_counts=dict(optical_problem_counts or {}),
         maintenance_station_ids=maintenance_station_ids,
+        _plan_warnings_by_name=plan_warnings_by_name,
     )
 
 
@@ -2043,9 +2085,11 @@ def _build_plan_index(
 ) -> tuple[
     dict[str, dict[str, object | None]],
     dict[str, list[dict[str, object | None]]],
+    dict[str, tuple[str, ...]],
 ]:
     plans_by_station: dict[str, dict[str, object | None]] = {}
     plans_by_name: dict[str, list[dict[str, object | None]]] = defaultdict(list)
+    warnings_by_name: dict[str, set[str]] = defaultdict(set)
     for raw in plans:
         plan = dict(raw)
         station_id, _reason = _resolve_plan_station_id(
@@ -2053,12 +2097,23 @@ def _build_plan_index(
             station_aliases,
             station_node_uids,
         )
-        if station_id and station_id in station_names:
+        valid_station = bool(station_id and station_id in station_names)
+        if valid_station:
             plans_by_station[station_id] = plan
         name_key = _station_key(plan.get("station_name"))
         if name_key:
             plans_by_name[name_key].append(plan)
-    return plans_by_station, plans_by_name
+            # Same-name evidence is diagnostic only; it never supplies plan ownership.
+            if not valid_station:
+                problem = (
+                    "引用无效站点 ID"
+                    if str(plan.get("station_id") or "").strip()
+                    else "未填写正式站点 ID"
+                )
+                warnings_by_name[name_key].add(f"有同名 AP 规划记录{problem}，未纳入统计。")
+    return plans_by_station, plans_by_name, {
+        name: tuple(sorted(warnings)) for name, warnings in warnings_by_name.items()
+    }
 
 
 def _has_ac_lldp_switch_identity(

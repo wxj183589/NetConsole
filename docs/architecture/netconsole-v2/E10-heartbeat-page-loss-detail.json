@@ -1,0 +1,169 @@
+{
+  "base_sha": "006753f3cd43f5b0cc7564d9dfdc4067c22ac02f",
+  "policy": "candidate_product_change",
+  "response_sha256_input": "Canonical JSON of whole HTTP response, omits no field",
+  "same_fixture": "Serial arms on same physical TEST data root with engineering context clock pinned; input checked before and after reads.",
+  "measurement": "Loss SELECT output row count and decode count; not SQLite visited rows, physical I/O, RSS or wall time.",
+  "baseline": {
+    "historical": {
+      "cases": {
+        "all": {
+          "decoded": 1142,
+          "digest": "76c777199577738e98356d6b19f43999112a4e40ceffa07f502c0bc222fdf608",
+          "distinct_requested_mrs": 108,
+          "selects": 1,
+          "sqlite_rows": 1142
+        },
+        "defaults": {
+          "decoded": 1142,
+          "digest": "1f013852a24ee57951823c3af2466fb3241473e3364b108409cad9e8289ffc63",
+          "distinct_requested_mrs": 108,
+          "selects": 1,
+          "sqlite_rows": 1142
+        },
+        "empty": {
+          "decoded": 1142,
+          "digest": "0e5463290db2e32c0875281f7682398f505e5ad0a1bac0152442e5534351318d",
+          "distinct_requested_mrs": 108,
+          "selects": 1,
+          "sqlite_rows": 1142
+        },
+        "filtered_out": {
+          "decoded": 1142,
+          "digest": "3a37f765fda1cfb401c801015de4365257b55dba8f3456d5296302f70d2671db",
+          "distinct_requested_mrs": 108,
+          "selects": 1,
+          "sqlite_rows": 1142
+        },
+        "legacy_mode": {
+          "decoded": 1142,
+          "digest": "5088bc1724f279d2d8d3d49910a9af2123049c928d9f203a584c739d2fb0a516",
+          "distinct_requested_mrs": 108,
+          "selects": 1,
+          "sqlite_rows": 1142
+        },
+        "p1": {
+          "decoded": 1142,
+          "digest": "5088bc1724f279d2d8d3d49910a9af2123049c928d9f203a584c739d2fb0a516",
+          "distinct_requested_mrs": 108,
+          "selects": 1,
+          "sqlite_rows": 1142
+        },
+        "p2": {
+          "decoded": 1142,
+          "digest": "f2999c93e0f87cfd496f9890016c6eed5ff435ade068b29f1e95c7c8fb12b4e0",
+          "distinct_requested_mrs": 108,
+          "selects": 1,
+          "sqlite_rows": 1142
+        },
+        "role": {
+          "decoded": 1142,
+          "digest": "5f08fc0a3dbf29d3a44ac23231cb0e44984bd8c76b777cfa7c37ee4a525bb6fc",
+          "distinct_requested_mrs": 108,
+          "selects": 1,
+          "sqlite_rows": 1142
+        }
+      },
+      "input_digest": "76893c315f0c9a0c950ba9efe23fe56ac551ac2fedc1a0b877b267eaa2f1b258",
+      "mode": "historical"
+    },
+    "resident_empty": {
+      "cases": {
+        "resident": {
+          "decoded": 0,
+          "digest": "6cfe50cb8355931fea098ef7e98c0ccef053b34645c8dfc500db685e26d6ce72",
+          "distinct_requested_mrs": 108,
+          "selects": 1,
+          "sqlite_rows": 0
+        }
+      },
+      "input_digest": "76893c315f0c9a0c950ba9efe23fe56ac551ac2fedc1a0b877b267eaa2f1b258",
+      "mode": "resident_empty"
+    }
+  },
+  "paged": {
+    "historical": {
+      "cases": {
+        "all": {
+          "decoded": 1142,
+          "digest": "76c777199577738e98356d6b19f43999112a4e40ceffa07f502c0bc222fdf608",
+          "distinct_requested_mrs": 108,
+          "selects": 1,
+          "sqlite_rows": 1142
+        },
+        "defaults": {
+          "decoded": 1086,
+          "digest": "1f013852a24ee57951823c3af2466fb3241473e3364b108409cad9e8289ffc63",
+          "distinct_requested_mrs": 100,
+          "selects": 1,
+          "sqlite_rows": 1086
+        },
+        "empty": {
+          "decoded": 0,
+          "digest": "0e5463290db2e32c0875281f7682398f505e5ad0a1bac0152442e5534351318d",
+          "distinct_requested_mrs": 0,
+          "selects": 0,
+          "sqlite_rows": 0
+        },
+        "filtered_out": {
+          "decoded": 0,
+          "digest": "3a37f765fda1cfb401c801015de4365257b55dba8f3456d5296302f70d2671db",
+          "distinct_requested_mrs": 0,
+          "selects": 0,
+          "sqlite_rows": 0
+        },
+        "legacy_mode": {
+          "decoded": 400,
+          "digest": "5088bc1724f279d2d8d3d49910a9af2123049c928d9f203a584c739d2fb0a516",
+          "distinct_requested_mrs": 2,
+          "selects": 1,
+          "sqlite_rows": 400
+        },
+        "p1": {
+          "decoded": 400,
+          "digest": "5088bc1724f279d2d8d3d49910a9af2123049c928d9f203a584c739d2fb0a516",
+          "distinct_requested_mrs": 2,
+          "selects": 1,
+          "sqlite_rows": 400
+        },
+        "p2": {
+          "decoded": 14,
+          "digest": "f2999c93e0f87cfd496f9890016c6eed5ff435ade068b29f1e95c7c8fb12b4e0",
+          "distinct_requested_mrs": 2,
+          "selects": 1,
+          "sqlite_rows": 14
+        },
+        "role": {
+          "decoded": 400,
+          "digest": "5f08fc0a3dbf29d3a44ac23231cb0e44984bd8c76b777cfa7c37ee4a525bb6fc",
+          "distinct_requested_mrs": 2,
+          "selects": 1,
+          "sqlite_rows": 400
+        }
+      },
+      "input_digest": "76893c315f0c9a0c950ba9efe23fe56ac551ac2fedc1a0b877b267eaa2f1b258",
+      "mode": "historical"
+    },
+    "resident_empty": {
+      "cases": {
+        "resident": {
+          "decoded": 0,
+          "digest": "6cfe50cb8355931fea098ef7e98c0ccef053b34645c8dfc500db685e26d6ce72",
+          "distinct_requested_mrs": 100,
+          "selects": 1,
+          "sqlite_rows": 0
+        }
+      },
+      "input_digest": "76893c315f0c9a0c950ba9efe23fe56ac551ac2fedc1a0b877b267eaa2f1b258",
+      "mode": "resident_empty"
+    }
+  },
+  "validation": {
+    "candidate_http": 2,
+    "baseline_http": 2,
+    "related_python": 52,
+    "vue": 26,
+    "architecture": "12/12",
+    "ruff": "PASS"
+  }
+}

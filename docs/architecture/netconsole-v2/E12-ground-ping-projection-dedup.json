@@ -1,0 +1,45 @@
+{
+  "base_sha": "8b503f8e7b437ad5fcd79ab3a53db0752fe32a62",
+  "digest_contract": "Canonical JSON containing HTTP status, X-Request-ID and entire JSON body without stripped fields. Baseline and candidate digests are identical.",
+  "response_sha256": {
+    "backup": "e3454bf98078aa451a3809e047d4b9341c66142d9b2750c649827535bd2e83e9",
+    "conflict:ping-samples": "ce7371ba7d987c23b248b874fc3a7e502bfb330d3b50da84c3e53224ac08228b",
+    "conflict:ping-series": "e5ab3e2b68bd6a1b88f6b1573625a9ef54788b5d3f6ca2d22a70b8804a1ffd79",
+    "conflict:ping-series/incremental": "e5ab3e2b68bd6a1b88f6b1573625a9ef54788b5d3f6ca2d22a70b8804a1ffd79",
+    "cursor_page_1": "7ef8a175743cd09130545a64b2d76f1afab3a140187057984a25e803f3cf4aba",
+    "cursor_page_2": "f10f3db2328c1077eab2f8345286fc1ae4c1e5469de714ef06421fd69e8e80ac",
+    "cursor_tail": "9b76505305efe89cef2e1e1555a66a97d7ef03cdd7bc910a439d14bb1514b03e",
+    "empty": "25f0d71b022a9113d047b401a6615e9c780d088bfc5611009347e0dec4394692",
+    "failed:ping-series": "37fac61d86abe1f14e995b0a628e01959f298eee7613e91c5bdebcad3b2f6d91",
+    "failed:ping-series/incremental": "37fac61d86abe1f14e995b0a628e01959f298eee7613e91c5bdebcad3b2f6d91",
+    "identity_mismatch:ping-samples": "419b40afeed96bda817ce7b6707cfac3f4a51430630fda9f228c1ae950118a45",
+    "identity_mismatch:ping-series": "503b0f83696a2d00771969667345438c43a4081df4d95386c7384a4751692461",
+    "identity_mismatch:ping-series/incremental": "503b0f83696a2d00771969667345438c43a4081df4d95386c7384a4751692461",
+    "inclusive_edge": "250d4579e147d65676b0d575005c90fa52e2dab7bb28d20ed6adfba0587fce5a",
+    "initial": "be1383837e21c648c0a245bb6ad4a94922f6906e043612f0f56c0a09f50f240a",
+    "initial_after_append": "56e4223d9c35c4ab64e82cdf8348594b416b3ed7e8400c3d2edff196705d48e1",
+    "pending": "4911a85fce74f22a0d396fd1d7b37950d9b30eef0b31400a5c4025b152a42970",
+    "samples_1": "1906e5f5314400bee8c505e520cbdd0c6a7def86921128dbe0400afa81fd27e7",
+    "samples_2": "e4589a7a3bfe07b9569e62a8e4026dc838ba8a5d6eb48c356781c1545bf10cb4",
+    "site_fence": "49092d286324c791f0db5062a54c1c384bcf893668fcd8a5c4d32127bccec26b",
+    "wrong_cursor": "6b1facaaca407c84cd0f542668d102c6a7c2651724807751dd8fc05f904d2a66"
+  },
+  "measurement": {
+    "metric": "netconsole-product-physical-lines-v1",
+    "original": 475710,
+    "parent": 489775,
+    "candidate": 489734,
+    "local_reduction": 41
+  },
+  "validation": {
+    "ASGI_each": 1,
+    "ASGI_response_cases_each": 21,
+    "Vue": 66,
+    "related_python": {
+      "passed": 30,
+      "failed_in_legacy_iperf3_app_initialization": 4
+    },
+    "architecture": "12/12",
+    "ruff": "PASS"
+  }
+}

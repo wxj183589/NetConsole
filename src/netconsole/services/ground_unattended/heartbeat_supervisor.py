@@ -8,11 +8,19 @@ import uuid
 from collections.abc import Mapping
 from collections import deque
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import datetime
+from math import isfinite
 from typing import Any
 
+from netconsole.core.v2_collection_engine import CollectionMode
 from netconsole.models.api.ground_unattended import HeartbeatConfigDTO, HeartbeatRuntimeDTO
 from netconsole.services.ground_unattended.fleet_ping import FleetPingSupervisor, FleetPingTarget
+from netconsole.services.ground_unattended.heartbeat_v2 import (
+    HEARTBEAT_RAW_INCOMPLETE,
+    HeartbeatRawDrainIncomplete,
+    HeartbeatV2Output,
+)
 from netconsole.services.ground_unattended.heartbeat_state import (
     HeartbeatIpObservation, HeartbeatStateEngine, HeartbeatTarget,
     HeartbeatTransition, TrainConnectivityAggregator,
@@ -26,6 +34,7 @@ LOGGER = logging.getLogger(__name__)
 HEARTBEAT_STREAM_ID = "heartbeat-resident"
 _HEARTBEAT_PERSIST_BATCH_SIZE = 256
 _HEARTBEAT_EVENT_CAPACITY = 4096
+_CAPTURE_DRAIN_PENDING = "HEARTBEAT_DRAIN_PENDING"
 
 def _fair_persist_batch(items: list[str], *, after: str, limit: int) -> list[str]:
     """Select a bounded rotating slice so a busy prefix cannot starve later IDs."""
@@ -68,7 +77,9 @@ def _valid_heartbeat_ip(value: object) -> bool:
 class HeartbeatSupervisor:
     """Site 心跳资源的唯一所有者，由 Backend lifespan 管理。"""
 
-    def __init__(self, paths, *, site_id, repository, base_query, now_provider=None, monotonic_provider=None, tick_seconds=1.0):
+    def __init__(self, paths, *, site_id, repository, base_query, now_provider=None, monotonic_provider=None, tick_seconds=1.0, v2_output: HeartbeatV2Output | None = None):
+        self.v2_output = v2_output
+        self.collect_only = v2_output is not None and v2_output.mode is CollectionMode.COLLECT_ONLY
         self.paths = paths
         self.site_id = site_id
         self.repository = repository
@@ -102,11 +113,16 @@ class HeartbeatSupervisor:
         self._heartbeat_prepared_events: list[dict[str, Any]] | None = None
         self._heartbeat_projection_order = 0
         self._heartbeat_projection_recovered = False
+        if v2_output is not None:
+            if repository.site_id != site_id:
+                raise PermissionError("Heartbeat repository site mismatch")
+            v2_output.guard(site_id, paths.ground_unattended_root(site_id), repository.db_path)
         self.fleet_ping = FleetPingSupervisor(
             repository=repository,
             site_id=site_id,
-            sample_callback=self._on_fleet_ping_sample,
-            durable_projection=True,
+            sample_callback=None if self.collect_only else self._on_fleet_ping_sample,
+            durable_projection=not self.collect_only,
+            **({"v2_output": v2_output} if v2_output is not None else {}),
         )
         self.inventory_sync = TrainInventorySyncService(
             paths, site_id=site_id, repository=repository, base_query=base_query,
@@ -122,7 +138,10 @@ class HeartbeatSupervisor:
         self._inventory_refresh_at = 0.0
         self._restored = False
         self._fleet_started = False
+        self._terminal_flush_pending = False
         self._runtime_state = "STOPPED"
+        self._capture_shutdown_pending = False
+        self._capture_raw_incomplete = False
         self._last_error = ""
         self._last_success_at = ""
         self._enrichment = {}
@@ -138,6 +157,7 @@ class HeartbeatSupervisor:
 
     def start(self):
         with self._lifecycle_lock:
+            self._require_capture_admission()
             if self.running:
                 return
             self._stop_event.clear()
@@ -145,6 +165,8 @@ class HeartbeatSupervisor:
             self._thread.start()
 
     def close(self, timeout_seconds=30.0):
+        if self.collect_only:
+            return self._close_collect_only(timeout_seconds)
         with self._lifecycle_lock:
             self._stop_event.set()
             self._wake_event.set()
@@ -153,13 +175,66 @@ class HeartbeatSupervisor:
                 if self._thread.is_alive():
                     raise RuntimeError("Heartbeat supervisor did not stop within budget")
                 self._thread = None
-            result = self.fleet_ping.stop()
-            if not result.get("success"):
-                raise RuntimeError(f"Heartbeat workers did not stop: {result}")
-            self._fleet_started = False
-            self._applied_config = None
-            self._quiesce_heartbeat()
+            if not self._terminal_flush_pending:
+                result = self.fleet_ping.stop()
+                if not result.get("success"):
+                    raise RuntimeError(f"Heartbeat workers did not stop: {result}")
+                self._fleet_started = False
+                self._applied_config = None
+                self._terminal_flush_pending = True
+            self._flush_terminal_heartbeat()
             self._runtime_state = "STOPPED"
+
+    def _require_capture_admission(self):
+        if self.collect_only:
+            if self._capture_raw_incomplete:
+                raise HeartbeatRawDrainIncomplete()
+            if self._capture_shutdown_pending:
+                raise RuntimeError(_CAPTURE_DRAIN_PENDING)
+
+    def _close_collect_only(self, timeout_seconds):
+        # Resident scheduling and all shard joins share one caller deadline.
+        budget = float(timeout_seconds)
+        if not isfinite(budget):
+            raise ValueError("finite Heartbeat shutdown budget required")
+        deadline = time.monotonic() + max(0.0, budget)
+        if not self._lifecycle_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise RuntimeError(_CAPTURE_DRAIN_PENDING)
+        try:
+            self._capture_shutdown_pending = True
+            self._stop_event.set()
+            self._wake_event.set()
+            if self._thread is not None:
+                self._thread.join(timeout=max(0.0, deadline - time.monotonic()))
+                if self._thread.is_alive():
+                    raise RuntimeError(_CAPTURE_DRAIN_PENDING)
+                self._thread = None
+            self._stop_collect_only(timeout_seconds=max(0.0, deadline - time.monotonic()))
+            self._runtime_state = "STOPPED"
+            self._last_error = ""
+            self._capture_shutdown_pending = False
+        finally:
+            self._lifecycle_lock.release()
+
+    def _stop_collect_only(self, *, timeout_seconds=30.0):
+        result = self.fleet_ping.stop(timeout_seconds=timeout_seconds)
+        if not result.get("success"):
+            self._runtime_state = "HEARTBEAT_DEGRADED"
+            self._last_error = _CAPTURE_DRAIN_PENDING
+            raise RuntimeError(_CAPTURE_DRAIN_PENDING)
+        self._fleet_started = False
+        self._applied_config = None
+        if (
+            self._capture_raw_incomplete
+            or result.get("metadata_persisted") is not True
+            or result.get("unsealed_generation_count") != 0
+        ):
+            # Joined is not equivalent to a verified native output seal. Keep
+            # this owner fail-closed instead of rotating away unsealed evidence.
+            self._capture_raw_incomplete = True
+            self._runtime_state = "HEARTBEAT_DEGRADED"
+            self._last_error = HEARTBEAT_RAW_INCOMPLETE
+            raise HeartbeatRawDrainIncomplete()
 
     def config_updated(self):
         self._inventory_refresh_at = 0.0
@@ -169,13 +244,16 @@ class HeartbeatSupervisor:
         # Serialize with start/close and the tick. A saved enabled=false alone
         # is insufficient: old workers and dirty buffers must already be drained.
         with self._lifecycle_lock, self._operation_lock:
-            if self._runtime_state not in {"DISABLED", "STOPPED"} or self.repository.get_heartbeat_config().enabled:
+            if (self._terminal_flush_pending or self._runtime_state not in {"DISABLED", "STOPPED"}
+                    or self.repository.get_heartbeat_config().enabled):
                 raise ValueError("HEARTBEAT_MONITORING_ACTIVE")
             self.repository.apply_heartbeat_inventory_action(action, expected_revision=expected_revision)
             self._restored = False
             self._last_success_at = ""
 
     def enrich_targets(self, targets):
+        if self.collect_only:
+            return
         # Ground can supplement locations, never create/remove probe identities.
         with self._heartbeat_lock:
             self._enrichment = {target.target_ip: target for target in targets}
@@ -188,14 +266,19 @@ class HeartbeatSupervisor:
         last_sample_at = self.fleet_ping.last_sample_at
         fleet_error = self.fleet_ping.last_error
         with self._heartbeat_lock:
+            capture_issue = None
+            if self.collect_only and self._capture_raw_incomplete:
+                capture_issue = HEARTBEAT_RAW_INCOMPLETE
+            elif self.collect_only and self._capture_shutdown_pending:
+                capture_issue = _CAPTURE_DRAIN_PENDING
             return HeartbeatRuntimeDTO(
-                state=("HEARTBEAT_DEGRADED" if self._runtime_state == "RUNNING" and
-                       (fleet_error or self._heartbeat_event_error or self._inventory_error) else self._runtime_state), enabled=self._config.enabled,
+                state=("HEARTBEAT_DEGRADED" if capture_issue or (self._runtime_state == "RUNNING" and
+                       (fleet_error or self._heartbeat_event_error or self._inventory_error)) else self._runtime_state), enabled=self._config.enabled,
                 target_count=target_count,
                 process_count=process_count,
                 last_sample_at=last_sample_at,
                 last_success_at=self._last_success_at,
-                last_error=self._last_error or fleet_error or self._heartbeat_event_error or self._inventory_error,
+                last_error=capture_issue or self._last_error or fleet_error or self._heartbeat_event_error or self._inventory_error,
                 pending_events=len(self._heartbeat_pending_events),
                 pending_loss_events=len(self._heartbeat_pending_loss_events),
             )
@@ -216,6 +299,13 @@ class HeartbeatSupervisor:
                     self._tick()
                 self._failure_count = 0
                 self._last_error = ""
+            except HeartbeatRawDrainIncomplete:
+                # This owner cannot retry a terminal Raw closure hold. A
+                # subsequent explicit close can still drain any other shards.
+                self._runtime_state = "HEARTBEAT_DEGRADED"
+                self._last_error = HEARTBEAT_RAW_INCOMPLETE
+                LOGGER.error("Heartbeat scheduling halted: site=%s raw closure not confirmed", self.site_id)
+                break
             except Exception as exc:
                 self._failure_count += 1
                 self._runtime_state = "HEARTBEAT_DEGRADED"
@@ -244,21 +334,26 @@ class HeartbeatSupervisor:
                     self.inventory_sync.synchronize(collection=collection)
 
     def _tick(self):
+        self._require_capture_admission()
         if not self._config_initialized:
             self._config = self.repository.initialize_heartbeat_config()
             self._config_initialized = True
         else:
             self._config = self.repository.get_heartbeat_config()
-        self._heartbeat_engine.sample_stale_seconds = max(
-            5.0, (3 * self._config.interval_ms + self._config.timeout_ms) / 1000,
-        )
-        now = self._now()
+        if not self.collect_only:
+            self._heartbeat_engine.sample_stale_seconds = max(
+                5.0, (3 * self._config.interval_ms + self._config.timeout_ms) / 1000,
+            )
+            now = self._now()
         try:
             self._refresh_inventory()
             self._inventory_error = ""
         except Exception as exc:
             # Keep monitoring the last verified inventory during source faults.
             self._inventory_error = f"INVENTORY_REFRESH_FAILED: {type(exc).__name__}: {exc}"
+        if self.collect_only:
+            self._tick_collect_only()
+            return
         if not self._heartbeat_projection_recovered:
             recover_raw_files(
                 active_dir=self.paths.ground_unattended_root(self.site_id) / "heartbeat",
@@ -269,6 +364,8 @@ class HeartbeatSupervisor:
                 self.repository, HEARTBEAT_STREAM_ID,
             )
             self._heartbeat_projection_recovered = True
+        if self._terminal_flush_pending:
+            self._flush_terminal_heartbeat()
         if not self._config.enabled:
             if self._fleet_started:
                 result = self.fleet_ping.stop()
@@ -276,7 +373,8 @@ class HeartbeatSupervisor:
                     raise RuntimeError(f"Heartbeat disable pending: {result}")
                 self._fleet_started = False
                 self._applied_config = None
-                self._quiesce_heartbeat()
+                self._terminal_flush_pending = True
+                self._flush_terminal_heartbeat()
             self._runtime_state = "DISABLED"
             return
         if not self._restored:
@@ -291,22 +389,7 @@ class HeartbeatSupervisor:
             self._last_success_at = max((str(ip.get("last_success_at") or "")
                 for row in rows for ip in row["snapshot"].get("ip_states", [])), default="")
             self._restored = True
-        if self._applied_config != self._config:
-            if self._fleet_started:
-                result = self.fleet_ping.stop()
-                if not result.get("success"):
-                    raise RuntimeError(f"Heartbeat reconfigure pending: {result}")
-                self._fleet_started = False
-            self.fleet_ping.start(
-                run_id=HEARTBEAT_STREAM_ID, run_date="resident",
-                active_dir=self.paths.ground_unattended_root(self.site_id) / "heartbeat",
-                period_ms=self._config.interval_ms, timeout_ms=self._config.timeout_ms,
-                packet_size=self._config.packet_size, shard_size=self._config.shard_size,
-                warmup_seconds=self._config.warmup_seconds,
-                correlation_tolerance_seconds=15, switch_before_seconds=5, switch_after_seconds=5,
-            )
-            self._fleet_started = True
-            self._applied_config = self._config.model_copy(deep=True)
+        self._ensure_fleet_config()
         desired = self._refresh_inventory_heartbeat(
             {"run_id": HEARTBEAT_STREAM_ID}, now, snapshot=inventory_snapshot,
         )
@@ -319,12 +402,54 @@ class HeartbeatSupervisor:
                 target.mr_id, target.train_id, target.mr_position_code,
             ):
                 candidate = target
+            if self.v2_output is not None and candidate.address_role != target.address_role:
+                candidate = replace(candidate, address_role=target.address_role)
             targets.append(candidate)
         self.fleet_ping.update_targets(targets)
         # shortcut: summaries may lag by at most 2 seconds; stop and target
         # transitions still force a flush in FleetPingSupervisor.
         self.fleet_ping.flush_summaries(force=False)
         self._runtime_state = "HEARTBEAT_DEGRADED" if self.fleet_ping.last_error else "RUNNING"
+
+    def _tick_collect_only(self):
+        if not self._config.enabled:
+            if self._fleet_started:
+                self._stop_collect_only()
+            self._runtime_state = "DISABLED"
+            return
+        inventory_snapshot = self.repository.inventory_snapshot()
+        desired = self._heartbeat_fleet_targets(snapshot=inventory_snapshot)
+        self._ensure_fleet_config()
+        try:
+            self.fleet_ping.update_targets(list(desired.values()))
+        except HeartbeatRawDrainIncomplete:
+            self._capture_raw_incomplete = True
+            # Another unaffected shard may still own a received response.
+            # Signal it and drain it rather than stopping on the first failure.
+            self._stop_collect_only()
+            raise
+        self._runtime_state = "HEARTBEAT_DEGRADED" if self.fleet_ping.last_error else "RUNNING"
+
+    def _ensure_fleet_config(self):
+        if self._applied_config != self._config:
+            if self._fleet_started:
+                if self.collect_only:
+                    self._stop_collect_only()
+                else:
+                    result = self.fleet_ping.stop()
+                    if not result.get("success"):
+                        raise RuntimeError(f"Heartbeat reconfigure pending: {result}")
+                    self._fleet_started = False
+            self.fleet_ping.start(
+                run_id=HEARTBEAT_STREAM_ID, run_date="resident",
+                active_dir=self.paths.ground_unattended_root(self.site_id) / "heartbeat",
+                period_ms=self._config.interval_ms, timeout_ms=self._config.timeout_ms,
+                packet_size=self._config.packet_size, shard_size=self._config.shard_size,
+                warmup_seconds=self._config.warmup_seconds,
+                correlation_tolerance_seconds=15, switch_before_seconds=5, switch_after_seconds=5,
+            )
+            self._fleet_started = True
+            self._applied_config = self._config.model_copy(deep=True)
 
     def _configure_heartbeat_targets(self, run_id: str, *, snapshot=None) -> list[HeartbeatTarget]:
         """Build heartbeat identities from the persisted rail inventory.
@@ -550,6 +675,7 @@ class HeartbeatSupervisor:
     def _heartbeat_fleet_targets(self, *, snapshot=None) -> dict[str, FleetPingTarget]:
         result: dict[str, FleetPingTarget] = {}
         conflicts: set[str] = set()
+        link_roles = self.v2_output is not None
         snapshot = snapshot or self.repository.inventory_snapshot()
         if snapshot.site_id != self.site_id:
             raise ValueError("HEARTBEAT_INVENTORY_SITE_MISMATCH")
@@ -571,14 +697,14 @@ class HeartbeatSupervisor:
                 primary = str(endpoint.get("management_ip") or "").strip()
                 backup = str(endpoint.get("backup_management_ip") or "").strip()
                 strategy = str(endpoint.get("backup_monitoring_strategy") or "MONITOR").strip().upper()
-                addresses = [primary]
+                addresses = [(primary, "PRIMARY")]
                 if _valid_heartbeat_ip(backup) and strategy == "MONITOR" and self._config.backup_policy == "MONITOR":
-                    addresses.append(backup)
-                for address in addresses:
+                    addresses.append((backup, "BACKUP"))
+                for address, address_role in addresses:
                     if not _valid_heartbeat_ip(address) or address in conflicts:
                         continue
                     if address in result:
-                        if result[address].mr_id != mr_id:
+                        if result[address].mr_id != mr_id or (link_roles and result[address].address_role != address_role):
                             conflicts.add(address)
                             result.pop(address)
                         continue
@@ -590,6 +716,7 @@ class HeartbeatSupervisor:
                         mr_position_code=role,
                         mr_name=str(endpoint.get("device_name") or ""),
                         device_id=endpoint.get("device_id"),
+                        address_role=address_role if link_roles else "UNKNOWN",
                     )
         return result
 
@@ -880,6 +1007,10 @@ class HeartbeatSupervisor:
             if not self._heartbeat_event_error.startswith("HEARTBEAT_EVENT_BACKLOG_FULL"):
                 self._heartbeat_event_error = ""
 
+
+    def _flush_terminal_heartbeat(self) -> None:
+        self._quiesce_heartbeat()
+        self._terminal_flush_pending = False
 
     def _quiesce_heartbeat(self) -> None:
         """Reject late samples and persist the terminal heartbeat state."""

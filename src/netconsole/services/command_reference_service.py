@@ -5,8 +5,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
+from netconsole.core.atomic_file import atomic_write_bytes
 from netconsole.core.paths import PathResolver
-
 
 REFERENCE_FILENAME = "command_reference.json"
 
@@ -65,17 +65,7 @@ class CommandReference:
         )
 
     def to_markdown_row(self) -> list[str]:
-        return [
-            self.category,
-            self.command_template,
-            self.purpose,
-            self.module,
-            self.device_scope,
-            self.vendor,
-            ", ".join(self.pre_commands),
-            self.risk_level,
-            self.notes,
-        ]
+        return [self.category, self.command_template, self.purpose, self.module, self.device_scope, self.vendor, ", ".join(self.pre_commands), self.risk_level, self.notes]
 
 
 def command_reference_path(paths: PathResolver | None = None) -> Path:
@@ -83,38 +73,49 @@ def command_reference_path(paths: PathResolver | None = None) -> Path:
     return resolver.app_root / "resources" / REFERENCE_FILENAME
 
 
-def load_command_references(paths: PathResolver | None = None) -> list[CommandReference]:
+def load_command_references(paths: PathResolver | None = None, user_templates: Iterable[CommandReference] = ()) -> list[CommandReference]:
     path = command_reference_path(paths)
     payload = json.loads(path.read_text(encoding="utf-8"))
     items = payload.get("items", payload) if isinstance(payload, dict) else payload
     if not isinstance(items, list):
         raise ValueError("command_reference.json must contain an items list")
     references = [CommandReference.from_dict(item) for item in items if isinstance(item, dict)]
+    references.extend(user_templates)
     return sorted(references, key=lambda item: (item.module, item.category, item.command_template, item.id))
 
 
+def load_user_templates(path: Path) -> list[CommandReference]:
+    if not path.is_file():
+        return []
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    items = payload.get("items", payload) if isinstance(payload, dict) else payload
+    if not isinstance(items, list):
+        raise ValueError("user command templates must contain an items list")
+    return [CommandReference.from_dict(item) for item in items if isinstance(item, dict)]
+
+
+def save_user_templates(path: Path, templates: Iterable[CommandReference]) -> None:
+    payload = {"items": [
+        {"id": item.id, "module": item.module, "device_scope": item.device_scope, "vendor": item.vendor,
+         "protocol": item.protocol, "category": item.category, "command_template": item.command_template,
+         "purpose": item.purpose, "notes": item.notes, "risk_level": item.risk_level,
+         "interactive_input": item.interactive_input, "is_cli": item.is_cli}
+        for item in templates
+    ]}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_bytes(path, (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+
+
 def unique_values(items: Iterable[CommandReference], field_name: str) -> list[str]:
-    values = sorted({str(getattr(item, field_name, "") or "") for item in items if str(getattr(item, field_name, "") or "").strip()})
-    return values
+    return sorted({str(getattr(item, field_name, "") or "") for item in items if str(getattr(item, field_name, "") or "").strip()})
 
 
 def export_command_references_markdown(items: Iterable[CommandReference]) -> str:
     rows = list(items)
-    lines = [
-        "# 软件使用命令清单导出",
-        "",
-        "| 类别 | 命令/接口 | 当前用途 | 模块 | 设备类型 | 厂商 | 前置条件 | 风险级别 | 备注 |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
-    ]
+    lines = ["# 软件使用命令清单导出", "", "| 类别 | 命令/接口 | 当前用途 | 模块 | 设备类型 | 厂商 | 前置条件 | 风险级别 | 备注 |", "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for item in rows:
         lines.append("| " + " | ".join(_escape_markdown(cell) for cell in item.to_markdown_row()) + " |")
-    lines.extend(
-        [
-            "",
-            "## 非 CLI 接口说明",
-            "",
-        ]
-    )
+    lines.extend(["", "## 非 CLI 接口说明", ""])
     non_cli = [item for item in rows if not item.is_cli]
     if not non_cli:
         lines.append("当前导出范围内没有非 CLI 接口。")
@@ -133,12 +134,8 @@ def _list_of_strings(value: object) -> list[str]:
 def _list_of_dicts(value: object) -> list[dict[str, str]]:
     if not isinstance(value, list):
         return []
-    rows: list[dict[str, str]] = []
-    for item in value:
-        if isinstance(item, dict):
-            rows.append({str(key): str(val) for key, val in item.items()})
-    return rows
+    return [{str(key): str(val) for key, val in item.items()} for item in value if isinstance(item, dict)]
 
 
 def _escape_markdown(value: object) -> str:
-    return str(value or "").replace("|", "\\|").replace("\n", "<br>")
+    return str(value or "").replace("|", "\\|").replace("\n", " ").replace("\r", " ")

@@ -20,7 +20,7 @@ from netconsole.core.paths import PathResolver
 from netconsole.models.device import Device
 from netconsole.models.device_detail import identify_device_platform
 from netconsole.models.task_snapshot import TaskSnapshot, utc_now_iso
-from netconsole.models.task_state import TERMINAL_TASK_STATES
+from netconsole.models.task_state import TERMINAL_TASK_STATES, TaskState
 from netconsole.parsers.h3c.version_parser import parse_version
 from netconsole.repositories.device_fact_repository import DeviceFactRepository
 from netconsole.repositories.config_snapshot_repository import ConfigSnapshotRepository
@@ -57,6 +57,7 @@ from netconsole.services.netmiko_connection import (
     sanitize_sensitive_text,
 )
 from netconsole.services.site_manager import SiteManager
+from netconsole.services.switch_lldp_v2 import LLDP_CAPTURE_BYTES, SwitchLldpV2Port
 
 
 DEVICE_TASK_TYPE = "device_maintenance_collection"
@@ -144,6 +145,24 @@ class DeviceTaskSchedule(BaseModel):
     template_info: dict[str, object]
     status: Literal["WAITING", "SUBMITTED", "FAILED", "CANCELLED"] = "WAITING"
     error: str = ""
+
+
+class DeviceTaskScheduleView(DeviceTaskSchedule):
+    """Backend-authoritative execution projection for the task-center view.
+
+    The persisted schedule remains the small one-shot admission record above.
+    These fields are derived from the durable Task snapshot when the schedule
+    list is read; the Renderer must not infer execution times or outcomes.
+    """
+
+    next_execution_at: AwareDatetime | None = None
+    last_execution_at: AwareDatetime | None = None
+    execution_round: int = Field(default=0, ge=0)
+    execution_task_id: str | None = None
+    execution_run_id: str | None = None
+    execution_status: str | None = None
+    execution_result: str = ""
+    execution_error: str = ""
 
 
 def _device_task_lifecycle(snapshot: TaskSnapshot) -> str | None:
@@ -459,8 +478,35 @@ class DeviceTaskApplicationService:
             task_id=task_id, run_id=task_id, target_count=len(ids), scheduled_at=schedule.scheduled_at, lifecycle="CREATED",
         )
 
-    def list_schedules(self, site: str) -> list[DeviceTaskSchedule]:
-        return list(reversed(self._read_schedules(self._schedule_path(site))))
+    def list_schedules(self, site: str) -> list[DeviceTaskScheduleView]:
+        records = list(reversed(self._read_schedules(self._schedule_path(site))))
+        repository = self.task_service.repository(site)
+        views: list[DeviceTaskScheduleView] = []
+        for record in records:
+            snapshot = repository.get(record.task_id)
+            execution = {
+                "next_execution_at": record.scheduled_at if record.status == "WAITING" else None,
+                "execution_round": 0 if snapshot is None and record.status == "WAITING" else 1,
+                "execution_task_id": None,
+                "execution_run_id": None,
+                "execution_status": None,
+                "execution_result": "",
+                "execution_error": record.error,
+            }
+            if snapshot is not None:
+                result = snapshot.result if isinstance(snapshot.result, dict) else {}
+                execution.update({
+                    "last_execution_at": snapshot.finished_time or snapshot.started_time or snapshot.created_time,
+                    "execution_task_id": snapshot.task_id,
+                    "execution_run_id": snapshot.task_id,
+                    "execution_status": snapshot.status.value,
+                    "execution_result": str(result.get("business_status") or _device_task_lifecycle(snapshot) or ""),
+                    "execution_error": snapshot.error_message or str(result.get("error_message") or record.error),
+                })
+            else:
+                execution["last_execution_at"] = None
+            views.append(DeviceTaskScheduleView.model_validate({**record.model_dump(), **execution}))
+        return views
 
     def cancel_schedule(self, site: str, task_id: str) -> None:
         path = self._schedule_path(site)
@@ -469,8 +515,9 @@ class DeviceTaskApplicationService:
             record = next((item for item in records if item.task_id == task_id), None)
             if record is None:
                 raise KeyError(task_id)
-            if record.status == "WAITING" and self.task_service.repository(site).get(task_id) is not None:
-                raise ValueError("任务已启动，请在任务详情停止执行")
+            snapshot = self.task_service.repository(site).get(task_id)
+            if snapshot is not None and snapshot.status not in TERMINAL_TASK_STATES:
+                raise ValueError("任务正在运行，请先停止并排空后再删除计划")
             if record.status == "WAITING":
                 record.status = "CANCELLED"
             else:
@@ -610,7 +657,9 @@ class DeviceTaskApplicationService:
         snapshot = self.task_service.repository(site).get(task_id)
         if snapshot is None or snapshot.task_type != DEVICE_TASK_TYPE or snapshot.owner != DEVICE_TASK_OWNER:
             raise KeyError(task_id)
-        if snapshot.status not in TERMINAL_TASK_STATES:
+        if snapshot.status == TaskState.CANCELLED:
+            raise ValueError("已取消任务不能重试，请新建任务")
+        if snapshot.status not in {TaskState.COMPLETED, TaskState.FAILED}:
             raise ValueError("任务结束后才能重试失败设备")
         result = snapshot.result or {}
         kind = result.get("kind")
@@ -681,7 +730,9 @@ def device_task_exclusion(
     return ""
 
 
-def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
+def run_device_maintenance_collection(
+    context: JobContext, *, lldp_v2_port: SwitchLldpV2Port | None = None,
+) -> dict[str, object]:
     site = SiteManager(context.paths).validate_site_name(str(context.params["site_name"]))
     kind = str(context.params["kind"])
     if kind not in DEVICE_TASK_LABELS:
@@ -694,10 +745,14 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
             raise ValueError("自定义采集命令未通过只读校验")
     elif kind not in {"config_generate", "config_deploy_preview", "config_deploy"}:
         commands = _COMMANDS.get(kind, ())
+    ids = list(dict.fromkeys(context.params["device_uuids"]))
+    if lldp_v2_port is not None:
+        if kind != "lldp":
+            raise PermissionError("isolated V2 LLDP port cannot run another task")
+        lldp_v2_port.guard(context.paths, site, ids)
     database = Database(context.paths.site_db_path(site))
     devices = DeviceRepository(database)
     facts = DeviceFactRepository(database)
-    ids = list(dict.fromkeys(context.params["device_uuids"]))
     concurrency = max(1, min(8, int(context.params.get("concurrency") or 4)))
 
     def collect(device_uuid: str) -> dict[str, object]:
@@ -743,7 +798,10 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
             task_commands = FIT_AP_TASK_COMMANDS[kind]
         started = monotonic()
         try:
-            result = _collect_device(context, site, kind, device, facts, task_commands)
+            result = _collect_device(
+                context, site, kind, device, facts, task_commands,
+                **({"lldp_v2_port": lldp_v2_port} if lldp_v2_port is not None else {}),
+            )
             return {**item, **result, "elapsed_ms": round((monotonic() - started) * 1000)}
         except BackgroundTaskCancelled:
             raise
@@ -853,6 +911,7 @@ def _recover_deployment(context: JobContext, site: str, device: Device, journal:
 def _collect_device(
     context: JobContext, site: str, kind: str, device: Device,
     facts: DeviceFactRepository, commands: tuple[str, ...],
+    *, lldp_v2_port: SwitchLldpV2Port | None = None,
 ) -> dict[str, object]:
     if kind == _CONFIG_RECOVERY:
         journal = _deployment_journal(context, site, device)
@@ -934,18 +993,30 @@ def _collect_device(
             "message": redact_web_task_text(sanitize_sensitive_text(output.error_message or "", device)),
         }
 
-    def execute(connection, target):
+    persist_lldp = None
+    if lldp_v2_port is not None:
+        lldp_v2_port.guard(context.paths, site, (str(device.device_uuid or ""),))
+        if kind != "lldp" or commands != _COMMANDS["lldp"]:
+            raise PermissionError("isolated LLDP requires the fixed product commands")
+        try:
+            persist_lldp = lldp_v2_port.bind(job_id=context.job_id, commands=commands)
+        except Exception:
+            raise RuntimeError("LLDP_V2_RECEIPT_FAILED: 原始响应存储未就绪") from None
+
+    def execute(connection, encoding):
         responses: list[tuple[str, str, int]] = []
         command_timeout = max(5, min(120, int(context.params.get("command_timeout") or 40)))
         for index, command in enumerate(commands):
             context.check_cancelled()
             started = monotonic()
             try:
-                response = safe_send_command_with_paging(
-                    connection, command, encoding=target.encoding,
+                outcome = safe_send_command_with_paging(
+                    connection, command, encoding=encoding,
                     command_timeout=command_timeout, idle_timeout=min(10, command_timeout / 2),
-                    max_pages=32, max_output_bytes=128_000, cancel_check=context.should_cancel,
-                ).output
+                    max_pages=32, max_output_bytes=LLDP_CAPTURE_BYTES, cancel_check=context.should_cancel,
+                    **({"retain_completed_on_cancel": True} if persist_lldp is not None else {}),
+                )
+                response = outcome.output
             except BackgroundTaskCancelled:
                 raise
             except Exception as exc:
@@ -953,13 +1024,33 @@ def _collect_device(
                 if not responses:
                     raise
                 return responses, index, redact_web_task_text(sanitize_sensitive_text(str(exc), device))[:512]
+            if persist_lldp is not None:
+                try:
+                    persist_lldp(command, outcome.raw_output)
+                except Exception:
+                    raise RuntimeError("LLDP_V2_RECEIPT_FAILED: 原始响应未确认落盘，不进入解析") from None
+                context.check_cancelled()
             responses.append((command, response.strip(), round((monotonic() - started) * 1000)))
         return responses, None, ""
 
-    responses, interrupted_at, interruption = run_netmiko_with_retry(
-        device, execute, paths=context.paths, site_id=site,
-        check_cancelled=context.check_cancelled,
-    )
+    if lldp_v2_port is None:
+        responses, interrupted_at, interruption = run_netmiko_with_retry(
+            device, lambda connection, target: execute(connection, target.encoding),
+            paths=context.paths, site_id=site, check_cancelled=context.check_cancelled,
+        )
+    else:
+        # The injected path never falls back to live Netmiko, SSH relays, or device credentials.
+        context.check_cancelled()
+        connection = lldp_v2_port.simulated_connection()
+        try:
+            if not callable(getattr(connection, "send_command_timing", None)):
+                raise TypeError("isolated LLDP requires a simulated paging channel")
+            responses, interrupted_at, interruption = execute(connection, lldp_v2_port.encoding)
+        finally:
+            try:
+                connection.disconnect()
+            except Exception:
+                pass
     context.check_cancelled()
     command_results = []
     usable = {}

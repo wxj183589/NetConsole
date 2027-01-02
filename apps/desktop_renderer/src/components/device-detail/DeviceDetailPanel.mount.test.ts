@@ -328,9 +328,68 @@ describe('Device detail recent-change states', () => {
     expect(mocks.getDeviceRecentChanges).not.toHaveBeenCalled()
     wrapper.unmount()
   })
+
+  it('keeps verified recent rows when a later history read fails', async () => {
+    mocks.getDeviceRecentChangeCounts.mockResolvedValue({
+      items: [{ kind: 'interface', object_name: 'GE1/0/1', recent_count: 1 },
+        { kind: 'interface', object_name: 'GE1/0/2', recent_count: 2 }],
+    })
+    mocks.getDeviceDetailSection.mockResolvedValue({
+      items: [{ interface_name: 'GE1/0/1', link_status: 'up' }, { interface_name: 'GE1/0/2' }],
+      total: 2,
+      page: 1,
+      page_size: 50,
+      total_pages: 1,
+      source: { available: true, source: 'snapshot', collected_at: '', reason: null },
+    })
+    mocks.getDeviceRecentChanges.mockResolvedValueOnce({
+      items: [{ collected_at: '2026-08-10T00:00:00Z', values: { interface_name: 'GE1/0/1', link_status: 'up' } }],
+      total: 1,
+      page: 1,
+      page_size: 10,
+      total_pages: 1,
+      source: { available: true, source: 'history', collected_at: '', reason: null },
+    })
+    const wrapper = await renderPanel()
+    await wrapper.get('[data-testid="tab-interfaces"]').trigger('click')
+    await flushPromises()
+    const action = wrapper.findAll('button').find((button) => button.text() === '最近变化 (1)')
+    expect(action).toBeTruthy()
+    await action!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('共 1 条最近变化')
+
+    await wrapper.findAll('button').find((button) => button.text() === '关闭')!.trigger('click')
+    mocks.getDeviceRecentChanges.mockRejectedValueOnce(new Error('HISTORY_API_ERROR'))
+    await wrapper.findAll('button').find((button) => button.text() === '最近变化 (1)')!.trigger('click')
+    await flushPromises()
+    expect(mocks.getDeviceRecentChanges).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[title="HISTORY_API_ERROR"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('共 1 条最近变化')
+    mocks.getDeviceRecentChanges.mockRejectedValueOnce(new Error('OTHER_PORT_ERROR'))
+    await wrapper.findAll('button').find(button => button.text() === '最近变化 (2)')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[title="OTHER_PORT_ERROR"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('共 1 条最近变化')
+    wrapper.unmount()
+  })
 })
 
 describe('DeviceDetailPanel mounted interactions', () => {
+  it('shows the returned location as display text and clears it on an explicit null refresh', async () => {
+    mocks.getDeviceOverview.mockResolvedValueOnce({ ...overview, location: 'TEST 仓库 A 架' })
+    const wrapper = await renderPanel(false)
+    const cell = () => wrapper.get('[label="位置"]')
+    expect(cell().text()).toBe('TEST 仓库 A 架')
+    mocks.getDeviceOverview.mockResolvedValueOnce({ ...overview, location: null })
+    await wrapper.findAll('button').find(b => b.text() === '刷新概览')!.trigger('click')
+    await flushPromises()
+    expect(cell().text()).toBe('—')
+    expect(mocks.getDeviceOverview).toHaveBeenCalledTimes(2)
+    expect(mocks.refreshDeviceDetails).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('clears selected configuration snapshots when the page or device changes', async () => {
     const source = { available: true, source: 'snapshot', collected_at: '', reason: null }
     mocks.getDeviceDetailSection.mockImplementation(async (_id, _section, query) => ({

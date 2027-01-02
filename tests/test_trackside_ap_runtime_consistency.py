@@ -344,7 +344,7 @@ def test_ac_side_lldp_reports_incomplete_switch_station_data():
     assert item.matched_switch_device_id == "sw-zte"
 
 
-def test_ac_side_lldp_reports_missing_station_plan():
+def test_ac_side_lldp_counts_confirmed_online_without_station_plan():
     resource = {
         **_resource(),
         "lldp_neighbor_name": "HZDT-SC",
@@ -369,10 +369,15 @@ def test_ac_side_lldp_reports_missing_station_plan():
         ],
     )
 
-    item = scope.unmatched_online_items[0]
-    assert item.association_status == "ap_plan_not_found"
-    assert item.reason_code == "AP_PLAN_NOT_FOUND"
-    assert item.plan_station_id == "station-a"
+    assert not scope.unmatched_online_items
+    assert scope.fit_ap_matched_online_count == 1
+    assert scope.fit_ap_plan_not_found_count == 0
+    row, = scope.station_statistics()
+    assert row["station_id"] == "station-a"
+    assert row["planning_missing"] is True and row["status"] == "unplanned_online"
+    assert (row["planned_ap_count"], row["actual_online_count"], row["online_rate"]) == (0, 1, None)
+    assert "缺少有效正式 AP 规划" in row["warning"]
+    assert "同名" not in row["warning"]
 
 
 def test_ac_side_lldp_reports_plan_station_missing_and_invalid():
@@ -407,10 +412,20 @@ def test_ac_side_lldp_reports_plan_station_missing_and_invalid():
         switch_identity_rows=[switch],
     )
 
-    assert missing.unmatched_online_items[0].reason_code == "PLAN_STATION_MISSING"
-    assert missing.fit_ap_plan_station_missing_count == 1
-    assert invalid.unmatched_online_items[0].reason_code == "PLAN_STATION_INVALID"
-    assert invalid.fit_ap_plan_station_invalid_count == 1
+    for scope, expected, not_expected in [
+        (missing, "未填写正式站点 ID", "引用无效站点 ID"),
+        (invalid, "引用无效站点 ID", "未填写正式站点 ID"),
+    ]:
+        assert not scope.unmatched_online_items
+        assert scope.fit_ap_matched_online_count == 1
+        assert scope.fit_ap_plan_station_missing_count == scope.fit_ap_plan_station_invalid_count == 0
+        assert scope.plans_by_station == {}
+        row, = scope.station_statistics()
+        assert row["station_id"] == "station-a"
+        assert row["planning_missing"] and row["status"] == "unplanned_online"
+        assert (row["planned_ap_count"], row["actual_online_count"], row["online_rate"]) == (0, 1, None)
+        assert "同名 AP 规划记录" in row["warning"]
+        assert expected in row["warning"] and not_expected not in row["warning"]
 
 
 def test_unmatched_category_counts_survive_detail_truncation():

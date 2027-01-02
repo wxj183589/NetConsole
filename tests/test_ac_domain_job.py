@@ -19,7 +19,9 @@ from netconsole.services.ac.ac_models import (
     FIT_AP_SNAPSHOT_STATUS_SUCCESS_WITH_ROWS,
 )
 from netconsole.services.ac.ac_resource_service import AcResourceRefreshCancelled, AcResourceService
+from netconsole.services.ac.ac_overview_service import build_ac_overview
 from netconsole.services.background_job import BackgroundJob
+from netconsole.services.job_center.job_context import BackgroundTaskCancelled
 from netconsole.services.job_center.handlers import ac_jobs
 from netconsole.services.job_center.job_runner import run_job
 
@@ -164,6 +166,39 @@ def test_ac_resource_service_runs_info_and_single_ap_collectors(tmp_path: Path) 
     assert detail.target_ap_uuid == "ap-1"
     assert detail.bbssid_rows_parsed == 1
     assert calls == [("info", ""), ("detail", "ap-1")]
+
+
+def test_ac_fit_ap_verbose_partial_batch_keeps_partial_terminal_outcome(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from netconsole.services.ac import ac_resource_service
+
+    def verbose_collector(_device, _site_name, **_kwargs):
+        return SimpleNamespace(
+            success=True, collect_run_uuid="verbose-partial-1", raw_log_path="",
+            command_results=[], detail_rows_updated=2, detail_failed_count=1,
+            detail_mode="all", error_message=None, warnings=(),
+        )
+
+    monkeypatch.setattr(ac_resource_service, "collect_h3c_fit_ap_verbose", verbose_collector)
+    service = AcResourceService(
+        _FakeDeviceRepository(_ac_device()),  # type: ignore[arg-type]
+        _FakeAcRepository(),  # type: ignore[arg-type]
+        PathResolver(tmp_path),
+    )
+    result = service.refresh_fit_ap_verbose(
+        AcResourceRefreshRequest(device_uuid="ac-001", site_name="demo"),
+    )
+
+    terminal = result.to_terminal_payload()
+    assert terminal["success"] is True
+    assert terminal["detail_rows_updated"] == 2
+    assert terminal["detail_failed_count"] == 1
+    assert terminal["collection"]["status"] == "PARTIAL"
+    assert terminal["business_outcome"] == "PARTIAL_SUCCESS"
+    assert terminal["partial_success"] is True
+    assert terminal["persisted_components"] == ["AP_DETAIL"]
+    assert terminal["failed_components"] == ["AP_DETAIL"]
 
 
 def test_ac_fit_ap_resource_job_finished_failed_and_cancelled(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -420,8 +455,8 @@ def test_ac_fit_ap_resource_job_keeps_legacy_load_mode(monkeypatch: pytest.Monke
 
 def test_local_overview_terminal_payload_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        ac_jobs.legacy_tasks,
-        "_ac_overview_refresh",
+        ac_jobs,
+        "build_ac_overview",
         lambda *_args: {
             "overview_rows": [
                 {"site": f"站点-{index}", "total": 30, "online": 20, "offline": 10}
@@ -438,6 +473,28 @@ def test_local_overview_terminal_payload_is_bounded(monkeypatch: pytest.MonkeyPa
     assert result.result["overview_row_count"] == 2000
     assert result.result["offline_ap_ledger_row_count"] == 2000
     assert len(json.dumps(result.to_event(), ensure_ascii=False).encode("utf-8")) < 64 * 1024
+
+
+def test_local_overview_job_does_not_delegate_to_legacy_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        ac_jobs,
+        "build_ac_overview",
+        lambda *_args: {
+            "overview_rows": [{"site": "站点-1", "total": 1, "online": 1, "offline": 0}],
+            "offline_ap_ledger_rows": [],
+            "uses_trackside_plan": False,
+        },
+    )
+
+    result = run_job(BackgroundJob(job_id="overview-native", task_type="ac_overview_refresh"))
+
+    assert result.ok is True
+    assert result.result["overview_summary"] == {"total": 1, "online": 1, "offline": 0}
+
+
+def test_native_overview_service_preserves_job_cancellation() -> None:
+    with pytest.raises(BackgroundTaskCancelled, match="后台任务已取消"):
+        build_ac_overview({}, should_cancel=lambda: True)
 
 
 def test_ac_info_and_fit_ap_detail_jobs_deliver_collection_results(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

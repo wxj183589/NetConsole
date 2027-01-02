@@ -370,6 +370,43 @@ def test_log_chunks_use_byte_cursor_tail_and_utf8_replacement(tmp_path: Path) ->
     assert [line.text for line in tail.lines] == ["new"]
 
 
+@pytest.mark.parametrize("trailing_newline", [False, True])
+def test_archived_log_tail_returns_requested_line_count(
+    tmp_path: Path, trailing_newline: bool
+) -> None:
+    service = _service(tmp_path)
+    session = _session(service, f"archived-log-tail-{trailing_newline}")
+    raw = session / "logs" / "collector.log"
+    raw.write_bytes(("one\ntwo\nthree\nfour" + ("\n" if trailing_newline else "")).encode())
+    package = session / "outputs" / f"{session.name}.zip"
+    with zipfile.ZipFile(package, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.write(raw, "logs/collector.log")
+    raw.unlink()
+
+    result = service.read_log_chunk(
+        "site-a", session.name, "collector", limit=2, tail=True
+    )
+
+    assert [line.text for line in result.lines] == ["three", "four"]
+
+
+def test_raw_tail_keeps_archived_oversized_unbroken_record(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    session = _session(service, "archived-oversized-raw")
+    raw = session / "raw" / "mesh_link_raw.log"
+    payload = ("X" * (4 * 1024 * 1024 + 17)).encode()
+    raw.write_bytes(payload)
+    package = session / "outputs" / f"{session.name}.zip"
+    with zipfile.ZipFile(package, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.write(raw, "raw/mesh_link_raw.log")
+    raw.unlink()
+
+    result = service.read_raw_tail("site-a", session.name, "mesh_link", tail=1)
+
+    assert result.exists is True
+    assert result.lines == ["X" * (4 * 1024 * 1024)]
+
+
 def test_log_errors_are_controlled(tmp_path: Path) -> None:
     service = _service(tmp_path)
     _session(service, "logs")
@@ -524,6 +561,11 @@ def test_business_tables_use_new_keys_active_rows_and_strip_source_fields(tmp_pa
     assert len(main.rows) == 1
     assert main.rows[0] == {
         "device_time": "2026-07-13 10:00:00",
+        "time_evidence": {
+            "basis": "unconfirmed",
+            "reported_device_clock": None,
+            "collector_time": "2026-07-13 10:00:00.100",
+        },
         "radio": 1,
         "link_state": "ACTIVE",
         "peer_name": "未关联",
@@ -1007,7 +1049,94 @@ def test_timeline_pagination_bounds_each_database_source(tmp_path: Path) -> None
     ]
 
 
+
+def test_timeline_switch_limit_orders_by_the_same_display_clock_as_the_merge(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    session = _session(service, "timeline-switch-clock")
+    db = session / "parsed" / "online_diagnosis.sqlite"
+    _metric_database(db)
+    with sqlite3.connect(db) as conn:
+        conn.execute("DELETE FROM switch_realtime_events")
+        conn.execute("UPDATE switch_history_events SET event_time_device = '2026-07-13 22:00:00'")
+        conn.execute(
+            "INSERT INTO switch_history_events (id, event_time_local, event_time_device, switch_reason_text) "
+            "VALUES (2, NULL, '2026-07-13 11:00:00', 'device-only')"
+        )
+
+    first = service.query_timeline("site-a", "timeline-switch-clock", limit=1)[0]
+    second = service.query_timeline("site-a", "timeline-switch-clock", limit=1, offset=1)[0]
+
+    assert (first.event_id, first.local_time, first.device_time) == (
+        "switch-1", "2026-07-13 10:01:00", "2026-07-13 22:00:00"
+    )
+    assert (second.event_id, second.local_time, second.device_time) == (
+        "switch-2", None, "2026-07-13 11:00:00"
+    )
+
+
+def test_timeline_equal_clock_uses_stable_integer_order_across_pages(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    session = _session(service, "timeline-equal-clock")
+    db = session / "parsed" / "online_diagnosis.sqlite"
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TABLE analysis_events (id INTEGER PRIMARY KEY, collector_time TEXT, event_type TEXT, severity TEXT, "
+            "summary_text TEXT, details_json TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO analysis_events VALUES (?, '2026-07-13 10:00:00', 'diagnosis', 'info', '', '{}')",
+            [(10,), (3,), (2,)],
+        )
+
+    assert [
+        service.query_timeline("site-a", "timeline-equal-clock", limit=1, offset=offset)[0].event_id
+        for offset in range(3)
+    ] == ["analysis-2", "analysis-3", "analysis-10"]
+
+
 def test_query_service_has_no_qt_dependency() -> None:
     source = Path("src/netconsole/services/online_mr/query_service.py").read_text(encoding="utf-8")
     assert "PySide6" not in source
     assert "QObject" not in source
+
+
+def test_timeline_uses_one_session_lookup_for_notes_and_parsed_rows(tmp_path: Path, monkeypatch) -> None:
+    service = _service(tmp_path)
+    # Legacy archives can reuse a session basename for two different MR identities.
+    first = _session(service, "duplicate-session", mr="MR-01")
+    second = _session(service, "duplicate-session", mr="MR-02")
+    for folder, label in ((first, "first"), (second, "second")):
+        (folder / "manual_notes.jsonl").write_text(
+            "bad JSON\n" + json.dumps({"local_time": "2026-07-13 10:00:00", "note": f"{label}-note"}) + "\n",
+            encoding="utf-8",
+        )
+        with sqlite3.connect(folder / "parsed" / "online_diagnosis.sqlite") as connection:
+            connection.execute(
+                "CREATE TABLE analysis_events (id INTEGER PRIMARY KEY, collector_time TEXT, "
+                "event_type TEXT, severity TEXT, summary_text TEXT, details_json TEXT)"
+            )
+            connection.execute(
+                "INSERT INTO analysis_events VALUES (1, '2026-07-13 10:00:01', 'diagnosis', 'info', ?, '{}')",
+                (f"{label}-event",),
+            )
+
+    ordered = service.store.list_session_dirs("site-a")
+    assert len(ordered) == 2 and set(ordered) == {first, second}
+    label = "first" if ordered[0] == first else "second"
+    scans = []
+
+    def enumerate_sessions(site):
+        assert site == "site-a"
+        scans.append(site)
+        # Model a concurrent archive refresh changing which duplicate is first.
+        return ordered if len(scans) == 1 else ordered[::-1]
+
+    monkeypatch.setattr(service.store, "list_session_dirs", enumerate_sessions)
+    rows = service.query_timeline("site-a", "duplicate-session", limit=2)
+    assert [row.title for row in rows] == [f"{label}-note", f"{label}-event"]
+    assert rows[0].event_id == "note-1"
+    assert scans == ["site-a"]
+    scans.clear()
+    retained = service.list_notes("site-a", "duplicate-session", limit=1)
+    assert [row.title for row in retained] == [f"{label}-note"]
+    assert scans == ["site-a"]

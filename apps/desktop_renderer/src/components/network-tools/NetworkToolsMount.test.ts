@@ -11,6 +11,8 @@ import type { TaskItem } from '../../types/task'
 import NetworkToolboxPanel from './NetworkToolboxPanel.vue'
 import WirelessScanPanel from './WirelessScanPanel.vue'
 import {
+  calculateV2Local,
+  listNetworkTasks,
   cancelNetworkTask,
   cancelWirelessTask,
   exportNetworkTask,
@@ -28,6 +30,7 @@ import {
 } from '../../api/networkTools'
 
 vi.mock('../../api/networkTools', () => ({
+  calculateV2Local: vi.fn(), listNetworkTasks: vi.fn(async()=>[]),
   calculateIpv4: vi.fn(), calculateIpv6: vi.fn(), calculateSubnets: vi.fn(), calculateVlsm: vi.fn(), calculateWildcard: vi.fn(), summarizeRoutes: vi.fn(),
   cancelNetworkTask: vi.fn(), exportNetworkTask: vi.fn(), getNetworkExportArtifact: vi.fn(), getNetworkTask: vi.fn(), listNetworkTaskResults: vi.fn(), startNetworkTask: vi.fn(), getNetworkProbeEnvironment: vi.fn(),
   cancelWirelessTask: vi.fn(), createWirelessProject: vi.fn(), deleteWirelessProject: vi.fn(), exportWirelessScan: vi.fn(), getWirelessExportArtifact: vi.fn(), getWirelessTask: vi.fn(), getWirelessRunDetail: vi.fn(), listWirelessAdapters: vi.fn(), listWirelessProjects: vi.fn(), listWirelessResults: vi.fn(), listWirelessRuns: vi.fn(), startWirelessScan: vi.fn(),
@@ -66,6 +69,26 @@ describe('mounted network tools lifecycle', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('keeps mature address calculator usable in V2 without loading or dispatching diagnostic tasks',async()=>{
+    const pinia=createPinia()
+    setActivePinia(pinia)
+    vi.mocked(calculateV2Local).mockResolvedValue({rows:[],summary:{total_addresses:'340282366920938463463374607431768211456'},errors:[]})
+    const wrapper=shallowMount(NetworkToolboxPanel,{props:{calculationOnly:true},global:mountGlobal(pinia)})
+    await flushPromises()
+    const vm=wrapper.vm as any
+    vm.calculator='ipv6'
+    vm.text='::/0'
+    await vm.calculate()
+    await vm.startProbe()
+    expect(calculateV2Local).toHaveBeenCalledExactlyOnceWith('ipv6',{text:'::/0'})
+    expect(vm.result.summary.total_addresses).toBe('340282366920938463463374607431768211456')
+    expect(getNetworkProbeEnvironment).not.toHaveBeenCalled()
+    expect(listNetworkTasks).not.toHaveBeenCalled()
+    expect(startNetworkTask).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="start-probe"]').exists()).toBe(false)
+    wrapper.unmount()
   })
 
   it('mounts source selection, continuous stop, paging, status grid and cancelled export without owning global polling', async () => {

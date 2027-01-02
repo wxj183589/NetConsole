@@ -8,10 +8,12 @@ import GlobalTaskStatusBar from './GlobalTaskStatusBar.vue'
 import { ElMessage } from 'element-plus'
 
 import { getHealth, getRendererBuildMeta } from '../api/client'
-import { isFeatureEnabled, isFeatureVisible, loadRendererFeatures } from '../features'
+import { getIntegerRuntimeReady } from '../api/v2IntegerCatalog'
+import { isFeatureVisible, loadRendererFeatures } from '../features'
 import {
   findNavigation,
   visibleNavigation,
+  visibleV2ProductNavigation,
   type NavigationItem,
 } from '../navigation/registry'
 import DesktopRuntimeStatus from '../components/DesktopRuntimeStatus.vue'
@@ -19,8 +21,10 @@ import CurrentSiteIndicator from '../components/CurrentSiteIndicator.vue'
 import WorkspaceTabBar from '../components/workspace/WorkspaceTabBar.vue'
 import { t } from '../i18n/runtime'
 import { visibleVersionIdentity } from '../platform/buildIdentity'
+import { clearSiteContext, refreshSiteContext } from '../stores/siteContext'
 import {
   getPlatformAdapter,
+  getRuntimeConfig,
   onPlatformRuntimeStatusChanged,
 } from '../platform/runtime'
 import { setWorkspaceWindowTitleContext } from '../workspace/runtime'
@@ -35,6 +39,8 @@ const BUILD_MISMATCH_MESSAGE = '当前 Desktop Renderer 资源与后端版本不
 
 const route = useRoute()
 const workspace = useWorkspaceStore()
+const initialRuntime = getRuntimeConfig()
+const v2Product = initialRuntime.hostType === 'electron' && Boolean(initialRuntime.integerPersistentReadOnly)
 const version = ref('')
 const overlay = (navigator as Navigator & { windowControlsOverlay?: EventTarget & { visible: boolean } }).windowControlsOverlay
 const showNativeOverlay = ref(Boolean(overlay?.visible))
@@ -52,8 +58,9 @@ let moduleTrigger: HTMLElement | undefined
 let removeTraySiteSwitchListener: (() => void) | undefined
 let removeRuntimeStatusListener: (() => void) | undefined
 let backendHealthGeneration = 0
+let backendHealthController: AbortController | undefined
 
-const navigationItems = computed(() => visibleNavigation(isFeatureVisible))
+const navigationItems = computed(() => v2Product ? visibleV2ProductNavigation() : visibleNavigation(isFeatureVisible))
 const activeNavigation = computed(() => findNavigation(String(route.meta.navigationId || 'dashboard')))
 const activeMenu = computed(() => activeNavigation.value?.route_path || '/')
 const activeModule = computed(() => navigationItems.value.find(entry =>
@@ -61,7 +68,8 @@ const activeModule = computed(() => navigationItems.value.find(entry =>
 ))
 const openedModule = computed(() => navigationItems.value.find(entry => entry.navigation_id === openedModuleId.value))
 const frontendMismatch = computed(() => (
-  !import.meta.env.DEV
+  !v2Product
+  && !import.meta.env.DEV
   && backendOnline.value
   && !serverBuildWarningPresent.value
   && (!frontendMetaLoaded.value || !frontendBuildId.value || frontendBuildId.value !== backendBuildId.value)
@@ -104,7 +112,7 @@ async function selectNavigation(path: string): Promise<void> {
 }
 
 async function openChangelog(): Promise<void> {
-  await workspace.openOrActivateRoute('/logs?tab=changelog')
+  await workspace.openOrActivateRoute(v2Product ? '/logs?tab=about' : '/logs?tab=changelog')
 }
 
 function updateViewport(): void {
@@ -113,6 +121,44 @@ function updateViewport(): void {
 
 async function refreshBackendHealth(): Promise<void> {
   const generation = ++backendHealthGeneration
+  backendHealthController?.abort()
+  const controller = backendHealthController = new AbortController()
+  if (v2Product) {
+    try {
+      const runtime = getRuntimeConfig()
+      const scope = runtime.hostType === 'electron' ? runtime.integerPersistentReadOnly : undefined
+      if (!scope) throw new Error('V2 运行时绑定范围未加载')
+      const ready = await getIntegerRuntimeReady(controller.signal)
+      if (
+        ready.profile !== 'persistent-readonly'
+        || ready.model !== 'netconsole-v2-integer'
+        || ready.schema_version !== 1
+        || ready.status !== 'ready'
+        || String(ready.site_id) !== scope.siteId
+        || ready.launch_id !== scope.launchId
+      ) throw new Error('V2 运行时就绪范围不匹配')
+      await refreshSiteContext()
+      if (generation !== backendHealthGeneration || controller.signal.aborted) return
+      backendOnline.value = true
+      dataRoot.value = ''
+      dataEnvironmentLabel.value = 'V2'
+      unattendedStatus.value = '已确认'
+      setWorkspaceWindowTitleContext('', 'V2')
+      if (!version.value) {
+        try { version.value = (await getPlatformAdapter().getAppInfo()).version } catch { /* keep the shell usable */ }
+      }
+    } catch {
+      if (generation !== backendHealthGeneration || controller.signal.aborted) return
+      backendOnline.value = false
+      dataRoot.value = ''
+      dataEnvironmentLabel.value = 'V2 · 未连接'
+      unattendedStatus.value = '不可用'
+      setWorkspaceWindowTitleContext('', dataEnvironmentLabel.value)
+    } finally {
+      if (backendHealthController === controller) backendHealthController = undefined
+    }
+    return
+  }
   try {
     const health = await getHealth()
     if (generation !== backendHealthGeneration) return
@@ -127,6 +173,8 @@ async function refreshBackendHealth(): Promise<void> {
     setWorkspaceWindowTitleContext(dataRoot.value, dataEnvironmentLabel.value)
   } catch {
     if (generation === backendHealthGeneration) backendOnline.value = false
+  } finally {
+    if (backendHealthController === controller) backendHealthController = undefined
   }
 }
 
@@ -155,18 +203,24 @@ onMounted(async () => {
       return
     }
     backendHealthGeneration += 1
+    backendHealthController?.abort()
     backendOnline.value = false
+    dataEnvironmentLabel.value = status.state === 'failed' ? 'V2 · 未连接' : 'V2 · 连接中'
+    unattendedStatus.value = status.state === 'failed' ? '不可用' : '连接中'
+    if (v2Product) clearSiteContext(status.state === 'failed' ? 'error' : 'loading')
   })
-  removeTraySiteSwitchListener = getPlatformAdapter().onTraySiteSwitchRequested((siteId) => {
-    void handleTraySiteSwitchRequested(siteId)
-  })
-  try {
-    await loadRendererFeatures()
-  } catch {
-    // Feature 快照不可用时保持 fail-closed，仅保留无 Feature Gate 的 Dashboard。
+  if (!v2Product) {
+    removeTraySiteSwitchListener = getPlatformAdapter().onTraySiteSwitchRequested((siteId) => {
+      void handleTraySiteSwitchRequested(siteId)
+    })
+    try {
+      await loadRendererFeatures()
+    } catch {
+      // Feature 快照不可用时保持 fail-closed，仅保留无 Feature Gate 的 Dashboard。
+    }
   }
   await refreshBackendHealth()
-  if (!import.meta.env.DEV) {
+  if (!v2Product && !import.meta.env.DEV) {
     try {
       const metadata = await getRendererBuildMeta()
       frontendBuildId.value = metadata.build_id
@@ -185,6 +239,7 @@ onBeforeUnmount(() => {
   stopExportSaveCoordinator()
   removeTraySiteSwitchListener?.()
   removeRuntimeStatusListener?.()
+  backendHealthController?.abort()
 })
 </script>
 
@@ -197,7 +252,7 @@ onBeforeUnmount(() => {
           :aria-label="railVisible ? t('shell.hide_rail', '隐藏全局导航') : t('shell.show_rail', '显示全局导航')"
           :aria-pressed="!railVisible" @click="toggleRail" />
       </div>
-      <WorkspaceTabBar />
+      <WorkspaceTabBar :v2-product="v2Product" />
       <div class="title-bar-drag-space" aria-hidden="true" />
     </header>
     <div class="shell-body">
@@ -205,17 +260,17 @@ onBeforeUnmount(() => {
         :expanded="openedModuleId" @select="selectModule" @hide="toggleRail" />
       <button v-if="openedModule" class="module-menu-dismiss" type="button" tabindex="-1"
         aria-label="关闭模块导航" @click="closeModuleMenu()" />
-      <ModuleSidebar v-if="openedModule" id="module-navigation" :module="openedModule"
+      <ModuleSidebar v-if="openedModule" id="module-navigation" :module="openedModule" :v2-product="v2Product"
         :active="activeMenu" @select="selectNavigation" @hide="closeModuleMenu()" />
       <main class="app-main">
         <el-alert v-if="frontendMismatch" class="frontend-build-warning" :title="t('shell.build_mismatch', BUILD_MISMATCH_MESSAGE)" type="warning" show-icon :closable="false" />
         <AppRouteView />
       </main>
     </div>
-    <GlobalTaskStatusBar :backend-online="backendOnline" :data-root="dataRoot" :unattended-status="unattendedStatus">
+    <GlobalTaskStatusBar :backend-online="backendOnline" :data-root="dataRoot" :unattended-status="unattendedStatus" :v2-product="v2Product">
       <template #site><CurrentSiteIndicator /></template>
       <template #version>
-        <button class="status-version" type="button" :title="t('shell.changelog', '打开更新日志')" @click="openChangelog">v{{ version || '--' }}</button>
+        <button class="status-version" type="button" :title="v2Product ? '关于当前运行版本' : t('shell.changelog', '打开更新日志')" @click="openChangelog">v{{ version || '--' }}</button>
       </template>
       <DesktopRuntimeStatus />
     </GlobalTaskStatusBar>

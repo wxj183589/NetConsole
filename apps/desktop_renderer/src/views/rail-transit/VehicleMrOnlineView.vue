@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import VehicleHistorySignalEvidence from '../../components/rail-transit/VehicleHistorySignalEvidence.vue'
 import NcFloatingWindow from '../../components/workspace/NcFloatingWindow.vue'
 import { ElMessage } from 'element-plus'
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref } from 'vue'
@@ -45,11 +46,15 @@ const { confirm } = useConfirm()
 const userSelectedExport = useUserSelectedExport()
 const storageKey = 'netconsole.vehicle-mr-online.last-task'
 const terminalStates = new Set(['COMPLETED', 'FAILED', 'CANCELLED'])
+const historyPageSize = 100
 const loading = ref(false)
 const error = ref('')
 const page = ref<VehicleMrOnlinePage | null>(null)
 const task = ref<VehicleMrOnlineTask | null>(null)
-const events = ref<Array<Record<string, unknown>>>([])
+const historyResult = ref<{
+  trainId: string; siteId: string; rows: Record<string, unknown>[]; total: number; page: number; pageSize: number
+} | null>(null)
+let historyRequest = 0
 const selectedTrain = ref<VehicleMrTrainState | null>(null)
 const detailVisible = ref(false)
 const mappingVisible = ref(false)
@@ -59,6 +64,7 @@ const selectedControllerId = ref('')
 const collectionInterval = ref(10)
 const historyRange = ref<[string, string] | []>([])
 const historyFilters = reactive({ car_end_label: [] as string[], event_status: [] as string[], station: '', ap_name: '' })
+const historyPage = ref(1)
 const mappingImportInput = ref<HTMLInputElement | null>(null)
 const mappingDuplicateStrategy = ref<'replace' | 'skip' | 'error'>('replace')
 const mappingPreview = ref<VehicleMrMappingPreview | null>(null)
@@ -198,29 +204,65 @@ function currentHistoryFilters(): VehicleMrHistoryFilters {
   return {
     start_time: historyRange.value[0] || '', end_time: historyRange.value[1] || '',
     car_end_label: historyFilters.car_end_label, event_status: historyFilters.event_status,
-    station: historyFilters.station, ap_name: historyFilters.ap_name, limit: 1000,
+    station: historyFilters.station, ap_name: historyFilters.ap_name,
+    page: historyPage.value, page_size: historyPageSize,
   }
 }
-async function loadEvents(): Promise<void> {
-  if (!selectedTrain.value) return
+function currentHistoryExportFilters(): VehicleMrHistoryFilters {
+  const { page, page_size, ...filters } = currentHistoryFilters()
+  return { ...filters, limit: 2000, all_matching: true }
+}
+const selectedHistory = computed(() => {
+  const h = historyResult.value
+  return h && h.trainId === selectedTrain.value?.train_id && h.siteId === page.value?.site_id ? h : null
+})
+async function loadTrainHistory(row: VehicleMrTrainState, includeDetail: boolean): Promise<void> {
+  const request = ++historyRequest
+  const siteId = page.value?.site_id
+  if (!siteId) return
+  const previousHistory = historyResult.value?.trainId === row.train_id && historyResult.value.siteId === siteId
+    ? historyResult.value : null
+  const isCurrent = () => request === historyRequest && selectedTrain.value?.train_id === row.train_id && page.value?.site_id === siteId
   loading.value = true; error.value = ''
-  try { events.value = (await listVehicleMrEvents(selectedTrain.value.train_id, currentHistoryFilters())).items }
-  catch (reason) { error.value = failure(reason, '列车经过历史加载失败') }
-  finally { loading.value = false }
+  try {
+    const [historyOutcome, detailOutcome] = await Promise.allSettled([
+      listVehicleMrEvents(row.train_id, currentHistoryFilters()),
+      includeDetail ? getVehicleMrOnlineDetail(row.train_id) : Promise.resolve(null),
+    ])
+    if (!isCurrent()) return
+    const failures: string[] = []
+    if (detailOutcome.status === 'fulfilled') {
+      if (detailOutcome.value) selectedTrain.value = detailOutcome.value
+    } else {
+      failures.push(failure(detailOutcome.reason, '列车通信详情加载失败'))
+    }
+    if (historyOutcome.status === 'fulfilled') {
+      const history = historyOutcome.value
+      historyResult.value = {
+        trainId: row.train_id, siteId, rows: history.items, total: history.total,
+        page: history.page, pageSize: history.page_size,
+      }
+    } else {
+      if (previousHistory) historyResult.value = previousHistory
+      failures.push(failure(historyOutcome.reason, '经过历史加载失败'))
+    }
+    if (failures.length) error.value = failures.join('；')
+  } finally { if (request === historyRequest) loading.value = false }
+}
+async function loadEvents(resetPage = true): Promise<void> {
+  if (!selectedTrain.value) return
+  if (resetPage) historyPage.value = 1
+  await loadTrainHistory(selectedTrain.value, false)
+}
+async function changeHistoryPage(value: number): Promise<void> {
+  historyPage.value = value
+  await loadEvents(false)
 }
 async function openDetail(row: VehicleMrTrainState): Promise<void> {
-  selectedTrain.value = row; detailVisible.value = true; loading.value = true; error.value = ''
-  try {
-    const [detail, history] = await Promise.all([
-      getVehicleMrOnlineDetail(row.train_id),
-      listVehicleMrEvents(row.train_id, currentHistoryFilters()),
-    ])
-    selectedTrain.value = detail
-    events.value = history.items
-  } catch (reason) { error.value = failure(reason, '列车通信详情加载失败') }
-  finally { loading.value = false }
+  selectedTrain.value = row; detailVisible.value = true
+  await loadTrainHistory(row, true)
 }
-function resetHistory(): void { historyRange.value = []; historyFilters.car_end_label = []; historyFilters.event_status = []; historyFilters.station = ''; historyFilters.ap_name = ''; void loadEvents() }
+function resetHistory(): void { historyRange.value = []; historyFilters.car_end_label = []; historyFilters.event_status = []; historyFilters.station = ''; historyFilters.ap_name = ''; historyPage.value = 1; void loadEvents(false) }
 async function exportHistory(): Promise<void> {
   if (!selectedTrain.value) return
   loading.value = true
@@ -231,7 +273,7 @@ async function exportHistory(): Promise<void> {
       action: 'rail.vehicle_history',
       suggestedName: `${safeExportPart(selected.train_name || selected.train_id || '列车')}-经过历史-${exportTimestamp()}.xlsx`,
       context: { trainId: selected.train_id },
-      submit: () => exportVehicleMrHistory(selected.train_id, currentHistoryFilters()),
+      submit: () => exportVehicleMrHistory(selected.train_id, currentHistoryExportFilters()),
     })
     if (result.status === 'cancelled') return
     rememberTask(result.task)
@@ -374,7 +416,10 @@ onBeforeUnmount(stopPolling)
       </div>
       <h3>最近状态变化</h3>
       <div class="history-toolbar"><el-date-picker v-model="historyRange" type="datetimerange" value-format="YYYY-MM-DD HH:mm:ss" start-placeholder="开始时间" end-placeholder="结束时间" /><NcMultiValueFilter v-model="historyFilters.car_end_label" :options="['TC1','TC2']" placeholder="全部端别" /><NcMultiValueFilter v-model="historyFilters.event_status" :options="['在线','离线']" placeholder="全部状态" /><el-input v-model="historyFilters.station" clearable placeholder="车站" /><el-input v-model="historyFilters.ap_name" clearable placeholder="轨旁 AP" /><el-button type="primary" :loading="loading" @click="loadEvents">查询</el-button><el-button @click="resetHistory">重置</el-button><el-button :disabled="!isFeatureEnabled('capability.train_online.history_export') || taskRunning" @click="exportHistory">导出</el-button></div>
-      <NcDataTable table-id="rail-vehicle-mr-online-history" route-key="/rail-transit/train-online" :data="events" :columns="eventColumns" :show-column-settings="false" :stripe="false" border height="360" empty-text="暂无经过历史" />
+      <div v-if="selectedHistory" class="history-page-summary">当前第 {{ selectedHistory.page }} 页，共 {{ selectedHistory.total }} 条历史记录</div>
+      <VehicleHistorySignalEvidence v-if="selectedHistory" :rows="selectedHistory.rows" />
+      <NcDataTable table-id="rail-vehicle-mr-online-history" route-key="/rail-transit/train-online" :data="selectedHistory?.rows || []" :columns="eventColumns" :show-column-settings="false" :stripe="false" border height="360" empty-text="暂无经过历史" />
+      <el-pagination v-if="selectedHistory && selectedHistory.total > selectedHistory.pageSize" class="history-pagination" :current-page="selectedHistory.page" :page-size="selectedHistory.pageSize" layout="prev, pager, next" :total="selectedHistory.total" @current-change="changeHistoryPage" />
     </div></NcFloatingWindow>
     <el-dialog v-model="mappingVisible" title="列车 MR 映射表" width="min(1150px, 96vw)" destroy-on-close><div class="mapping-toolbar"><el-select v-model="mappingDuplicateStrategy" style="width:150px"><el-option label="重复时覆盖" value="replace" /><el-option label="重复时跳过" value="skip" /><el-option label="重复时报错" value="error" /></el-select><input ref="mappingImportInput" class="hidden" type="file" accept=".xlsx,.csv" @change="chooseMappingImport"><el-button :disabled="!isFeatureEnabled('capability.train_online.mapping_import')" @click="mappingImportInput?.click()">导入并预览</el-button><el-button :disabled="!isFeatureEnabled('capability.train_online.mapping_export')" @click="exportMappingTemplate">导出模板</el-button><el-button @click="loadMappings">刷新</el-button></div><NcDataTable table-id="rail-vehicle-mr-online-mappings" route-key="/rail-transit/train-online" :data="mappings" :columns="mappingColumns" :show-column-settings="false" :stripe="false" border height="520"><template #cell-enabled="{ row }"><el-checkbox v-model="row.enabled" /></template><template #cell-train_display_name="{ row }"><el-input v-model="row.train_display_name" /></template><template #cell-tc1_peer_name="{ row }"><el-input v-model="row.tc1_peer_name" /></template><template #cell-tc2_peer_name="{ row }"><el-input v-model="row.tc2_peer_name" /></template><template #cell-online_policy="{ row }"><el-select v-model="row.online_policy"><el-option label="自动/未知" value="auto" /><el-option label="单端在线-尾端在线" value="single_tail" /><el-option label="双端在线" value="dual_active" /><el-option label="TC1 固定在线" value="single_tc1" /><el-option label="TC2 固定在线" value="single_tc2" /></el-select></template><template #cell-remark="{ row }"><el-input v-model="row.remark" /></template><template #cell-actions="{ $index }"><el-button link type="danger" @click="deleteMapping($index)">删除</el-button></template></NcDataTable><template #footer><el-button @click="addMapping">新增</el-button><el-button @click="mappingVisible = false">取消</el-button><el-button type="primary" :disabled="!isFeatureEnabled('capability.train_online.mapping_write')" @click="saveMappings">保存映射</el-button></template></el-dialog>
     <el-dialog v-model="mappingPreviewVisible" title="列车 MR 映射导入预览" width="900px" append-to-body><div v-if="mappingPreview" class="preview"><el-descriptions :column="5" border><el-descriptions-item label="总行数">{{ mappingPreview.total_count }}</el-descriptions-item><el-descriptions-item label="有效">{{ mappingPreview.valid_count }}</el-descriptions-item><el-descriptions-item label="重复">{{ mappingPreview.duplicate_count }}</el-descriptions-item><el-descriptions-item label="错误">{{ mappingPreview.error_count }}</el-descriptions-item><el-descriptions-item label="SHA-256">{{ mappingPreview.file_sha256.slice(0, 12) }}…</el-descriptions-item></el-descriptions><NcDataTable table-id="rail-vehicle-mr-online-mapping-preview" route-key="/rail-transit/train-online" :data="mappingPreview.rows" :columns="previewColumns" :show-column-settings="false" :stripe="false" border height="350" /><el-alert v-if="!mappingPreview.can_apply" title="预览存在阻断错误，请修正文件或重复策略后重新导入" type="error" :closable="false" /></div><template #footer><el-button @click="mappingPreviewVisible = false">取消</el-button><el-button type="primary" :disabled="!mappingPreview?.can_apply" @click="applyMappingPreview">应用到编辑区</el-button></template></el-dialog>
@@ -382,7 +427,7 @@ onBeforeUnmount(stopPolling)
 </template>
 
 <style scoped>
-.vehicle-page{display:flex;flex-direction:column;gap:16px;min-width:0}.page-heading,.actions,.toolbar,.pagination,.collection-bar,.history-toolbar,.mapping-toolbar{display:flex;align-items:center;gap:12px}.page-heading,.pagination{justify-content:space-between}.page-heading h1{margin:2px 0 6px}.page-heading p,.collection-bar span{margin:0;color:var(--el-text-color-secondary)}.eyebrow{color:var(--el-color-primary)!important;font-size:12px;font-weight:700;letter-spacing:.08em}.actions,.toolbar,.history-toolbar,.collection-bar,.mapping-toolbar{flex-wrap:wrap}.summary-grid{display:grid;grid-template-columns:repeat(4,minmax(130px,1fr));gap:10px}.summary-grid article,.content-card,.endpoint-card{background:var(--el-bg-color);border:1px solid var(--el-border-color-lighter);border-radius:8px}.summary-grid article{padding:13px}.summary-grid span{color:var(--el-text-color-secondary);font-size:12px}.summary-grid strong{display:block;margin-top:6px;font-size:24px}.content-card{padding:14px 16px;overflow:hidden}.toolbar{margin-bottom:12px}.toolbar .el-input{width:190px}.toolbar .el-select{width:140px}.history-toolbar,.mapping-toolbar{margin-bottom:12px}.history-toolbar .el-input{width:130px}.history-toolbar .el-select{width:125px}.pagination{padding-top:12px}.preview,.train-detail-summary{display:flex;flex-direction:column;gap:12px}.endpoint-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.endpoint-card{padding:12px}.endpoint-card header{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}.hidden{display:none}@media(max-width:1000px){.page-heading{align-items:flex-start;flex-direction:column}.summary-grid{grid-template-columns:repeat(2,minmax(130px,1fr))}.endpoint-grid{grid-template-columns:1fr}}@media(max-width:720px){.summary-grid{grid-template-columns:1fr}}
+.vehicle-page{display:flex;flex-direction:column;gap:16px;min-width:0}.page-heading,.actions,.toolbar,.pagination,.collection-bar,.history-toolbar,.mapping-toolbar{display:flex;align-items:center;gap:12px}.page-heading,.pagination{justify-content:space-between}.page-heading h1{margin:2px 0 6px}.page-heading p,.collection-bar span{margin:0;color:var(--el-text-color-secondary)}.eyebrow{color:var(--el-color-primary)!important;font-size:12px;font-weight:700;letter-spacing:.08em}.actions,.toolbar,.history-toolbar,.collection-bar,.mapping-toolbar{flex-wrap:wrap}.summary-grid{display:grid;grid-template-columns:repeat(4,minmax(130px,1fr));gap:10px}.summary-grid article,.content-card,.endpoint-card{background:var(--el-bg-color);border:1px solid var(--el-border-color-lighter);border-radius:8px}.summary-grid article{padding:13px}.summary-grid span{color:var(--el-text-color-secondary);font-size:12px}.summary-grid strong{display:block;margin-top:6px;font-size:24px}.content-card{padding:14px 16px;overflow:hidden}.toolbar{margin-bottom:12px}.toolbar .el-input{width:190px}.toolbar .el-select{width:140px}.history-toolbar,.mapping-toolbar{margin-bottom:12px}.history-toolbar .el-input{width:130px}.history-toolbar .el-select{width:125px}.pagination{padding-top:12px}.history-page-summary{color:var(--el-text-color-secondary);font-size:12px}.history-pagination{justify-content:flex-end;padding-top:8px}.preview,.train-detail-summary{display:flex;flex-direction:column;gap:12px}.endpoint-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.endpoint-card{padding:12px}.endpoint-card header{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}.hidden{display:none}@media(max-width:1000px){.page-heading{align-items:flex-start;flex-direction:column}.summary-grid{grid-template-columns:repeat(2,minmax(130px,1fr))}.endpoint-grid{grid-template-columns:1fr}}@media(max-width:720px){.summary-grid{grid-template-columns:1fr}}
 </style>
 
 <style scoped>

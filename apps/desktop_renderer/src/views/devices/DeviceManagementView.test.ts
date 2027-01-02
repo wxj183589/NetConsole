@@ -1,11 +1,15 @@
 import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
 
-import source from './DeviceManagementView.vue?raw'
+import viewSource from './DeviceManagementView.vue?raw'
+const workspaceStyles = readFileSync(new URL('./deviceWorkspace.css', import.meta.url), 'utf8')
+const source = viewSource + workspaceStyles
 import deviceTypesSource from '../../types/deviceManagement.ts?raw'
 import coordinatorSource from '../../composables/useUserSelectedExport.ts?raw'
 
 describe('Device Management Web view', () => {
   it('centers a responsive 2K workspace and gives the device table the remaining window height', () => {
+    expect(viewSource).toContain('<style scoped src="./deviceWorkspace.css">')
     expect(source).toContain('.device-management { display: flex; width: 100%; height: 100%; max-width: 2240px;')
     expect(source).toContain('margin: 0 auto')
     expect(source).toContain('.table-card { display: flex; min-height: 0; flex: 1;')
@@ -196,10 +200,16 @@ describe('Device Management Web view', () => {
     expect(coordinatorSource).toContain('destinationPath: binding.destinationPath')
     expect(source).toContain("export_scope: scope")
     expect(source).toContain("scope === 'selected' ? [...selectedUuids.value] : []")
+    expect(source).toContain('let importPreviewGeneration = 0')
+    expect(source).toContain('const generation = ++importPreviewGeneration')
+    expect(source).toContain('generation === importPreviewGeneration && importVisible.value && importFile.value === file')
+    expect(source).toContain('importPreviewGeneration++')
     expect(coordinatorSource).toContain('expectedSizeBytes: artifact.size_bytes')
     expect(coordinatorSource).toContain('expectedSha256: artifact.sha256!')
     expect(coordinatorSource).toContain('重新选择保存位置')
     expect(source).toContain('openWindow = true')
+    expect(source).toContain('function handleSiteContextChanged(event: Event)')
+    expect(source).toContain('  closeImportDialog()')
     for (const featureId of [
       'capability.devices.write',
       'capability.devices.collect',

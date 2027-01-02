@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
 import re
 import sys
 import time
 import traceback
-from concurrent.futures import Future, ThreadPoolExecutor
-from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from queue import SimpleQueue
 from threading import Semaphore
 from typing import Callable
 from uuid import uuid4
@@ -24,7 +25,6 @@ from netconsole.models.device import Device
 from netconsole.parsers.h3c.device_parser import parse_device
 from netconsole.parsers.h3c.ac.fit_ap_optical_parser import parse_fit_ap_optical
 from netconsole.parsers.h3c.ac.system_usage_parser import parse_cpu_usage, parse_memory
-from netconsole.parsers.h3c.ac.wlan_ap_address_parser import parse_wlan_ap_addresses
 from netconsole.parsers.h3c.ac.wlan_ap_connection_record_parser import (
     is_wlan_ap_connection_record_output_parseable,
     parse_wlan_ap_connection_records,
@@ -38,10 +38,14 @@ from netconsole.parsers.h3c.ac.wlan_ap_group_parser import (
     parse_wlan_ap_groups,
     parse_wlan_ap_models,
 )
+from netconsole.repositories.trackside_switch_publication import TracksideSwitchPublicationRepository
 from netconsole.services.ac.ap_group_snapshot import save_ap_group_attempt
 from netconsole.parsers.h3c.ac.wlan_ap_parser import parse_wlan_ap_list, parse_wlan_ap_summary
-from netconsole.parsers.h3c.ac.wlan_ap_radio_parser import parse_wlan_ap_radios
-from netconsole.parsers.h3c.ac.wlan_ap_radio_type_parser import parse_wlan_ap_radio_types
+from netconsole.parsers.h3c.ac.wlan_ap_resource_parser import (
+    FIT_AP_RESOURCE_REQUIRED_COMMANDS,
+    _normalize_mac_text,
+    parse_fit_ap_resource_rows,
+)
 from netconsole.parsers.h3c.ac.wlan_ap_radio_verbose_parser import parse_wlan_ap_radio_verbose_bbssid
 from netconsole.parsers.h3c.ac.wlan_ap_unauthenticated_parser import (
     classify_wlan_ap_unauthenticated_snapshot,
@@ -55,9 +59,10 @@ from netconsole.repositories.ac_repository import (
 )
 from netconsole.repositories.device_fact_repository import DeviceFactRepository
 from netconsole.repositories.device_repository import DeviceRepository
+from netconsole.services.ac.fit_ap_direct_v2 import FitApDirectCapture, FitApDirectSession
 from netconsole.services.ac.fit_ap_optical_concurrency import (
     DEFAULT_FIT_AP_OPTICAL_CONCURRENCY,
-    acquire_collection_permit,
+    acquire_trackside_connection,
     clamp_fit_ap_optical_concurrency,
     fit_ap_optical_platform_concurrency_limit,
 )
@@ -85,7 +90,6 @@ from netconsole.services.neighbor_matcher import (
     find_neighbor_optical_module,
     match_ap_from_device_lldp,
     match_neighbor_device,
-    neighbor_read_session,
 )
 from netconsole.services.netmiko_connection import build_netmiko_params, choose_connection_target, sanitize_sensitive_text
 from netconsole.services.offline_ap_ledger import is_fit_ap_offline
@@ -97,11 +101,6 @@ from netconsole.services.terminal_profiles import (
 )
 
 
-FIT_AP_RESOURCE_REQUIRED_COMMANDS = (
-    "display wlan ap all",
-    "display wlan ap all address",
-    "display wlan ap all radio",
-)
 FIT_AP_RESOURCE_OPTIONAL_COMMANDS = (
     "display wlan ap all radio verbose filter bbssid",
     "display wlan ap all connection-record",
@@ -112,6 +111,13 @@ FIT_AP_RESOURCE_OPTIONAL_COMMANDS = (
 )
 FIT_AP_RESOURCE_V5_OPTIONAL_COMMANDS = ("display wlan ap-model",)
 FIT_AP_RESOURCE_COMMANDS = FIT_AP_RESOURCE_REQUIRED_COMMANDS
+
+# Comware can complete a read successfully while rejecting the command. Recognize
+# diagnostic lines, not arbitrary words in AP names, serials or group columns.
+_FIT_AP_INVENTORY_REJECTION = re.compile(
+    r"(?im)^[ \t]*(?:%[ \t]*(?:unrecognized command|incomplete command|ambiguous command|"
+    r"wrong parameter|too many parameters|permission denied|invalid input)\b|error:[ \t]+)"
+)
 
 AC_OVERVIEW_COMMANDS = (
     "display cpu-usage",
@@ -286,6 +292,8 @@ def collect_h3c_ac_resources(
     progress: ProgressCallback | None = None,
     should_cancel: CancelCheck | None = None,
     refresh_ac_overview: bool = True,
+    publish_resources: Callable[[Callable[[sqlite3.Connection], None]], bool] | None = None,
+    project_groups: Callable[[Callable[[tuple[int, str]], None]], bool] | None = None,
 ) -> AcResourceCollectResult:
     resource_result = collect_h3c_fit_ap_resources(
         ac_device,
@@ -294,6 +302,8 @@ def collect_h3c_ac_resources(
         paths=paths,
         progress=progress,
         should_cancel=should_cancel,
+        publish_resources=publish_resources,
+        project_groups=project_groups,
     )
     if not refresh_ac_overview or not resource_result.success:
         return resource_result
@@ -353,6 +363,8 @@ def collect_h3c_fit_ap_resources(
     progress: ProgressCallback | None = None,
     should_cancel: CancelCheck | None = None,
     target_ap_uuid: str = "",
+    publish_resources: Callable[[Callable[[sqlite3.Connection], None]], bool] | None = None,
+    project_groups: Callable[[Callable[[tuple[int, str]], None]], bool] | None = None,
 ) -> AcResourceCollectResult:
     progress = progress or (lambda _message: None)
     should_cancel = should_cancel or (lambda: False)
@@ -371,6 +383,8 @@ def collect_h3c_fit_ap_resources(
     result_raw_log_path = str(raw_log_file) if persist_raw_logs else ""
 
     deep_refresh = bool(str(target_ap_uuid or "").strip())
+    if publish_resources is not None and deep_refresh:
+        raise ValueError("Managed AC resource publication requires a full inventory")
     target_resource = (
         repository.get_fit_ap_resource_by_uuid(str(ac_device.device_uuid), str(target_ap_uuid))
         if deep_refresh
@@ -391,6 +405,16 @@ def collect_h3c_fit_ap_resources(
     progress("正在连接AC...")
     command_results: list[CommandResult] = []
     group_attempt_finished = False
+    pending_group_projection: Callable[[tuple[int, str]], None] | None = None
+    standalone_revision = None
+    standalone_revision_read = True
+    if publish_resources is None and not deep_refresh:
+        try:
+            standalone_revision = TracksideSwitchPublicationRepository(
+                repository.database, stream="ac_resources",
+            ).latest_published_revision(site_name, str(ac_device.device_uuid))
+        except sqlite3.Error:
+            standalone_revision_read = False
 
     def record_group_attempt(
         status: str,
@@ -400,18 +424,24 @@ def collect_h3c_fit_ap_resources(
         inventory_output: str | None = None,
         model_output: str | None = None,
     ) -> None:
-        nonlocal group_attempt_finished
+        nonlocal group_attempt_finished, pending_group_projection
         group_attempt_finished = True
-        try:
+
+        def project(revision: tuple[int, str] | None) -> None:
             save_ap_group_attempt(
-                paths, site_name, str(ac_device.device_uuid),
-                group_attempt_started_at,
-                status,
-                message,
-                output,
-                inventory_output=inventory_output,
-                model_output=model_output,
+                paths, site_name, str(ac_device.device_uuid), group_attempt_started_at,
+                status, message, output, inventory_output=inventory_output, model_output=model_output,
+                resource_revision=revision,
             )
+
+        if publish_resources is not None:
+            pending_group_projection = project
+            return
+        if not standalone_revision_read:
+            progress("AP Group UNAVAILABLE：无法核对当前 AC 资源发布")
+            return
+        try:
+            project(standalone_revision)
         except OSError as exc:
             progress(f"AP Group FAILED：无法保存分组快照（{exc}）")
     if (
@@ -639,17 +669,110 @@ def collect_h3c_fit_ap_resources(
                 resources[0]["ap_mac"] = resources[0].get("ap_mac") or target_resource.get("ap_mac")
         dynamic_summary_available = _can_update_dynamic_summary(command_results, summary)
         progress("正在写入数据库...")
-        resource_commands_ok = all(
-            result.success
-            for result in command_results
+        required_results = {
+            result.command: result.success for result in command_results
             if result.command in FIT_AP_RESOURCE_REQUIRED_COMMANDS
-        )
+        }
+        resource_commands_ok = all(required_results.get(cmd, False) for cmd in FIT_AP_RESOURCE_REQUIRED_COMMANDS)
         resource_snapshot_is_success_empty = _is_success_empty_fit_ap_snapshot(
             outputs, command_results, summary, resources
         )
         resource_snapshot_success = bool(
             resource_commands_ok and (resources or resource_snapshot_is_success_empty)
         )
+        if publish_resources is not None:
+            # Supplemental address/radio rows cannot turn an unreadable main
+            # inventory into a replacement. Confirmed empty still has its
+            # existing, separately verified affirmative evidence.
+            accepted_inventory = resource_snapshot_success and (
+                resource_snapshot_is_success_empty
+                or bool(parse_wlan_ap_list(outputs.get("display wlan ap all", "")))
+            )
+            controller_id = str(ac_device.device_uuid)
+            written = False
+            dynamic_updated = False
+            connection_written = 0
+            unauthenticated_written = 0
+            unauth_state = "NOT_COLLECTED"
+            persistence = FitApResourcePersistenceResult()
+            if accepted_inventory:
+                # Device I/O and parsing are finished. Only the existing run's
+                # own artifacts are flushed here, before attempting publication.
+                for artifact in (raw_log_file, commands_file):
+                    with artifact.open("r+b") as raw_file:
+                        os.fsync(raw_file.fileno())
+                unauth = next((result for result in command_results
+                               if result.command == "display wlan ap unauthenticated"), None)
+                unauth_rows = []
+                unauth_summary = {}
+                if unauth is not None and unauth.success:
+                    unauth_rows = parse_wlan_ap_unauthenticated_rows(
+                        unauth.output, collected_at=started_at, ac_id=controller_id, site_key=site_name,
+                    )
+                    unauth_state = classify_wlan_ap_unauthenticated_snapshot(
+                        unauth.output, unauth_rows, command_success=True,
+                    )
+                    unauth_summary = parse_wlan_ap_unauthenticated_summary(unauth.output)
+                metadata = {
+                    "collect_run_uuid": collect_run_uuid, "raw_log_path": relative_raw_log_path,
+                    "collected_at": started_at, "updated_at": _now(),
+                }
+
+                def write(conn: sqlite3.Connection) -> None:
+                    nonlocal persistence, dynamic_updated, connection_written, unauthenticated_written
+                    active = AcRepository(repository.database, transaction=conn)
+                    if dynamic_summary_available:
+                        active.upsert_ac_ap_dynamic_summary(controller_id, _dynamic_summary_payload(summary))
+                        dynamic_updated = True
+                    persistence = active.replace_fit_ap_resources(controller_id, resources)
+                    if connection_records:
+                        connection_written = active.apply_fit_ap_connection_records(controller_id, connection_records)
+                    if unauth_state in {"SUCCESS_WITH_ROWS", "SUCCESS_EMPTY"}:
+                        active.replace_fit_ap_unauthenticated(
+                            controller_id, {**unauth_summary, **metadata, "snapshot_status": unauth_state},
+                            [{**row, **metadata} for row in unauth_rows],
+                        )
+                        unauthenticated_written = len(unauth_rows)
+
+                _raise_if_cancelled(should_cancel)
+                written = publish_resources(write)
+            if written:
+                # These projections consume committed facts, not a delayed
+                # task's raw row list. The sidecar has a separate publication check.
+                try:
+                    if project_groups is not None and pending_group_projection is not None:
+                        project_groups(pending_group_projection)
+                    ApIdentityMapService(repository.database).ensure_index("ac_fit_ap_refresh_succeeded")
+                    AutomaticApOrganizationService(repository.database).sync(
+                        site_id=site_name, reason="ac_fit_ap_identity_refresh",
+                    )
+                except Exception as exc:
+                    app_logger.log_error(
+                        "AC_RESOURCE_PROJECTION_PENDING",
+                        _detail(ac_device, collect_run_uuid, error=type(exc).__name__),
+                    )
+            error = None if written else "AC 资源快照未发布：响应不完整或采集代次已失效"
+            fact_repository.update_collect_run_status(
+                collect_run_uuid, "success" if written else "failed", error_message=error,
+            )
+            return AcResourceCollectResult(
+                written, controller_id, collect_run_uuid, result_raw_log_path,
+                dynamic_updated if written else False, len(resources) if written else 0,
+                None, False, False, None, error, command_results,
+                unauthenticated_updated=written and unauth_state in {"SUCCESS_WITH_ROWS", "SUCCESS_EMPTY"},
+                unauthenticated_rows_updated=unauthenticated_written if written else 0,
+                unauthenticated_status=unauth_state,
+                connection_record_rows_updated=connection_written if written else 0,
+                batch_serial_duplicates=persistence.batch_serial_duplicates,
+                batch_serial_merged=persistence.batch_serial_merged,
+                serial_identity_conflicts=persistence.serial_identity_conflicts,
+                duplicate_ap_entity_created=persistence.duplicate_ap_entity_created,
+                fit_ap_snapshot_status=(
+                    FIT_AP_SNAPSHOT_STATUS_FAILED if not written else
+                    FIT_AP_SNAPSHOT_STATUS_SUCCESS_WITH_ROWS if resources else FIT_AP_SNAPSHOT_STATUS_SUCCESS_EMPTY
+                ),
+                warnings=_optional_wlan_warnings(command_results),
+            )
         resources_persisted = resource_snapshot_success
         resource_snapshot_status = (
             FIT_AP_SNAPSHOT_STATUS_FAILED
@@ -849,6 +972,9 @@ def collect_h3c_fit_ap_resources(
             bbssid_error = "BBSSID command succeeded but no valid rows were parsed"
         status = "success" if (resources_persisted if deep_refresh else resource_snapshot_success) else "failed"
         error_message = _command_error_summary([result for result in command_results if result.command not in FIT_AP_RESOURCE_OPTIONAL_COMMANDS])
+        missing = [cmd for cmd in FIT_AP_RESOURCE_REQUIRED_COMMANDS if cmd not in required_results]
+        if missing:
+            error_message = "; ".join(filter(None, (error_message, "缺少必需命令回执：" + ", ".join(missing))))
         if deep_refresh and not resources_persisted and not error_message:
             error_message = "目标 FIT-AP 未从 AC 回显中解析到"
         fact_repository.update_collect_run_status(collect_run_uuid, status, error_message=error_message or None)
@@ -1086,8 +1212,13 @@ def collect_h3c_fit_ap_verbose(
             )
             updated += 1
         success = updated > 0 and (not resources or failed < len(resources))
-        error_message = message or (_command_error_summary(command_results) if not success else "")
-        fact_repository.update_collect_run_status(collect_run_uuid, "success" if success else "failed", error_message=error_message or None)
+        partial = success and (failed > 0 or bool(message))
+        error_message = message or (
+            f"部分 FIT-AP 详细信息未能采集（成功 {updated}，失败 {failed}）" if partial
+            else _command_error_summary(command_results) if not success else ""
+        )
+        collect_status = "partial_success" if partial else "success" if success else "failed"
+        fact_repository.update_collect_run_status(collect_run_uuid, collect_status, error_message=error_message or None)
         progress(f"FIT-AP 详细信息完成：成功 {updated}，失败 {failed}")
         return AcResourceCollectResult(
             success,
@@ -1105,6 +1236,7 @@ def collect_h3c_fit_ap_verbose(
             detail_rows_updated=updated,
             detail_failed_count=failed,
             detail_mode=mode,
+            status="PARTIAL" if partial else "SUCCESS" if success else "FAILED",
         )
     except CollectionCancelled:
         fact_repository.update_collect_run_status(collect_run_uuid, "cancelled", error_message="用户已取消更新")
@@ -1334,7 +1466,21 @@ def collect_h3c_fit_ap_optical(
     task_id: str | None = None,
     session_id: str | None = None,
     connection_semaphore: Semaphore | None = None,
+    v2_direct_capture: FitApDirectCapture | None = None,
+    eligible_ap_identities: frozenset[tuple[str, str]] | None = None,
 ) -> FitApOpticalCollectResult:
+    if v2_direct_capture is not None:
+        if (
+            type(v2_direct_capture) is not FitApDirectCapture or persist
+            or repository is not None or paths is not None or eligible_ap_identities is not None
+            or any(x is not None for x in (target_ap_uuids, target_ap_macs, target_ap_names, target_stations))
+        ):
+            raise ValueError("isolated FIT-AP fixture requires explicit pinned targets and no business persistence")
+        return _collect_v2_fit_ap_direct(
+            ac_device, site_name, v2_direct_capture,
+            requested_concurrency if requested_concurrency is not None else max_workers,
+            concurrency_platform_limit, progress, item_progress, should_cancel, connection_semaphore,
+        )
     progress = progress or (lambda _message: None)
     should_cancel = should_cancel or (lambda: False)
     paths = paths or PathResolver()
@@ -1377,12 +1523,18 @@ def collect_h3c_fit_ap_optical(
         _safe_log_info("FIT_AP_OPTICAL_AC_ENABLE_STARTED", _detail(ac_device, collect_run_uuid))
         _raise_if_cancelled(should_cancel)
         progress("\u6b63\u5728\u8fde\u63a5AC\u5e76\u542f\u7528AP\u63a7\u5236\u53f0...")
-        enable_results = _enable_fit_ap_console(
-            ac_device,
-            collect_run_uuid,
-            paths=paths,
-            site_id=site_name,
-        )
+        if not acquire_trackside_connection(connection_semaphore, should_cancel):
+            raise CollectionCancelled()
+        try:
+            enable_results = _enable_fit_ap_console(
+                ac_device,
+                collect_run_uuid,
+                paths=paths,
+                site_id=site_name,
+            )
+        finally:
+            if connection_semaphore is not None:
+                connection_semaphore.release()
         _write_raw_files(run_dir / f"{ac_device.device_uuid}.log", run_dir / f"{ac_device.device_uuid}_commands.jsonl", ac_device, collect_run_uuid, enable_results)
         if any(not result.success for result in enable_results):
             raise RuntimeError(_command_error_summary(enable_results) or "AC enable AP console failed")
@@ -1445,7 +1597,10 @@ def collect_h3c_fit_ap_optical(
         target_ap_names=target_ap_names,
         target_stations=target_stations,
     )
-    resources = [row for row in resources if row.get("ap_ip") and not is_fit_ap_offline(row)]
+    resources = [
+        row for row in resources if row.get("ap_ip") and not is_fit_ap_offline(row)
+        and (eligible_ap_identities is None or fit_ap_optical_identity_key(row) in eligible_ap_identities)
+    ]
     rows: list[dict[str, object | None]] = []
     total = len(resources)
     worker_count = clamp_fit_ap_optical_concurrency(
@@ -1655,6 +1810,54 @@ def collect_h3c_fit_ap_optical(
     )
 
 
+def _collect_v2_fit_ap_direct(
+    ac_device: Device,
+    site_name: str,
+    capability: FitApDirectCapture,
+    requested: int | None,
+    platform_limit: int | None,
+    progress: ProgressCallback | None,
+    item_progress: FitApOpticalProgressCallback | None,
+    should_cancel: CancelCheck | None,
+    connection_semaphore: Semaphore | None,
+) -> FitApOpticalCollectResult:
+    controller_id = str(ac_device.device_uuid or "")
+    capability.guard(site_name, controller_id)
+    run = str(uuid4())
+    requested = _fit_ap_optical_requested_concurrency(requested, {})
+    limit = max(1, int(platform_limit or fit_ap_optical_platform_concurrency_limit()))
+    rows_in = [target.product_row() for target in capability.targets]
+    effective = clamp_fit_ap_optical_concurrency(requested, len(rows_in), platform_limit=limit)
+    notify = progress or (lambda _: None)
+    cancelled = should_cancel or (lambda: False)
+    try:
+        _raise_if_cancelled(cancelled)
+        rows = _collect_fit_ap_optical_round(
+            ac_device, rows_in, site_name, run, capability.workspace, None, effective,
+            cancelled, lambda done, total: notify(f"FIT-AP TEST {done}/{total}"),
+            item_progress=item_progress, connection_semaphore=connection_semaphore,
+            v2_direct_capture=capability,
+        )
+    except CollectionCancelled as exc:
+        rows = exc.completed_rows
+        status = "cancelled"
+    else:
+        failed = sum(row.get("status") != "success" for row in rows)
+        status = "failed" if failed == len(rows) else "partial_success" if failed else "success"
+    failed = sum(row.get("status") != "success" for row in rows)
+    return _fit_ap_optical_result(
+        success=status in ("success", "partial_success"),
+        partial_success=status == "partial_success",
+        ac_device_uuid=controller_id, collect_run_uuid=run,
+        # This mode never writes current business optical rows.
+        optical_rows_updated=0, failed_aps=failed,
+        error_message=None if status == "success" else f"FIT_AP_TEST_{status.upper()}",
+        status=status, requested_concurrency=requested, effective_concurrency=effective,
+        platform_concurrency_limit=limit, round_summaries=[_fit_ap_optical_round_summary(1, effective, rows)],
+        optical_rows=rows,
+    )
+
+
 def _is_scoped_fit_ap_refresh(*scopes: list[str] | None) -> bool:
     return any(bool(scope) for scope in scopes)
 
@@ -1811,6 +2014,10 @@ def _float_setting(value: object, default: object, *, minimum: float) -> float:
         return max(minimum, float(value))
     except (TypeError, ValueError):
         return max(minimum, float(default))
+
+
+def fit_ap_optical_identity_key(row: Mapping[str, object]) -> tuple[str, str]:
+    return str(row.get("ap_uuid") or "").strip(), _normalize_mac_text(row.get("ap_mac"))
 
 
 def _filter_fit_ap_optical_targets(
@@ -1995,7 +2202,7 @@ def _collect_fit_ap_optical_round(
     site_name: str,
     collect_run_uuid: str,
     fit_ap_dir: Path,
-    paths: PathResolver,
+    paths: PathResolver | None,
     concurrency: int,
     should_cancel: CancelCheck,
     progress_round: Callable[[int, int], None],
@@ -2005,6 +2212,7 @@ def _collect_fit_ap_optical_round(
     retry: bool = False,
     telnet_password: str | None = None,
     connection_semaphore: Semaphore | None = None,
+    v2_direct_capture: FitApDirectCapture | None = None,
 ) -> list[dict[str, object | None]]:
     rows: list[dict[str, object | None]] = []
     total = len(resources)
@@ -2013,110 +2221,90 @@ def _collect_fit_ap_optical_round(
     completed = 0
     success_count = 0
     failed_count = 0
-    cancelled = False
     worker_count = max(1, min(total, int(concurrency or 1)))
+    targets = iter(enumerate(resources, start=1))
+    stopping = False
+    exhausted = False
     with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        futures = {}
-        # One completion per submitted future, with at most worker_count futures admitted.
-        completed_queue: SimpleQueue[Future[tuple[dict[str, object | None], int]]] = SimpleQueue()
-        resources_to_submit = iter(enumerate(resources, start=1))
-
-        def submit_next() -> bool:
-            if cancelled or should_cancel():
-                return False
-            entry = next(resources_to_submit, None)
-            if entry is None:
-                return False
-            index, row = entry
-            _emit_fit_ap_optical_progress(
-                item_progress,
-                _fit_ap_optical_started_progress(
-                    ac_device,
-                    row,
-                    collect_run_uuid,
-                    round_index=round_index,
-                    index=index,
-                    total=total,
-                    retry=retry,
-                    effective_concurrency=worker_count,
-                ),
-            )
-            future = executor.submit(
-                _collect_single_fit_ap_optical_timed,
-                ac_device,
-                row,
-                site_name,
-                collect_run_uuid,
-                fit_ap_dir,
-                paths,
-                telnet_password,
-                connection_semaphore,
-                should_cancel,
-            )
-            futures[future] = (row, time.monotonic())
-            future.add_done_callback(completed_queue.put)
-            return True
-
-        def completed_futures() -> Iterator[Future[tuple[dict[str, object | None], int]]]:
-            for _ in range(worker_count):
-                if not submit_next():
+        pending = {}
+        while True:
+            stopping = stopping or should_cancel()
+            # A finite wave limits queue size as well as active workers. No
+            # refill after cancellation; consume admitted replies until drain.
+            while not stopping and not exhausted and len(pending) < worker_count:
+                target = next(targets, None)
+                if target is None:
+                    exhausted = True
                     break
-            while futures:
-                future = completed_queue.get()
-                yield future
-                futures.pop(future)
-                submit_next()
-
-        for future in completed_futures():
-            resource, queued_at = futures[future]
-            elapsed_ms = max(0, int((time.monotonic() - queued_at) * 1000))
-            try:
-                row, elapsed_ms = future.result()
-            except CollectionCancelled as exc:
-                # Stop admission, but drain already-started workers so their
-                # finalized Raw references and outcomes reach the parent.
-                cancelled = True
-                rows.extend(exc.completed_rows)
-                continue
-            except Exception as exc:
-                message = sanitize_sensitive_text(str(exc), ac_device)
-                category = _fit_ap_optical_error_category(message)
-                trace = _sanitized_traceback(exc, ac_device)
-                _safe_log_error(
-                    "FIT_AP_OPTICAL_AP_FUTURE_FAILED",
-                    _detail(
-                        ac_device,
-                        collect_run_uuid,
-                        ap=str(resource.get("ap_name") or resource.get("ap_ip") or "FIT-AP"),
-                        error=f"category={category}, error={message}, traceback={trace}",
+                index, row = target
+                _emit_fit_ap_optical_progress(
+                    item_progress,
+                    _fit_ap_optical_started_progress(
+                        ac_device, row, collect_run_uuid, round_index=round_index, index=index,
+                        total=total, retry=retry, effective_concurrency=worker_count,
                     ),
                 )
-                row = _failed_fit_ap_optical_row(ac_device, resource, collect_run_uuid, category, message)
-            rows.append(row)
-            completed += 1
-            if str(row.get("status") or "").casefold() == "success":
-                success_count += 1
-            else:
-                failed_count += 1
-            _emit_fit_ap_optical_progress(
-                item_progress,
-                _fit_ap_optical_completed_progress(
-                    ac_device,
-                    resource,
-                    row,
-                    collect_run_uuid,
-                    round_index=round_index,
-                    completed=completed,
-                    total=total,
-                    success_count=success_count,
-                    failed_count=failed_count,
-                    elapsed_ms=elapsed_ms,
-                    effective_concurrency=worker_count,
-                ),
-            )
-            progress_round(completed, total)
-    if cancelled or should_cancel():
-        raise CollectionCancelled(completed_rows=rows)
+                if should_cancel():
+                    stopping = True
+                    break
+                future = executor.submit(
+                    _collect_single_fit_ap_optical_timed,
+                    ac_device, row, site_name, collect_run_uuid, fit_ap_dir, paths, telnet_password,
+                    connection_semaphore, should_cancel=should_cancel,
+                    **({"v2_direct_capture": v2_direct_capture} if v2_direct_capture is not None else {}),
+                )
+                pending[future] = (row, time.monotonic())
+            if not pending:
+                break
+            done, _ = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+            for future in done:
+                resource, queued_at = pending.pop(future)
+                elapsed_ms = max(0, int((time.monotonic() - queued_at) * 1000))
+                try:
+                    row, elapsed_ms = future.result()
+                except CollectionCancelled as exc:
+                    stopping = True
+                    rows.extend(exc.completed_rows)
+                    continue
+                except Exception as exc:
+                    message = sanitize_sensitive_text(str(exc), ac_device)
+                    category = _fit_ap_optical_error_category(message)
+                    trace = _sanitized_traceback(exc, ac_device)
+                    _safe_log_error(
+                        "FIT_AP_OPTICAL_AP_FUTURE_FAILED",
+                        _detail(
+                            ac_device,
+                            collect_run_uuid,
+                            ap=str(resource.get("ap_name") or resource.get("ap_ip") or "FIT-AP"),
+                            error=f"category={category}, error={message}, traceback={trace}",
+                        ),
+                    )
+                    row = _failed_fit_ap_optical_row(ac_device, resource, collect_run_uuid, category, message)
+                rows.append(row)
+                completed += 1
+                if str(row.get("status") or "").casefold() == "success":
+                    success_count += 1
+                else:
+                    failed_count += 1
+                _emit_fit_ap_optical_progress(
+                    item_progress,
+                    _fit_ap_optical_completed_progress(
+                        ac_device,
+                        resource,
+                        row,
+                        collect_run_uuid,
+                        round_index=round_index,
+                        completed=completed,
+                        total=total,
+                        success_count=success_count,
+                        failed_count=failed_count,
+                        elapsed_ms=elapsed_ms,
+                        effective_concurrency=worker_count,
+                    ),
+                )
+                progress_round(completed, total)
+        if stopping or should_cancel():
+            raise CollectionCancelled(completed_rows=rows)
     return rows
 
 
@@ -2126,23 +2314,25 @@ def _collect_single_fit_ap_optical_timed(
     site_name: str,
     collect_run_uuid: str,
     fit_ap_dir: Path,
-    paths: PathResolver,
+    paths: PathResolver | None,
     telnet_password: str | None = None,
     connection_semaphore: Semaphore | None = None,
+    v2_direct_capture: FitApDirectCapture | None = None,
+    *,
     should_cancel: CancelCheck | None = None,
 ) -> tuple[dict[str, object | None], int]:
     started_at = time.monotonic()
-    row = _collect_single_fit_ap_optical(
-        ac_device,
-        ap_row,
-        site_name,
-        collect_run_uuid,
-        fit_ap_dir,
-        paths,
-        telnet_password=telnet_password,
-        connection_semaphore=connection_semaphore,
-        should_cancel=should_cancel,
-    )
+    if not acquire_trackside_connection(connection_semaphore, should_cancel or (lambda: False)):
+        raise CollectionCancelled()
+    try:
+        row = _collect_single_fit_ap_optical(
+            ac_device, ap_row, site_name, collect_run_uuid, fit_ap_dir, paths,
+            telnet_password=telnet_password,
+            **({"v2_direct_capture": v2_direct_capture} if v2_direct_capture is not None else {}),
+        )
+    finally:
+        if connection_semaphore is not None:
+            connection_semaphore.release()
     elapsed_ms = max(0, int((time.monotonic() - started_at) * 1000))
     return row, elapsed_ms
 
@@ -2273,11 +2463,16 @@ def _persist_successful_fit_ap_optical_rows(
 
 
 def _fit_ap_optical_identity(row: dict[str, object | None]) -> str:
+    # AP UUID is the AC-scoped physical identity. APID is only a device-local
+    # display/index value and may legitimately repeat across distinct APs.
+    ap_uuid = str(row.get("ap_uuid") or "").strip().casefold()
+    if ap_uuid and ap_uuid not in {"-", "n/a"}:
+        return f"ap_uuid:{ap_uuid}"
     ac_uuid = str(row.get("ac_device_uuid") or "").strip().casefold()
     apid = str(row.get("apid") or row.get("ap_id") or "").strip().casefold()
     if ac_uuid and apid and apid not in {"-", "n/a"}:
         return f"apid:{ac_uuid}:{apid}"
-    for field_name in ("ap_uuid", "serial_number", "ap_mac", "ap_name"):
+    for field_name in ("serial_number", "ap_mac", "ap_name"):
         if field_name == "ap_mac":
             text = _normalize_mac_text(row.get(field_name))
         else:
@@ -2374,13 +2569,6 @@ def _int_value(value: object) -> int:
         return 0
 
 
-def _normalize_mac_text(value: object) -> str:
-    import re
-
-    hex_text = re.sub(r"[^0-9a-fA-F]", "", str(value or ""))
-    return hex_text.casefold() if len(hex_text) == 12 else ""
-
-
 def parse_ac_resource_outputs(
     outputs: dict[str, str],
     ac_device_uuid: str,
@@ -2409,119 +2597,11 @@ def parse_ac_resource_outputs(
         "software_version": device_facts.get("software_version"),
         **metadata,
     }
-    ap_rows = parse_wlan_ap_list(ap_all)
-    address_rows = parse_wlan_ap_addresses(outputs.get("display wlan ap all address", ""))
-    radio_rows = parse_wlan_ap_radios(outputs.get("display wlan ap all radio", ""))
-    ap_ledger = _merge_ap_ledgers(ap_rows, address_rows, radio_rows)
-    connection_rows = (
-        parse_wlan_ap_connection_records(
-            outputs.get("display wlan ap all connection-record", ""),
-            collected_at=observation_time,
-            ac_id=ac_device_uuid,
-            site_key=site_key,
-        )
-        if connection_record_success is not False
-        else {}
+    resources = parse_fit_ap_resource_rows(
+        outputs, collected_at=observation_time, ac_id=ac_device_uuid, site_key=site_key,
+        include_connection_records=connection_record_success is not False,
     )
-    radio_type_rows = parse_wlan_ap_radio_types(outputs.get("display wlan ap all radio type", ""))
-    bbssid_rows = parse_wlan_ap_radio_verbose_bbssid(outputs.get("display wlan ap all radio verbose filter bbssid", ""))
-    lldp_rows = parse_wlan_ap_lldp(outputs.get("display wlan ap all lldp", ""))
-    resources: list[dict[str, object | None]] = []
-    for row in ap_ledger:
-        ap_name = str(row.get("ap_name") or "")
-        connection = _connection_record_for_ap(row, connection_rows)
-        resource = {
-            "ac_device_uuid": ac_device_uuid,
-            "site_key": site_key,
-            **row,
-        }
-        # ``connection-record`` identifies ordinary APs by name and therefore
-        # carries ``ap_mac=None``. Do not let that empty observation erase the
-        # explicit MAC returned by ``display wlan ap all address``.
-        if connection.get("ap_mac") or not resource.get("ap_mac"):
-            resource.update(connection)
-        else:
-            resource.update({key: value for key, value in connection.items() if key != "ap_mac"})
-        resource.update(
-            {
-                **radio_type_rows.get(ap_name, {}),
-                **bbssid_rows.get(ap_name, {}),
-                **lldp_rows.get(ap_name, {}),
-                **metadata,
-            }
-        )
-        resources.append(resource)
-        if connection:
-            resources[-1]["connection_record_observed"] = True
-    return summary, resources
-
-
-def _merge_ap_ledgers(
-    ap_rows: list[dict[str, object | None]],
-    address_rows: dict[str, dict[str, object | None]],
-    radio_rows: dict[str, dict[str, object | None]],
-) -> list[dict[str, object | None]]:
-    """Union AP/all, address and radio evidence without inventing identity.
-
-    The V5 address ledger contains offline APs which are absent from some
-    ``display wlan ap all`` outputs.  Exact AP-name or equal-MAC matches are
-    safe; fuzzy names and cross-station guesses are deliberately rejected.
-    """
-
-    merged: list[dict[str, object | None]] = []
-
-    def merge_one(row: dict[str, object | None]) -> None:
-        name = str(row.get("ap_name") or "").strip()
-        name_key = name.casefold()
-        mac_key = _normalize_mac_text(row.get("ap_mac"))
-        match = next(
-            (
-                item
-                for item in merged
-                if name_key
-                and str(item.get("ap_name") or "").strip().casefold() == name_key
-            ),
-            None,
-        )
-        if match is None and mac_key:
-            match = next(
-                (
-                    item
-                    for item in merged
-                    if mac_key == _normalize_mac_text(item.get("ap_mac"))
-                ),
-                None,
-            )
-        if match is None:
-            merged.append(dict(row))
-            return
-        for key, value in row.items():
-            if value is not None and value != "":
-                match[key] = value
-
-    for row in ap_rows:
-        merge_one(row)
-    for row in address_rows.values():
-        merge_one(row)
-    for row in radio_rows.values():
-        merge_one(row)
-    return merged
-
-
-def _connection_record_for_ap(
-    resource: dict[str, object | None],
-    connection_rows: dict[str, dict[str, object | None]],
-) -> dict[str, object | None]:
-    name = str(resource.get("ap_name") or "").strip()
-    direct = connection_rows.get(name)
-    if direct:
-        return direct
-    resource_mac = _normalize_mac_text(resource.get("ap_mac"))
-    if resource_mac:
-        for row in connection_rows.values():
-            if _normalize_mac_text(row.get("ap_mac")) == resource_mac:
-                return row
-    return {}
+    return summary, [{"ac_device_uuid": ac_device_uuid, **row, **metadata} for row in resources]
 
 
 def _can_update_dynamic_summary(command_results: list[CommandResult], summary: dict[str, object | None]) -> bool:
@@ -2788,11 +2868,17 @@ def _collect_single_fit_ap_optical(
     site_name: str,
     collect_run_uuid: str,
     fit_ap_dir: Path,
-    paths: PathResolver,
+    paths: PathResolver | None,
     telnet_password: str | None = None,
     connection_semaphore: Semaphore | None = None,
-    should_cancel: CancelCheck | None = None,
+    v2_direct_capture: FitApDirectCapture | None = None,
 ) -> dict[str, object | None]:
+    if v2_direct_capture is not None:
+        return _collect_single_fit_ap_fixture(
+            ac_device, ap_row, site_name, collect_run_uuid, v2_direct_capture, connection_semaphore,
+        )
+    if paths is None:
+        raise ValueError("legacy AP collection requires its product paths")
     started_at = time.monotonic()
     ap_name = str(ap_row.get("ap_name") or ap_row.get("ap_ip") or "fit_ap")
     ap_ip = str(ap_row.get("ap_ip") or "")
@@ -2831,12 +2917,24 @@ def _collect_single_fit_ap_optical(
     command_results: list[CommandResult] = []
     connection = None
     permit_acquired = False
+
+    def _release_connection_and_permit() -> None:
+        nonlocal connection, permit_acquired
+        if connection is not None:
+            _disconnect(connection)
+            connection = None
+        if permit_acquired and connection_semaphore is not None:
+            connection_semaphore.release()
+            permit_acquired = False
+
     try:
         _safe_log_info("FIT_AP_OPTICAL_AP_STARTED", _detail(ac_device, collect_run_uuid, ap=ap_name))
         target = choose_connection_target(temp_device)
         if target is None:
             raise RuntimeError("AP Telnet target unavailable")
-        target_params = build_netmiko_params(target)
+        if connection_semaphore is not None:
+            connection_semaphore.acquire()
+            permit_acquired = True
         with netmiko_connection.ssh_connection_context(
             "optical",
             "collect",
@@ -2844,17 +2942,11 @@ def _collect_single_fit_ap_optical(
             paths=paths,
             site_id=site_name,
         ):
-            if not acquire_collection_permit(connection_semaphore, should_cancel):
-                raise CollectionCancelled()
-            permit_acquired = connection_semaphore is not None
-            connection = netmiko_connection.ConnectHandler(**target_params)
-        command_guard.validate_command_list(FIT_AP_OPTICAL_COMMANDS, "fit_ap_optical_collect")
-        outputs: dict[str, str] = {}
-        for command in FIT_AP_OPTICAL_COMMANDS:
-            result = _run_command(connection, command, temp_device, collect_run_uuid, read_timeout=15, context="fit_ap_optical_collect")
-            command_results.append(result)
-            if result.success:
-                outputs[command] = result.output
+            connection = netmiko_connection.ConnectHandler(**build_netmiko_params(target))
+        outputs = _run_fit_ap_optical_commands(connection, temp_device, collect_run_uuid, command_results)
+        # The device session is done; free the concurrency permit before the
+        # local-only post-processing (raw log write, parse, DB neighbor match).
+        _release_connection_and_permit()
         _write_raw_files(raw_log_file, commands_file, temp_device, collect_run_uuid, command_results)
         parsed = parse_fit_ap_optical(
             outputs.get("display lldp neighbor-information list", ""),
@@ -2865,32 +2957,24 @@ def _collect_single_fit_ap_optical(
         if _is_invalid_lldp_neighbor(parsed.get("lldp_neighbor")):
             parsed["lldp_neighbor"] = None
             parsed["neighbor_device_name"] = None
-        neighbor_interface = str(parsed.get("neighbor_interface") or "")
-        with neighbor_read_session(site_name, paths) as connect:
-            direct_match = match_neighbor_device(
-                site_name,
-                neighbor_mac=str(parsed.get("neighbor_mac") or ""),
-                neighbor_sysname=str(parsed.get("lldp_neighbor") or ""),
-                neighbor_interface=neighbor_interface,
-                paths=paths,
-                _connect=connect,
-            )
-            reverse_match = match_ap_from_device_lldp(
-                site_name,
-                ap_mac=str(ap_row.get("ap_mac") or ""),
-                ap_name=ap_name,
-                paths=paths,
-                _connect=connect,
-            )
-            match, evidence_conflict = _select_fit_ap_neighbor_match(
-                direct_match, reverse_match, neighbor_interface,
-            )
-            optical_interface = (
-                str(match.local_interface or "") if match.matched_by == "device_lldp" else neighbor_interface
-            )
-            neighbor_optical = find_neighbor_optical_module(
-                site_name, match.device_uuid, optical_interface, paths=paths, _connect=connect,
-            )
+        direct_match = match_neighbor_device(
+            site_name,
+            neighbor_mac=str(parsed.get("neighbor_mac") or ""),
+            neighbor_sysname=str(parsed.get("lldp_neighbor") or ""),
+            neighbor_interface=str(parsed.get("neighbor_interface") or ""),
+            paths=paths,
+        )
+        reverse_match = match_ap_from_device_lldp(
+            site_name,
+            ap_mac=str(ap_row.get("ap_mac") or ""),
+            ap_name=ap_name,
+            paths=paths,
+        )
+        match, evidence_conflict = _select_fit_ap_neighbor_match(
+            direct_match,
+            reverse_match,
+            str(parsed.get("neighbor_interface") or ""),
+        )
         if match.device_uuid:
             _safe_log_info("FIT_AP_OPTICAL_NEIGHBOR_MATCHED", _detail(ac_device, collect_run_uuid, ap=ap_name, error=f"matched_by={match.matched_by}"))
         else:
@@ -2911,6 +2995,7 @@ def _collect_single_fit_ap_optical(
             parsed["lldp_match_status"] = "unknown"
         if _is_invalid_lldp_neighbor(parsed.get("neighbor_device_name")):
             parsed["neighbor_device_name"] = None
+        neighbor_optical = find_neighbor_optical_module(site_name, match.device_uuid, str(parsed.get("neighbor_interface") or ""), paths=paths)
         if neighbor_optical and neighbor_optical.get("rx_power") not in (None, ""):
             parsed["neighbor_rx_power"] = str(neighbor_optical["rx_power"])
             parsed["switch_collected_at"] = neighbor_optical.get("collected_at")
@@ -2931,11 +3016,18 @@ def _collect_single_fit_ap_optical(
             "_diagnostic_command_results": command_results,
         }
     except CollectionCancelled:
+        _release_connection_and_permit()
+        try:
+            _write_raw_files(raw_log_file, commands_file, temp_device, collect_run_uuid, command_results)
+        except Exception as raw_exc:
+            raw_message = sanitize_sensitive_text(str(raw_exc), temp_device)
+            _safe_log_warning("FIT_AP_OPTICAL_RAW_LOG_WRITE_FAILED", _detail(ac_device, collect_run_uuid, ap=ap_name, error=raw_message))
         raise
     except Exception as exc:
         message = sanitize_sensitive_text(str(exc), temp_device)
         category = _fit_ap_optical_error_category(message)
         trace = _sanitized_traceback(exc, temp_device)
+        _release_connection_and_permit()
         try:
             _write_raw_files(raw_log_file, commands_file, temp_device, collect_run_uuid, command_results, fatal_error=message)
         except Exception as raw_exc:
@@ -2956,10 +3048,82 @@ def _collect_single_fit_ap_optical(
             "_diagnostic_command_results": command_results,
         }
     finally:
-        if connection is not None:
-            _disconnect(connection)
-        if permit_acquired and connection_semaphore is not None:
-            connection_semaphore.release()
+        _release_connection_and_permit()
+
+
+def _run_fit_ap_optical_commands(
+    connection, device: Device, run_id: str, results: list[CommandResult],
+    *, fixture: FitApDirectSession | None = None,
+) -> dict[str, str]:
+    commands = FIT_AP_OPTICAL_COMMANDS if fixture is None else FIT_AP_OPTICAL_COMMANDS[1:]
+    context = "fit_ap_optical_collect"
+    command_guard.validate_command_list(commands, context)
+    outputs: dict[str, str] = {}
+    for index, command in enumerate(commands):
+        if fixture is not None:
+            fixture.expect(("fit_ap_lldp", "fit_ap_optical")[index], command)
+        result = _run_command(
+            connection, command, device, run_id, read_timeout=15, context=context,
+            **({"preserve_echo": True, "log_command": False} if fixture is not None else {}),
+        )
+        if fixture is not None and result.success and any(
+            line.strip().casefold().startswith((
+                "% unrecognized command", "% incomplete command", "% ambiguous command", "permission denied",
+            ))
+            for line in result.output.splitlines()
+        ):
+            # An explicit CLI rejection is durable evidence, but not a fact
+            # response. The raw fixture bytes were committed before this check.
+            result = replace(result, success=False, status="FAILED", error_message="FIT_AP_V2_COMMAND_REJECTED")
+        results.append(result)
+        if result.success:
+            outputs[command] = result.output
+        elif fixture is not None:
+            # Do not run the next command or any business parser after an
+            # incomplete receive, unconfirmed durable write or malformed reply.
+            break
+    return outputs
+
+
+def _collect_single_fit_ap_fixture(
+    ac_device: Device, ap_row: dict[str, object | None], site_name: str, run_id: str,
+    capability: FitApDirectCapture, connection_semaphore: Semaphore | None,
+) -> dict[str, object | None]:
+    started = time.monotonic()
+    capability.guard(site_name, str(ac_device.device_uuid or ""))
+    session = capability.session(ap_row, run_id)
+    # Only a typed fixture endpoint reaches the real product command/parse
+    # path. There is no ConnectHandler call, console enable or account lookup.
+    temp_device = Device(name=session.target.name, device_uuid=session.target.device.device_id,
+                         primary_address=session.target.address, ssh_enabled=0, telnet_enabled=0)
+    results: list[CommandResult] = []
+    fields: dict[str, object | None] = {}
+    error = None
+    try:
+        if connection_semaphore is None:
+            outputs = _run_fit_ap_optical_commands(session, temp_device, run_id, results, fixture=session)
+        else:
+            with connection_semaphore:
+                outputs = _run_fit_ap_optical_commands(session, temp_device, run_id, results, fixture=session)
+        if session.persisted != 2 or len(results) != 2 or not all(result.success for result in results):
+            error = _command_error_summary(results) or "FIT_AP_V2_RESPONSE_UNCONFIRMED"
+        else:
+            fields = parse_fit_ap_optical(
+                outputs[FIT_AP_OPTICAL_COMMANDS[1]], outputs[FIT_AP_OPTICAL_COMMANDS[2]], "", "",
+            )
+            if not any(fields.get(key) not in (None, "") for key in (
+                "lldp_neighbor", "neighbor_mac", "interface_name", "rx_power", "tx_power",
+            )):
+                error = "FIT_AP_V2_NO_SUPPORTED_FACTS"
+    except Exception:
+        # The two successful capture receipts, if present, remain durable.
+        error = "FIT_AP_V2_PARSE_FAILED" if session.persisted == 2 else "FIT_AP_V2_CAPTURE_FAILED"
+    return {
+        **ap_row, **fields, "ac_device_uuid": ac_device.device_uuid, "collect_run_uuid": run_id,
+        "status": "failed" if error else "success", "error_message": error,
+        "v2_responses_persisted": session.persisted,
+        "duration_ms": max(0, int((time.monotonic() - started) * 1000)),
+    }
 
 
 def _select_fit_ap_neighbor_match(
@@ -3093,12 +3257,14 @@ def _run_command(
     context: str = "ac_collect",
     preserve_echo: bool = False,
     detect_cli_failures: bool = False,
+    log_command: bool = True,
 ) -> CommandResult:
     reason = command_guard.command_reject_reason(command, context)
     if reason:
         command_guard.log_command_rejected(command, context, reason)
         return CommandResult(command=command, success=False, error_message=reason)
-    _safe_log_info("COMMAND_ALLOWED", _detail(device, collect_run_uuid, command=command))
+    if log_command:
+        _safe_log_info("COMMAND_ALLOWED", _detail(device, collect_run_uuid, command=command))
     try:
         if command in {"display wlan ap-group", "display wlan ap-model"} and isinstance(getattr(connection, "channel", None), (SSHChannel, TelnetChannel)):
             # Netmiko decodes each channel chunk with errors=ignore. Carry bytes
@@ -3130,6 +3296,10 @@ def _run_command(
         message = sanitize_sensitive_text(str(exc), device)
         return CommandResult(command=command, success=False, error_message=message)
     output_text = str(output or "")
+    if context == "ac_fit_ap_resource_collect" and command in FIT_AP_RESOURCE_REQUIRED_COMMANDS:
+        rejection = _FIT_AP_INVENTORY_REJECTION.search(output_text)
+        if rejection:
+            return CommandResult(command=command, success=False, output=output_text, error_message="设备拒绝执行必需的资源命令")
     if (detect_cli_failures or command in {"display wlan ap-group", "display wlan ap-model"}) and _contains_cli_failure(output_text):
         return CommandResult(command=command, success=False, output=output_text, error_message=_cli_failure_summary(output_text))
     return CommandResult(command=command, success=True, output=output_text)

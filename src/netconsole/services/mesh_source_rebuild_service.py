@@ -403,7 +403,7 @@ class MeshSourceRebuildService:
         if not match:
             raise ValueError("MESH 来源标识无效")
         catalog_path = self.paths.mesh_catalog_path(site_id).resolve()
-        with sqlite3.connect(f"{catalog_path.as_uri()}?mode=ro", uri=True) as connection:
+        with closing(sqlite3.connect(f"{catalog_path.as_uri()}?mode=ro", uri=True)) as connection:
             connection.row_factory = sqlite3.Row
             row = connection.execute(
                 "SELECT * FROM mr_profiles WHERE mr_id = ?",
@@ -416,7 +416,7 @@ class MeshSourceRebuildService:
             site_id,
             str(profile["safe_folder_name"]),
         ).resolve()
-        with sqlite3.connect(f"{index_path.as_uri()}?mode=ro", uri=True) as connection:
+        with closing(sqlite3.connect(f"{index_path.as_uri()}?mode=ro", uri=True)) as connection:
             connection.row_factory = sqlite3.Row
             row = connection.execute(
                 "SELECT * FROM source_files WHERE id = ?",

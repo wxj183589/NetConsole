@@ -35,15 +35,17 @@ class OnlineMrDiagnosisEngine:
         elif event.event_type == EVENT_IPERF3_SAMPLE or event.module == "iperf":
             self.module_scores["iperf"] = _iperf_score(event.payload)
         if event.module == "mesh":
-            rssi = event.payload.get("mr_rssi") or event.payload.get("local_rssi")
+            rssi = _first_present(event.payload, "mr_rssi", "local_rssi")
             if rssi is not None and float(rssi) < self.weak_signal_threshold:
                 self._issue(event, "WEAK_SIGNAL", f"MR RSSI {rssi}")
-            self.module_scores["mesh"] = _bounded(float(rssi or 100))
+            self.module_scores["mesh"] = _bounded(float(100 if rssi is None else rssi))
         elif event.module == "busy":
-            busy = float(event.payload.get("tx_busy") or event.payload.get("rx_busy") or 0)
+            busy_value = _first_present(event.payload, "tx_busy", "rx_busy")
+            busy = float(0 if busy_value is None else busy_value)
             self.module_scores["busy"] = _bounded(100.0 - busy)
         elif event.module == "stats":
-            self.module_scores["stats"] = _bounded(float(event.payload.get("score") or 100))
+            score = _first_present(event.payload, "score")
+            self.module_scores["stats"] = _bounded(float(100 if score is None else score))
         self.score = self.current_score()
 
     def on_state(self, state: RealtimeMRState) -> None:
@@ -77,19 +79,29 @@ def _bounded(value: float) -> float:
     return max(0.0, min(100.0, value))
 
 
+def _first_present(payload: dict[str, object], *keys: str) -> object | None:
+    """Return the first explicitly supplied value, including valid zeroes."""
+
+    for key in keys:
+        value = payload.get(key)
+        if value is not None:
+            return value
+    return None
+
+
 def _iperf_score(payload: dict[str, object]) -> float:
     if payload.get("zero_sample_type") == "isolated_report_gap":
         return 100.0
-    value = payload.get("throughput_score") or payload.get("throughput_mbps")
+    value = _first_present(payload, "throughput_score", "throughput_mbps")
     if value is None and payload.get("bitrate_mbps") is not None:
         value = payload.get("bitrate_mbps")
     if value is None:
         end = payload.get("end")
         if isinstance(end, dict):
-            row = end.get("sum_received") or end.get("sum_sent") or end.get("sum")
+            row = _first_present(end, "sum_received", "sum_sent", "sum")
             if isinstance(row, dict) and row.get("bits_per_second") is not None:
                 value = float(row["bits_per_second"]) / 1_000_000.0
     try:
-        return _bounded(float(value or 0.0))
+        return _bounded(float(0.0 if value is None else value))
     except (TypeError, ValueError):
         return 0.0

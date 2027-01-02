@@ -49,6 +49,7 @@ const platformMocks = vi.hoisted(() => ({
   open: vi.fn(),
   reveal: vi.fn(),
   reportReady: vi.fn(),
+  getRuntimeConfig: vi.fn(() => ({ hostType: 'browser' as const, apiBaseUrl: '', apiToken: '' })),
 }))
 const routeState = vi.hoisted(() => ({ query: {} as Record<string, string>, path: '', name: undefined as string | undefined }))
 const taskApi = vi.hoisted(() => ({ request: vi.fn() }))
@@ -66,6 +67,7 @@ const messageMocks = vi.hoisted(() => ({
 
 vi.mock('../../platform/runtime', () => ({
   downloadBackendResource: platformMocks.download,
+  getRuntimeConfig: platformMocks.getRuntimeConfig,
   getPlatformAdapter: () => ({
     openPath: platformMocks.open,
     showItemInFolder: platformMocks.reveal,

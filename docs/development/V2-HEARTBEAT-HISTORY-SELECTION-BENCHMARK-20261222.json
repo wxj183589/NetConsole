@@ -1,0 +1,49 @@
+{
+  "commit": "11d3a3cf828a8b3f85898eb0215d79532b62e5e3",
+  "cpu_count": 9,
+  "heartbeat_selection": {
+    "baseline": {
+      "cpu_ms": 2433.456,
+      "fact_rows_per_s": 3691.1,
+      "ops_per_s": 123.0,
+      "p50_ms": 7.68967,
+      "p95_ms": 9.24927,
+      "p99_ms": 12.18997,
+      "samples": 300
+    },
+    "candidate": {
+      "cpu_ms": 143.117,
+      "fact_rows_per_s": 62982.2,
+      "ops_per_s": 2099.4,
+      "p50_ms": 0.43571,
+      "p95_ms": 0.68848,
+      "p99_ms": 1.08512,
+      "samples": 300
+    },
+    "combined_process_io_bytes": {
+      "cancelled_write_bytes": 0,
+      "read_bytes": 0,
+      "write_bytes": 0
+    },
+    "fact_rows_per_selection": 30,
+    "history_bytes": 86589440,
+    "history_rows": 499402,
+    "identical_digest": "84ace454bd7b46ee290e55b3b7dc92ae1af59649da088500a9a75d3529a01e19",
+    "integrity": "PASS",
+    "process_max_rss_kib": 20584,
+    "raw_only_slots_per_selection": 2,
+    "scope": "Same 32-slot exact selection; repository read only. Baseline 32 separate read-only connections, candidate one read-only transaction. No cache, real Raw bytes or native Windows authority benchmark.",
+    "selection_slots": 32
+  },
+  "interpretation": {
+    "baseline_commit": "11d3a3cf828a8b3f85898eb0215d79532b62e5e3",
+    "candidate": "Working tree for this exact same-run read selection change; no write path changed.",
+    "command": "PYTHONPATH=src:. NETCONSOLE_RUNTIME_MODE=test NETCONSOLE_ALLOW_PRODUCTION_WRITE=0 python scripts/dev/benchmark_v2_integer_history_repository.py --heartbeat-selections-only --reads 300",
+    "decision": "Adopt scoped same-run read-only connection reuse. Prior product path keeps all independent Raw and receipt pins held under one native lease and checks all selected rows before any page. Existing synchronous FULL commit and per-slot immediate visibility remain unchanged; deferred write batching not approved without a separate recovery and latency contract.",
+    "scope": "Linux repository-layer latency only, OS cache uncontrolled. Identical exact selection with 30 rows and 2 RAW_ONLY slots; no assertion about physical disk, Windows native pin cost or real-device end-to-end. The product's portable native fixture verifies pinning and error behavior separately."
+  },
+  "kernel": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "python": "3.12.16",
+  "scope": "Repository calls with new SQLite connection each read and FULL/DELETE commit, OS filesystem cache uncontrolled; not Windows native Raw or real devices / end-to-end. Deterministic synthetic receipt strings, exact Fact content validated; same database for read A/B. Timed calls exclude synthetic argument construction and output digest/outer equality checks. Linux /proc/self/io bytes are process-attributed filesystem I/O, not physical device telemetry.",
+  "sqlite": "3.55.0"
+}
