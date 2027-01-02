@@ -5,6 +5,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
+from socket import SHUT_RDWR
 from threading import Event, Lock
 from sqlite3 import DatabaseError
 from time import time_ns
@@ -156,6 +157,7 @@ class ProductFitApOpticalOwner:
         self._relay_provider = relay_provider
         self._budget, self._sample = budget, sample
         self._stop, self._lock, self._used = Event(), Lock(), False
+        self._active_io_lock, self._active_io = Lock(), None
         self._close_unconfirmed = False
         self._drain_probe = None
         self._drain_stack = None
@@ -189,6 +191,42 @@ class ProductFitApOpticalOwner:
         self._stop.set()
         if type(self._credential_provider) is PendingFitApCredential:
             self._credential_provider.discard()
+        # Interrupt only this owner's current command. The native session
+        # context still owns close verification and any drain quarantine.
+        io_lock = getattr(self, "_active_io_lock", None)
+        if io_lock is not None:
+            with io_lock:
+                self._interrupt_active_io()
+
+    def _interrupt_active_io(self):
+        if self._active_io is not None:
+            try:
+                self._active_io.shutdown(SHUT_RDWR)
+            except OSError:
+                # A concurrent peer exit is not proof of confirmed close.
+                pass
+
+    @contextmanager
+    def _hold_active_io(self, session):
+        channel = getattr(session, "remote_conn", None)
+        transport = getattr(channel, "transport", None)
+        owned_socket = getattr(transport, "sock", None)
+        with self._active_io_lock:
+            self._active_io = owned_socket
+        try:
+            if self._stop.is_set():
+                with self._active_io_lock:
+                    self._interrupt_active_io()
+                raise InterruptedError("FIT-AP optical cancelled before command")
+            try:
+                yield
+            except (OSError, EOFError) as exc:
+                if self._stop.is_set():
+                    raise InterruptedError("FIT-AP optical command cancelled") from exc
+                raise
+        finally:
+            with self._active_io_lock:
+                self._active_io = None
 
     @property
     def last_task_id(self) -> int | None:
@@ -401,10 +439,11 @@ class ProductFitApOpticalOwner:
                                 budget=self._budget, sample=self._sample, stop=self._stop,
                                 **({"relay_provider": self._relay_provider} if self._relay_provider is not None else {}),
                             ) as session:
-                                drain_witness = capture_native_fit_ap_optical(
-                                    grant.slot, collect=ApprovedH3cFitApOpticalCollector(grant.slot.target, session),
-                                    budget=self._budget, sample=self._sample, stop=self._stop,
-                                )
+                                with self._hold_active_io(session):
+                                    drain_witness = capture_native_fit_ap_optical(
+                                        grant.slot, collect=ApprovedH3cFitApOpticalCollector(grant.slot.target, session),
+                                        budget=self._budget, sample=self._sample, stop=self._stop,
+                                    )
                                 # Read the actual channel before the host closes a healthy session.
                                 channel = getattr(session, "remote_conn", None)
                                 transport = getattr(channel, "transport", None)
