@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable
-from concurrent.futures import Future
+from concurrent.futures import CancelledError, Future
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from threading import Condition, Event, Thread
@@ -448,6 +448,10 @@ class CollectionScheduler:
                             pressure = self.resource_pressure()
                             if not pressure.may_start_capture:
                                 raise CollectionPrelaunchResourceBlocked(pressure)
+                            # Preflight may block while shutdown or exact-owner
+                            # cancellation requests stop. Never launch after it.
+                            if job.stop.is_set():
+                                raise CancelledError("collection stopped before owner start")
                             result = job.run(job.stop)
                         except BaseException as exc:
                             # A dispatch cleanup scope may suppress exceptions.

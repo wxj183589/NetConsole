@@ -255,6 +255,44 @@ def test_scheduler_completion_releases_device_and_raw_budget_before_callback():
         scheduler.shutdown()
 
 
+@pytest.mark.parametrize("action", ["cancel-owned", "shutdown"])
+def test_stop_during_worker_preflight_never_starts_owner(action):
+    from concurrent.futures import CancelledError
+    from threading import current_thread
+
+    probing, release, started = Event(), Event(), Event()
+    owner = object()
+
+    def pressure():
+        if current_thread().name.startswith("v2-collection-"):
+            probing.set()
+            assert release.wait(3)
+        return Pressure(ResourceAction.NORMAL, ())
+
+    scheduler = CollectionScheduler(max_active=1, resource_probe=pressure)
+    try:
+        _, future = scheduler.submit("stopping", "device", lambda stop: started.set(),
+                                     owner_token=owner, estimated_raw_bytes=10)
+        assert probing.wait(2)
+        if action == "cancel-owned":
+            assert scheduler.cancel_owned("stopping", owner)
+        else:
+            scheduler.shutdown(wait=False)
+        release.set()
+        with pytest.raises(CancelledError):
+            future.result(timeout=2)
+        assert not started.is_set()
+        budget = scheduler.budget_snapshot()
+        assert budget["reserved_raw_bytes"] == 0
+        assert scheduler.active_count == scheduler.pending_count == 0
+        if action == "cancel-owned":
+            _, following = scheduler.submit("following", "device", lambda stop: "recovered")
+            assert following.result(timeout=2) == "recovered"
+    finally:
+        release.set()
+        scheduler.shutdown()
+
+
 def test_scheduler_shutdown_stops_admission_and_waits_for_running_drain():
     scheduler = CollectionEngine().create_scheduler(max_queue=2)
     entered, drained, release = Event(), Event(), Event()
