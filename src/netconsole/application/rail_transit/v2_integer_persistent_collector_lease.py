@@ -208,14 +208,35 @@ def _reserve_persistent_v2_collector(
             static_handle, static_id = pin(static)
         if approved_static_file_id is not None and static_id != approved_static_file_id:
             raise ValueError("Static file differs from the independently approved identity")
+        if enrollment.site_schema == 4 and (native_static_write or approved_static_file_id is None):
+            raise PermissionError("split collector precheck requires read-only independent Static pin")
         with broker.transaction_gate if broker else nullcontext():
             _no_live_journals(static)
             length = root.api.snapshot_length(static_handle, 1 << 50)
             _rollback_header(next(root.api.snapshot_chunks(static_handle, length), b""))
             closed = Event()
-            view = _ReadOnlySite(directory, enrollment.site_id, closed, _transaction_gate=broker.transaction_gate if broker else None)
-            with closing(view._open("static")):
-                pass
+            view = _ReadOnlySite(
+                directory, enrollment.site_id, closed,
+                _transaction_gate=broker.transaction_gate if broker else None,
+                site_schema=enrollment.site_schema,
+            )
+            with closing(view._open("static")) as db:
+                if enrollment.site_schema == 4:
+                    from hashlib import sha256
+                    from netconsole.repositories.v2_integer_foundation import (
+                        _split_static_bytes, _verify_split_static_ddl,
+                        _verify_fit_ap_subjects_for_site_schema,
+                    )
+
+                    # READY binds the published snapshot, not merely a schema
+                    # number. Validate the pinned live Static in one read view.
+                    db.execute("BEGIN")
+                    if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                        raise ValueError("split collector Static has inconsistent references")
+                    _verify_fit_ap_subjects_for_site_schema(db, "static", version=4)
+                    _verify_split_static_ddl(db)
+                    if sha256(_split_static_bytes(db, enrollment.site_id)).hexdigest() != enrollment.approved_snapshot_sha256:
+                        raise ValueError("split collector Static differs from its published receipt")
             if approved_tasks_file_id is not None:
                 tasks = directory / "tasks.sqlite3"
                 tasks_handle, tasks_identity = root.api.open_checked(
