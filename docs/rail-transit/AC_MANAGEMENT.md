@@ -1,5 +1,7 @@
 # AC 管理
 
+V2 独立 FIT-AP 目录提供只读子资源 `GET /api/v2/integer/catalog/acs/{ac_id}/fit-aps/{fit_ap_id}/management-addresses`。请求必须带当前 `site_id`、`requested_launch_id` 和桌面会话认证；响应按 PRIMARY、BACKUP 返回独立地址 ID、角色及规范地址，支持退役 AP 的资料查询。地址只来自独立 FIT-AP 表，不回退同号普通设备；空地址集合与缺失地址能力分别返回空列表和不可用。该接口不授予采集或写入权限，现有目录详情响应不变；Renderer 地址展示尚未接入。
+
 V2 原生 AC/FIT-AP 资源采集在同一个受控连接中尝试读取 `display wlan ap all radio verbose filter bbssid`。已获准的切换记录先采集，连接记录的 FIT-AP 整数身份附件优先占用 Raw 容量。BBSSID 读取超时或完整回显超出剩余 Raw 容量时，该次 Raw 省略此命令。回显已落盘但增强后的 Facts 超出容量时，保留完整 Raw，Current 和 History 省略整批 BBSSID 结构化证据。缺少 BBSSID 证据表示该次无法核证相应观测。
 
 快照中的 `bbssid_observations` 按 AP 与 Radio 保留当次报告值。同一 Radio 有多个值或同一值出现在多个 Radio 时标为冲突。没有唯一 AC 原生 APID 时无法核证归属。BBSSID 证据仅适用于该次快照，车辆位置回放仍需要带有效期的 FIT-AP 整数身份及事件字段类型证据。
