@@ -1,5 +1,7 @@
 # AC 管理
 
+普通 AC device 详情的“编辑 AC 名称”复用库存写入逻辑及正式 PUT 设备接口，仅修改名称，保留类型、组织与地址；提交前重新核验运行权限，携带原元数据快照并独立读回后刷新目录与详情。写入失败或读回不一致不显示成功。独立 FIT v4 目录仍只读，此入口不修改 FIT 实体或归属；Electron 与真实设备尚待验收。
+
 V2 独立 FIT-AP 目录提供只读子资源 `GET /api/v2/integer/catalog/acs/{ac_id}/fit-aps/{fit_ap_id}/management-addresses`。请求必须带当前 `site_id`、`requested_launch_id` 和桌面会话认证；响应按 PRIMARY、BACKUP 返回独立地址 ID、角色及规范地址，支持退役 AP 的资料查询。地址只来自独立 FIT-AP 表，不回退同号普通设备；空地址集合与缺失地址能力分别返回空列表和不可用。该接口不授予采集或写入权限，现有目录详情响应不变；Renderer 地址展示尚未接入。
 
 独立 v4 Catalog 提供只读 `GET /api/v2/integer/catalog/acs/{ac_id}/fit-aps/{fit_ap_id}/collection-subjects/{domain}`，domain 仅为 `tasks` 或 `history`；必须传精确 site/launch、task_id、session_id、observation_kind，可按 observation ordinal 分页（最多100项）。读取已登记的 FIT_AP subject 及 History receipt 摘要，不读取 Raw 内容、不推断当前归属：AP 改派后仍按 subject 保存的原 AC 查询。缺能力、DDL变化或父任务/会话/receipt 绑定损坏返回不可用，不伪装空成功。本入口尚未接 Renderer、生产 subject writer、事实回放或导出，也不代表四库采集闭环已完成。
