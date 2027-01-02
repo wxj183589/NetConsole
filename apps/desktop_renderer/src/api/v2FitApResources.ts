@@ -182,6 +182,10 @@ export async function getFitApResourceDetail(
     site_id: exactId(scope.siteId), requested_launch_id: scope.launchId, ac_id: exactId(scope.acId),
     address_id: exactId(scope.addressId), fit_ap_id: exactId(scope.fitApId),
   })
+  if (current && (exactId(current.site_id) !== exactId(scope.siteId) || current.launch_id !== scope.launchId
+    || exactId(current.ac_id) !== exactId(scope.acId) || exactId(current.address_id) !== exactId(scope.addressId))) {
+    throw new Error('V2 FIT-AP 详情范围无效')
+  }
   if (current?.status === 'observed') {
     if (!current.source_id || !current.generation_id || !current.observed_at_ns || !current.evidence) {
       throw new Error('AC 资源观测证据不完整')
@@ -198,6 +202,9 @@ export async function getFitApResourceDetail(
     || exactId(value.ac_id) !== exactId(scope.acId) || exactId(value.address_id) !== exactId(scope.addressId)
     || exactId(value.fit_ap_id) !== exactId(scope.fitApId) || typeof value.ac_name !== 'string'
     || typeof value.ap_name !== 'string' || !['unknown', 'ambiguous', 'observed'].includes(value.status)
+    || (current?.status === 'observed' && (exactId(value.source_id) !== exactId(current.source_id)
+      || exactId(value.generation_id) !== exactId(current.generation_id)
+      || value.observed_at_ns !== current.observed_at_ns || value.evidence !== current.evidence))
     || (value.status === 'observed' ? !value.resource || typeof value.resource !== 'object'
       || !exactId(value.source_id) || !exactId(value.generation_id)
       || typeof value.observed_at_ns !== 'string' || !/^[1-9][0-9]{0,18}$/.test(value.observed_at_ns)

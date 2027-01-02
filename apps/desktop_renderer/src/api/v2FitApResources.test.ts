@@ -67,6 +67,22 @@ describe('v2 AC FIT-AP resources', () => {
     expect(request.mock.calls[0][0]).toContain('fit_ap_id=48&source_id=45&generation_id=46&observed_at_ns=47')
     request.mockResolvedValueOnce({ ...detail, address_id: 49 })
     await expect(getFitApResourceDetail(detailScope, current)).rejects.toThrow('V2 FIT-AP 详情范围无效')
+    for (const changed of [{ site_id: 42 }, { launch_id: 'b'.repeat(32) }, { ac_id: 49 }, { address_id: 49 }]) {
+      request.mockReset().mockResolvedValue(detail)
+      await expect(getFitApResourceDetail(detailScope, { ...current, ...changed })).rejects.toThrow()
+      expect(request).not.toHaveBeenCalled()
+    }
+    for (const changed of [{ source_id: 49 }, { generation_id: 49 }, { observed_at_ns: '49' }, { evidence: 'c'.repeat(64) }]) {
+      for (const state of [detail, { ...detail, status: 'unknown' as const, reason: 'not_in_observation', resource: null }]) {
+        request.mockReset().mockResolvedValueOnce({ ...state, ...changed })
+        await expect(getFitApResourceDetail(detailScope, current)).rejects.toThrow('V2 FIT-AP 详情范围无效')
+      }
+    }
+    request.mockReset().mockResolvedValueOnce({ ...detail, status: 'unknown', reason: 'not_in_observation', resource: null })
+    expect(await getFitApResourceDetail(detailScope, current)).toMatchObject({ status: 'unknown', resource: null })
+    request.mockReset().mockResolvedValueOnce({ ...detail, status: 'unknown', reason: 'current_absent',
+      source_id: null, generation_id: null, observed_at_ns: null, evidence: null, resource: null })
+    expect(await getFitApResourceDetail(detailScope)).toMatchObject({ status: 'unknown', reason: 'current_absent' })
   })
 })
 
