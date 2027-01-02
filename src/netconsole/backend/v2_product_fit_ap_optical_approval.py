@@ -4,6 +4,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256
+from ipaddress import ip_address
 import json
 from threading import Event, Lock
 from sqlite3 import DatabaseError
@@ -36,6 +37,7 @@ from netconsole.core.v2_integer_identity import SourceDeviceKey, decode_id, enco
 from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment
 from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current
 from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest
+from netconsole.repositories.v2_typed_fit_ap_target import TypedFitApTargetRequest, read_typed_fit_ap_target
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionHistoryItem, CollectionTaskStatus, admit_collection_task, confirm_collection_drain,
     finish_collection_task, read_collection_history_task, read_collection_task,
@@ -80,6 +82,39 @@ class _Grant:
         )
 
 
+def _check_split_optical_target(enrollment, record):
+    """Internal protected-record precheck only; returns no grant or write ticket.
+
+    Called only while the fixed product grant is held. The reservation owns
+    native validation; a path, IP, DTO or catalog lease cannot replace it.
+    The existing reservation does not yet support v4, so production fails
+    closed there. Even a future successful check is not capture authority.
+    """
+    if type(enrollment) is not TrustedV2CatalogEnrollment or enrollment.site_schema != 4:
+        raise PermissionError("typed optical precheck requires split enrollment")
+    source, generation = decode_id(record["source_id"]), decode_id(record["generation_id"])
+    request = TypedFitApTargetRequest(
+        enrollment.site_id, SourceDeviceKey(source, generation, decode_id(record["controller_local_id"])),
+        SourceDeviceKey(source, generation, decode_id(record["target_local_id"])),
+        *(decode_id(record[key]) for key in ("ac_id", "fit_ap_id", "address_id")), record["role"],
+    )
+    # Validate this operation identity too, before any reservation or collection.
+    decode_id(record["session_id"])
+    decode_id(record["sequence"])
+    address = record["address"]
+    if type(address) is not str or "%" in address:
+        raise ValueError("typed optical requires a canonical usable endpoint")
+    endpoint = ip_address(address)
+    if (str(endpoint) != address or endpoint.is_unspecified or endpoint.is_multicast
+            or address == "255.255.255.255"):
+        raise ValueError("typed optical requires a canonical usable endpoint")
+    reservation = ApprovedV2CollectorReservation(enrollment, record["guard_file_id"])
+    with _reserve_persistent_v2_collector(reservation, approved_static_file_id=record["static_file_id"]) as site:
+        if (site.directory != enrollment.root / str(enrollment.site_id)
+                or read_typed_fit_ap_target(site, request) != record["address"]):
+            raise PermissionError("typed optical target differs from protected approval")
+
+
 @contextmanager
 def _hold_native_grant(selection, receipt, launch):
     with _hold_product_grant(selection, receipt, filename=_FILENAME, kind=_KIND, fields=_FIELDS) as (record, _):
@@ -91,7 +126,13 @@ def _hold_native_grant(selection, receipt, launch):
         enrollment = TrustedV2CatalogEnrollment(
             receipt.root, receipt.site_id, receipt.ready_marker_sha256, receipt.root_volume_id,
             receipt.root_file_id, receipt.static_snapshot_sha256,
+            site_schema=receipt.site_schema,
         )
+        if receipt.site_schema == 4:
+            _check_split_optical_target(enrollment, record)
+            # Binding validation is not authorization. Do not construct a legacy
+            # target/slot or yield an owner until a trusted v4 writer exists.
+            raise PermissionError("independent FIT-AP native capture authorization unavailable")
         source, generation = decode_id(record["source_id"]), decode_id(record["generation_id"])
         request = IntegerFitApRequest(
             receipt.site_id, SourceDeviceKey(source, generation, decode_id(record["controller_local_id"])),
