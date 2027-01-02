@@ -1191,7 +1191,8 @@ def serve_from_parent(
             operator = _path(request["operator_directory"])
             selection = read_fixed_catalog_selection(operator)
             if (product_approval_provider is not None and valid_native_session and not selection.additive
-                    and request.keys() == _FIXED_FIELDS and private_credential is None):
+                    and request.keys() in (_FIXED_FIELDS, _FIXED_FIELDS | {"requested_site_id"})
+                    and private_credential is None):
                 try:
                     candidate = read_approved_catalog_receipt(
                         selection.location, expected_site_id=selection.site_id,
@@ -1202,6 +1203,8 @@ def serve_from_parent(
                     # receipt read; a partially published v3 receipt is possible.
                     candidate = None
                 if candidate is not None:
+                    if "requested_site_id" in request and decode_id(request["requested_site_id"]) != selection.site_id:
+                        raise ValueError("split Catalog site is not the protected selection")
                     return _serve_split_catalog(control, output, operator=operator, selection=selection,
                                                 receipt=candidate, token=token, launch_id=requested_launch,
                                                 bundled_renderer_root=bundled_renderer_root)

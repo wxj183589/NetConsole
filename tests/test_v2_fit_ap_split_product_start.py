@@ -287,7 +287,7 @@ raise SystemExit(code)
     assert snapshot() == baseline
     record_check("repeat-rejected", directories_and_bytes_unchanged=True)
 
-    def run(*, role, launch_id, permitted, stale_launch=None):
+    def run(*, role, launch_id, permitted, stale_launch=None, requested_site_id=None):
         child_source = _CHILD.replace("raise SystemExit(managed.serve_from_parent(", """
 original_split = managed._serve_split_catalog
 def explain_split(*args, **kwargs):
@@ -304,6 +304,8 @@ raise SystemExit(managed.serve_from_parent(""")
                           env=env, request=request) as (child, events):
             wire = {"schema": 1, "profile": "persistent-readonly", "operator_directory": str(operator),
                     "session_token": _TOKEN, "launch_id": launch_id}
+            if requested_site_id is not None:
+                wire["requested_site_id"] = requested_site_id
             child.stdin.write(json.dumps(wire) + "\n")
             child.stdin.flush()
             event = _next_event(events)
@@ -359,7 +361,10 @@ raise SystemExit(managed.serve_from_parent(""")
     first_launch = "c" * 32
     run(role="managed-start", launch_id=first_launch, permitted=True)
     if read_fit_ap:
-        run(role="managed-reopen", launch_id="d" * 32, permitted=True, stale_launch=first_launch)
+        run(role="managed-other-site", launch_id="1" * 32, permitted=False, requested_site_id=2)
+        run(role="managed-invalid-site", launch_id="2" * 32, permitted=False, requested_site_id=True)
+        run(role="managed-reopen", launch_id="d" * 32, permitted=True, stale_launch=first_launch,
+            requested_site_id=1)
     assert snapshot() == baseline
     with closing(sqlite3.connect((site / "tasks.sqlite3").as_uri() + "?mode=rw", uri=True)) as db, db:
         assert db.execute("UPDATE site_meta SET version=3 WHERE site_id=1 AND domain='tasks' AND version=4").rowcount == 1
