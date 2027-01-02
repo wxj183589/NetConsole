@@ -391,6 +391,31 @@ def test_prior_heartbeat_history_revocation_does_not_revoke_independent_live_own
     assert len(f.invoked) == 1 and (folder / "1.raw").read_bytes() == b""
 
 
+@pytest.mark.parametrize("extra", [
+    ("site_id", "12"), ("launch_id", _CURRENT), ("prior_launch_id", _LAUNCH),
+    ("run_id", "22"), ("source_id", "999"),
+])
+def test_prior_heartbeat_scope_rejects_ambiguous_or_unrecognized_selection(monkeypatch, tmp_path, extra):
+    f, record, _grant, stage = _capture_fixture(monkeypatch, tmp_path, False)
+    stage(record)
+    reader = host.bind_product_heartbeat_history(f.selection, f.receipt, _CURRENT)
+    before = _bytes(f.slot.reservation.enrollment.root)
+    proofs = _bytes(f.control)
+    with TestClient(_app(f.slot.reservation.enrollment, reader)) as client:
+        response = client.get(f"{_PATH}/scope", params=[
+            ("site_id", "12"), ("launch_id", _CURRENT), extra,
+        ], headers=_HEADERS)
+        assert response.status_code == 400, response.text
+        assert response.headers["cache-control"] == "no-store"
+        assert "prior_launch_id" not in response.json()
+        valid = client.get(f"{_PATH}/scope", params={
+            "site_id": "12", "launch_id": _CURRENT,
+        }, headers=_HEADERS)
+        assert valid.status_code == 200 and valid.json()["run_id"] == 21
+    assert _bytes(f.slot.reservation.enrollment.root) == before
+    assert _bytes(f.control) == proofs and len(f.invoked) == 1
+
+
 def test_native_history_batch_rejects_cross_run_order_duplicates_and_aliases_before_open(monkeypatch, tmp_path):
     f, record, _grant, stage = _capture_fixture(monkeypatch, tmp_path, False)
     stage(record)
