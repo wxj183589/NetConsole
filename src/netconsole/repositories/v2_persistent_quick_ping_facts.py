@@ -9,6 +9,7 @@ import re
 import sqlite3
 from time import time_ns
 
+from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import (
     _verify_formal_quick_ping_schema, _verify_exact_table, _QUICK_PING_COMPLETION_EVIDENCE_DDL,
 )
@@ -199,6 +200,8 @@ def read_task_page_quick_ping_facts(site, targets):
 
 
 def _read_quick_ping_target(site, *, task_id, session_id, launch_id, expected_state):
+    require_id(task_id)
+    require_id(session_id)
     if not site.active():
         raise PermissionError("stopped-copy lease ended")
     if type(launch_id) is not str or re.fullmatch("[a-f0-9]{32}", launch_id) is None:
