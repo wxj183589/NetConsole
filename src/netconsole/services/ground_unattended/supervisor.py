@@ -1754,9 +1754,16 @@ class GroundUnattendedSupervisor:
                     str(run["run_id"]), expected_state="PAUSED", paused=False
                 )
             elif command.action == "stop" and run is not None:
-                self._manual_start = False
                 if command.operation_id:
                     operation = self.repository.get_operation(command.operation_id) or {}
+                    # Recovery may finish this operation before its queued
+                    # notification runs. Never apply it to a later active run.
+                    if (
+                        str(operation.get("run_id") or "") != str(run["run_id"])
+                        or str(operation.get("operation_state") or "").upper()
+                        not in {"PENDING", "RUNNING"}
+                    ):
+                        continue
                     self.repository.update_operation(
                         command.operation_id,
                         operation_state="RUNNING",
@@ -1767,6 +1774,7 @@ class GroundUnattendedSupervisor:
                         or str(run.get("state") or ""),
                         next_state="STOPPING",
                     )
+                self._manual_start = False
                 self.repository.update_run(
                     str(run["run_id"]),
                     state="STOPPING",
