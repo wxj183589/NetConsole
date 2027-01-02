@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onDeactivated, ref } from 'vue'
+import FitApSubjectDetail from './FitApSubjectDetail.vue'
 import { getRuntimeConfig,downloadBackendResource } from '../../platform/runtime'
 import { apiErrorDetail, apiRequest } from '../../api/client'
 import { getV2PersistedTaskRawEvidence } from '../../api/v2CollectionHistory'
@@ -384,7 +385,7 @@ onDeactivated(leave)
         <td><RouterLink v-if="row.device_name && row.device_id!==null" :to="scopedDeviceArchiveRoute(siteId,row.device_id)">{{row.device_name}}</RouterLink><template v-else>{{row.device_name || (row.device_id === null ? '局点' : '无当前设备登记')}}</template><span v-if="row.current_address"> · 当前登记地址 {{row.current_address}}</span>
           <span v-if="row.role"> · 采集时{{row.role==='BACKUP'?'备用':'主用'}}</span>
           <div v-if="row.device_id!==null"><el-button data-testid="v2-task-history-filter-device" :disabled="loading" @click="selectTarget(row,false)">仅此设备</el-button><el-button v-if="row.address_id!==null&&row.role!==null" data-testid="v2-task-history-filter-address" :disabled="loading" @click="selectTarget(row,true)">仅此管理地址</el-button></div></td>
-        <td>{{taskHistoryStates[row.state]}}</td><td>{{row.outcome || (row.quick_ping_fact_evidence==='COMMITTED_HISTORY'?'已提交 History':row.quick_ping_fact_evidence==='UNAVAILABLE'?'Facts 证据缺失或不一致':'—')}}<span v-if="row.fact_count!==null"> · {{row.operation==='SYSLOG'&&row.outcome==='DRAIN_UNCONFIRMED'?'已记录 Raw 条目数（未封存 / Facts 未确认）':row.operation==='SYSLOG'&&row.outcome==='RAW_ONLY'?'Raw 封段记录数（Facts 未确认）':'Facts'}} {{row.fact_count}}</span></td>
+        <td>{{taskHistoryStates[row.state]}}<FitApSubjectDetail v-if="!copyReadonly && !closedRawReplay && (row.operation==='AC_FIT_AP_RESOURCES'||row.operation==='FIT_AP_OPTICAL')" :site-id="siteId" :launch-id="launchId" :task-id="String(row.task_id)" :session-id="String(row.session_id)" /></td><td>{{row.outcome || (row.quick_ping_fact_evidence==='COMMITTED_HISTORY'?'已提交 History':row.quick_ping_fact_evidence==='UNAVAILABLE'?'Facts 证据缺失或不一致':'—')}}<span v-if="row.fact_count!==null"> · {{row.operation==='SYSLOG'&&row.outcome==='DRAIN_UNCONFIRMED'?'已记录 Raw 条目数（未封存 / Facts 未确认）':row.operation==='SYSLOG'&&row.outcome==='RAW_ONLY'?'Raw 封段记录数（Facts 未确认）':'Facts'}} {{row.fact_count}}</span></td>
         <td>{{displayTime(row.admitted_at_ns)}}<small v-if="row.first_probe_received_at">首条探测：{{row.first_probe_received_at}}</small></td>
         <td>{{displayTime(row.completed_at_ns)}}<small v-if="row.last_probe_received_at">末条探测：{{row.last_probe_received_at}}</small></td>
         <td v-if="!copyReadonly||closedRawReplay">
