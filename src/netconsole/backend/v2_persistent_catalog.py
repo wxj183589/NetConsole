@@ -8,6 +8,7 @@ import os
 import csv
 from io import BytesIO, StringIO
 from logging import getLogger
+from pathlib import Path
 import re
 from secrets import token_hex
 import sqlite3
@@ -599,6 +600,7 @@ def open_v2_persistent_catalog(
     runtime_admission: ProductRuntimeAdmission | None = None,
     runtime_finite_owners: dict[str, ProductRuntimeFiniteCoordinator] | None = None,
     runtime_terminal=None,
+    internal_fit_replay_tasks_directory: Path | None = None,
     prior_launch_close_proof_missing: bool = False,
 ) -> Iterator[FastAPI]:
     """The authenticated backend capability, scoped to the parent-owned lease.
@@ -622,6 +624,8 @@ def open_v2_persistent_catalog(
         from netconsole.backend.v2_product_runtime_terminal import ProductRuntimeTerminal
         if type(runtime_terminal) is not ProductRuntimeTerminal or runtime_terminal.admission is not runtime_admission:
             raise PermissionError("native terminal requires the exact product runtime admission")
+    if internal_fit_replay_tasks_directory is not None and runtime_admission is None:
+        raise PermissionError("internal FIT replay requires the exact product runtime admission")
     runtime_finite = dict(runtime_finite_owners or {})
     if runtime_finite and (runtime_admission is None or any(
         operation not in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY", "MR_RADIO_STATISTICS", "AC_MESH_LINK", "FIT_AP_OPTICAL", "AC_FIT_AP_RESOURCES", "SWITCH_LLDP", "SWITCH_PORT_INVENTORY", "CONFIG_SNAPSHOT", "DEVICE_DIAGNOSTIC"} or not isinstance(owner, ProductRuntimeFiniteCoordinator)
@@ -889,6 +893,12 @@ def open_v2_persistent_catalog(
         prior_launch_readonly = (prior_launch_close_proof_missing and runtime_admission is None
                                  and write_session is None and live_static_enrollment is None)
         vehicle_quality_exports = None
+        fit_replay_admission = None
+        if internal_fit_replay_tasks_directory is not None:
+            from netconsole.backend.v2_fit_ap_replay_admission import ProductFitReplayAdmission
+            # Internal-only capability: no Router, persistent task or download grant.
+            fit_replay_admission = ProductFitReplayAdmission(runtime_admission, internal_fit_replay_tasks_directory)
+            app.state.internal_fit_replay_admission = fit_replay_admission
         if runtime_admission is not None:
             install_persisted_task_history(app, site, launch_id, runtime_admission)
             from netconsole.backend.v2_vehicle_quality_exports import install_vehicle_quality_exports
@@ -1330,6 +1340,8 @@ def open_v2_persistent_catalog(
                 actions.append(("terminal", runtime_terminal.request_shutdown))
             if vehicle_quality_exports is not None:
                 actions.append(("vehicle_quality_exports", vehicle_quality_exports.request_shutdown))
+            if fit_replay_admission is not None:
+                actions.append(("fit_replay", fit_replay_admission.request_shutdown))
             return signal_shutdowns(actions)
 
         def request_product_shutdown():
@@ -6572,6 +6584,8 @@ def open_v2_persistent_catalog(
             if not drain_confirmed(app.state.local_mesh_shutdown_drained):
                 return "pending"
             if vehicle_quality_exports is not None and not drain_confirmed(lambda: vehicle_quality_exports.shutdown_drained):
+                return "pending"
+            if fit_replay_admission is not None and not drain_confirmed(lambda: fit_replay_admission.shutdown_drained):
                 return "pending"
             return result
 
