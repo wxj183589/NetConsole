@@ -140,9 +140,18 @@ class ProductHeartbeatBatch:
                     return False
                 owners = tuple(self._owners.items())
                 native_released = self._native_released.copy()
+            error = None
             for key,(owner,row) in owners:
-                if owner in native_released or owner.close():
-                    self._finish_parked(key, owner, row)
+                try:
+                    if owner in native_released or owner.close():
+                        self._finish_parked(key, owner, row)
+                except Exception as exc:
+                    # Preserve the failed owner and continue draining unrelated
+                    # native windows before reporting the first failure.
+                    if error is None:
+                        error = exc
+            if error is not None:
+                raise error
             return not self.busy
         finally:
             self._drain.release()
