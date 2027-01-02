@@ -8,6 +8,7 @@ from contextlib import ExitStack, contextmanager, closing
 from hashlib import sha256
 import json
 import os
+import sqlite3
 from pathlib import Path
 import sys
 from secrets import token_hex
@@ -87,7 +88,7 @@ def first_import_preview(operator:Path,parent:Path,package:Path):
 
 
 @contextmanager
-def first_empty_preview(operator:Path,parent:Path,name:str):
+def first_empty_preview(operator:Path,parent:Path,name:str, *, split_fit_ap=False):
     from netconsole.backend.v2_product_site_create import _snapshot
     if (operator.name!="NetConsole-V2-Operator" or not operator.is_absolute() or not parent.is_absolute()
         or type(name) is not str or name!=name.strip() or not 1<=len(name)<=255
@@ -101,14 +102,25 @@ def first_empty_preview(operator:Path,parent:Path,name:str):
         if (op_parent.canonical_root!=operator.parent or data_parent.canonical_root!=parent
             or op_parent.acl._owner!=data_parent.acl._owner):
             raise PermissionError("local first-run parents or owner changed")
-        raw=_snapshot(1,name)
+        if split_fit_ap:
+            from netconsole.repositories import v2_integer_foundation as foundation
+            from netconsole.repositories.v2_fit_ap_static_schema import split_fit_ap_static_schema
+
+            with closing(sqlite3.connect(":memory:")) as db, db:
+                db.execute("PRAGMA foreign_keys=ON")
+                db.executescript(split_fit_ap_static_schema(foundation._STORES["static"]))
+                db.execute("INSERT INTO organizations(org_id,kind,name) VALUES (1,'line',?)", (name,))
+                db.execute("INSERT INTO site_profile VALUES (1,?,1)", (name,))
+                raw = foundation._split_static_bytes(db, 1)
+        else:
+            raw=_snapshot(1,name)
         digest=sha256(raw).hexdigest()
         offer={"display_name":name,"site_id":1,"devices":0,"organizations":1,
                "source_snapshot_sha256":None,"installed_snapshot_sha256":digest,"target":str(target)}
         yield offer,None,raw,op_parent,data_parent,target
 
 
-def _construct_first(operator,offer,raw,op_parent,data_parent,target):
+def _construct_first(operator,offer,raw,op_parent,data_parent,target, *, split_fit_ap=False):
     _absent(operator); _absent(target)
     _create_native_directory(operator,op_parent.acl._owner)
     with _protected_profile(operator) as authority:
@@ -123,10 +135,13 @@ def _construct_first(operator,offer,raw,op_parent,data_parent,target):
             if root.canonical_root!=target or root.volume_id!=data_parent.volume_id or root.file_id==data_parent.file_id:
                 raise PermissionError("first DATA native identity differs")
             site_id=int(offer["site_id"]); digest=sha256(raw).hexdigest()
-            result=IntegerPersistentBootstrapOperator(target,IntegerPersistentBootstrapPin(
-                root.volume_id,root.file_id,encode_id(site_id),digest),raw).construct()
-            if sha256(_static_snapshot(PersistentIntegerSite(target,site_id))).hexdigest()!=digest:
-                raise PermissionError("first persisted Static readback differs")
+            pin = IntegerPersistentBootstrapPin(root.volume_id, root.file_id, encode_id(site_id), digest)
+            if split_fit_ap:
+                result = IntegerPersistentBootstrapOperator(target, pin, raw, split_fit_ap=True).construct()
+            else:
+                result = IntegerPersistentBootstrapOperator(target, pin, raw).construct()
+                if sha256(_static_snapshot(PersistentIntegerSite(target,site_id))).hexdigest()!=digest:
+                    raise PermissionError("first persisted Static readback differs")
         folder=operator/"catalog-control"
         _create_native_directory(folder,authority.acl._owner)
         with _protected_profile(folder) as control:
@@ -151,7 +166,8 @@ def _construct_first(operator,offer,raw,op_parent,data_parent,target):
         _create_catalog_runtime(authority)
         # The user explicitly confirmed creating and opening this first new
         # product. Only the ordinary single native launch ticket is staged.
-        stage_fixed_product_native_launch(operator,review=lambda *_:None,confirm=lambda:True)
+        if not split_fit_ap:
+            stage_fixed_product_native_launch(operator,review=lambda *_:None,confirm=lambda:True)
         _write_verified(authority,pending,_canonical({**scope,"state":"COMMITTED"}),forbidden,
                         existing=(pending_id,_canonical(scope)))
 
@@ -162,6 +178,10 @@ def _verified_first_run_completion(operator,receipt):
     pending_path=operator/"first-run-pending.json"
     try: pending_path.lstat()
     except FileNotFoundError:
+        from netconsole.repositories.v2_integer_foundation import FIT_AP_SPLIT_SITE_VERSION
+
+        if getattr(receipt, "site_schema", None) == FIT_AP_SPLIT_SITE_VERSION:
+            raise PermissionError("split Catalog first-run completion evidence is missing") from None
         yield None  # Existing pre-first-run enrollments.
         return
     with _protected_profile(operator) as authority:
@@ -212,10 +232,11 @@ def serve_first_run(control,output,*,operator):
         if type(request) is not dict:
             raise ValueError("exact first-run preview request required")
         command=request.get("command")
+        split_fit_ap = command == "preview-first-empty-fit-ap-split"
         if command=="preview-first-import" and set(request)=={"command","data_parent","package"} and all(type(request[k]) is str for k in ("data_parent","package")):
             context=first_import_preview(operator,Path(request["data_parent"]),Path(request["package"]))
-        elif command=="preview-first-empty" and set(request)=={"command","data_parent","display_name"} and all(type(request[k]) is str for k in ("data_parent","display_name")):
-            context=first_empty_preview(operator,Path(request["data_parent"]),request["display_name"])
+        elif (split_fit_ap or command=="preview-first-empty") and set(request)=={"command","data_parent","display_name"} and all(type(request[k]) is str for k in ("data_parent","display_name")):
+            context=first_empty_preview(operator,Path(request["data_parent"]),request["display_name"], split_fit_ap=split_fit_ap)
         else:
             raise ValueError("exact mutually exclusive first-run preview required")
         with context as (offer,selected,raw,op_parent,data_parent,target):
@@ -227,7 +248,7 @@ def serve_first_run(control,output,*,operator):
                 return 0
             if follow!={"command":"confirm-first-import","preview_id":preview}:
                 raise PermissionError("one-use first import confirmation required")
-            _construct_first(operator,offer,raw,op_parent,data_parent,target)
+            _construct_first(operator,offer,raw,op_parent,data_parent,target,split_fit_ap=split_fit_ap)
         _event(output,"created")
         return 0
     except (OSError,RuntimeError,ValueError,TypeError,KeyError):

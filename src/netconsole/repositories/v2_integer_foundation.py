@@ -57,6 +57,7 @@ from netconsole.repositories.v2_persistent_unattended_plan import (
 )
 
 _SCHEMA_VERSION = 3
+FIT_AP_SPLIT_SITE_VERSION = 4
 
 VEHICLE_OPERATING_SCOPE_PROJECTIONS = tuple(
     (table, columns, (0, 1)) for table, columns in VEHICLE_OPERATING_SCOPE_FIELDS.items()
@@ -3041,6 +3042,202 @@ def initialize_integer_site_from_snapshot(root: Path, site_id: int, data: bytes)
     return _create_new_site(IntegerSite(root, requested_id), snapshot=snapshot)
 
 
+FIT_AP_SUBJECTS_TABLE = "collection_fit_ap_subjects"
+
+
+def _create_fit_ap_subjects_schema(db: sqlite3.Connection, domain: str) -> None:
+    # Each database contains exactly one site. Use the original same-store
+    # parent pair, not two independent foreign keys for task and session.
+    parent = {"tasks": "collection_admissions", "history": "collection_history_index"}[domain]
+    binding = "task_id, session_id"
+    receipt_column = ""
+    session_fk = ""
+    if domain == "tasks":
+        db.execute("CREATE UNIQUE INDEX sessions_task_session ON sessions(task_id, session_id)")
+        session_fk = ", FOREIGN KEY(task_id, session_id) REFERENCES sessions(task_id, session_id)"
+    else:
+        binding += ", raw_receipt_sha256"
+        receipt_column = """raw_receipt_sha256 TEXT NOT NULL CHECK(length(raw_receipt_sha256) = 64
+            AND raw_receipt_sha256 NOT GLOB '*[^0-9a-f]*'),"""
+    db.execute(f"CREATE UNIQUE INDEX {parent}_fit_ap_subject_binding ON {parent}({binding})")
+    db.execute(f"""CREATE TABLE {FIT_AP_SUBJECTS_TABLE} (
+        task_id INTEGER NOT NULL CHECK(task_id > 0),
+        session_id INTEGER NOT NULL CHECK(session_id > 0),
+        observation_kind TEXT NOT NULL CHECK(length(observation_kind) BETWEEN 1 AND 64),
+        observation_ordinal INTEGER NOT NULL CHECK(observation_ordinal > 0),
+        entity_kind TEXT NOT NULL CHECK(entity_kind = 'FIT_AP'),
+        fit_ap_id INTEGER NOT NULL CHECK(fit_ap_id > 0),
+        ac_id INTEGER NOT NULL CHECK(ac_id > 0),
+        {receipt_column}
+        PRIMARY KEY(task_id, observation_kind, observation_ordinal),
+        FOREIGN KEY({binding}) REFERENCES {parent}({binding}){session_fk}
+    ) STRICT, WITHOUT ROWID""")
+    db.execute(f"CREATE INDEX {FIT_AP_SUBJECTS_TABLE}_by_ap ON {FIT_AP_SUBJECTS_TABLE}(ac_id, fit_ap_id, task_id)")
+
+
+def _verify_fit_ap_subjects_for_site_schema(db: sqlite3.Connection, domain: str, *, version: int) -> None:
+    if type(version) is not int:
+        raise ValueError("unrecognized Catalog site schema")
+    if version == _SCHEMA_VERSION:
+        return
+    from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_SITE_VERSION
+
+    if version != FIT_AP_SPLIT_SITE_VERSION:
+        raise ValueError("unrecognized Catalog site schema")
+    if domain not in {"tasks", "history"}:
+        return
+    # Compare canonical fresh-v4 DDL, not semantic equivalence of external SQL.
+    parent = {"tasks": "collection_admissions", "history": "collection_history_index"}[domain]
+    names = [FIT_AP_SUBJECTS_TABLE, FIT_AP_SUBJECTS_TABLE + "_by_ap", parent + "_fit_ap_subject_binding"]
+    if domain == "tasks":
+        names.append("sessions_task_session")
+    query = (
+        "SELECT type,name,tbl_name,sql FROM main.sqlite_schema WHERE name IN ("
+        + ",".join("?" for _ in names) + ") ORDER BY name"
+    )
+    with closing(sqlite3.connect(":memory:")) as expected:
+        if domain == "tasks":
+            expected.execute("CREATE TABLE sessions(task_id,session_id)")
+            expected.execute("CREATE TABLE collection_admissions(task_id,session_id)")
+        else:
+            expected.execute("CREATE TABLE collection_history_index(task_id,session_id,raw_receipt_sha256)")
+        _create_fit_ap_subjects_schema(expected, domain)
+        if db.execute(query, names).fetchall() != expected.execute(query, names).fetchall():
+            raise ValueError(f"split FIT-AP {domain} subject schema mismatch")
+
+
+def initialize_fit_ap_split_test_site(root: Path, site_id: int, *, static_snapshot: bytes | None = None) -> Path:
+    """Build a fresh isolated site for Static/typed-store integration only."""
+    site_id = require_id(site_id)
+    root = _scoped(root)
+    if any(root.iterdir()):
+        raise FileExistsError("FIT-AP split requires an empty isolated TEST root")
+    if static_snapshot is not None:
+        with closing(sqlite3.connect(":memory:")) as db, db:
+            db.execute("PRAGMA foreign_keys=ON")
+            from netconsole.repositories.v2_fit_ap_static_schema import split_fit_ap_static_schema
+
+            db.executescript(split_fit_ap_static_schema(_STORES["static"]))
+            _import_fit_ap_split_snapshot(db, site_id, static_snapshot)
+    folder = root / str(site_id)
+    folder.mkdir()
+    _build_integer_site(folder, site_id, include_heartbeat_test_history=True, split_fit_ap_static=True)
+    if static_snapshot is not None:
+        with closing(sqlite3.connect((folder / "static.sqlite3").as_uri() + "?mode=rw", uri=True)) as db, db:
+            db.execute("PRAGMA foreign_keys=ON")
+            _import_fit_ap_split_snapshot(db, site_id, static_snapshot)
+    verify_fit_ap_split_test_site(root, site_id)
+    return folder
+
+
+def verify_fit_ap_split_test_site(root: Path, site_id: int) -> None:
+    """Reopen the four candidate stores read-only; mixed versions are never admitted."""
+    from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import (
+        _verify_foundation_inventory, _verify_foundation_store,
+    )
+    from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_SITE_VERSION
+
+    site_id = require_id(site_id)
+    folder = _scoped(root) / str(site_id)
+    _verify_foundation_inventory(folder)
+    for domain in _STORES:
+        with closing(sqlite3.connect((folder / f"{domain}.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+            _verify_foundation_store(db, site_id, domain, version=FIT_AP_SPLIT_SITE_VERSION)
+            if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise ValueError("FIT-AP split has inconsistent foundation references")
+            if domain == "static":
+                _verify_split_static_ddl(db)
+
+
+def _verify_split_static_ddl(db: sqlite3.Connection) -> None:
+    from netconsole.repositories.v2_fit_ap_static_schema import split_fit_ap_static_schema
+
+    query = ("SELECT type,name,tbl_name,sql FROM sqlite_schema "
+             "WHERE name NOT IN ('site_meta','sqlite_sequence') ORDER BY type,name")
+    with closing(sqlite3.connect(":memory:")) as expected:
+        expected.executescript(split_fit_ap_static_schema(_STORES["static"]))
+        if db.execute(query).fetchall() != expected.execute(query).fetchall():
+            raise ValueError("split Static does not match the exact candidate DDL")
+
+
+def _fit_ap_split_snapshot_tables(db: sqlite3.Connection):
+    # Caller has already qualified the candidate or constructed trusted DDL.
+    expected = {"organizations", "devices", "management_addresses", "ports", "rail_segments", "fit_ap_segments",
+                "site_profile", "vehicles", "syslog_settings", "sources", "source_generations",
+                "source_device_bindings", "light_pack_receipts", "light_pack_devices",
+                "fit_ap_devices", "fit_ap_radios", "fit_ap_wlans"}
+    actual = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")} - {"sqlite_sequence", "site_meta"}
+    if actual != expected:
+        raise ValueError("unexpected split Static snapshot table inventory")
+    for table in sorted(expected):
+        layout = db.execute(f"PRAGMA table_info({table})").fetchall()
+        columns = tuple(row[1] for row in layout)
+        key = tuple(row[1] for row in sorted((row for row in layout if row[5]), key=lambda row: row[5]))
+        yield table, columns, key
+
+
+def _split_static_bytes(db: sqlite3.Connection, site_id: int) -> bytes:
+    from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_SITE_VERSION
+
+    records = {}
+    remaining = _STATIC_EXPORT_LIMIT
+    for table, columns, key in _fit_ap_split_snapshot_tables(db):
+        rows = db.execute(f"SELECT {','.join(columns)} FROM {table} ORDER BY {','.join(key)} LIMIT ?",
+                          (remaining + 1,)).fetchall()
+        remaining -= len(rows)
+        if remaining < 0:
+            raise StaticSnapshotCapacityError("split Static snapshot exceeds its row limit")
+        records[table] = rows
+    raw = json.dumps({"kind": "netconsole-v2-fit-ap-split-static", "site_schema": FIT_AP_SPLIT_SITE_VERSION,
+                      "site_id": site_id, "records": records}, sort_keys=True, separators=(",", ":"),
+                     ensure_ascii=False).encode()
+    if len(raw) > _STATIC_EXPORT_BYTES:
+        raise StaticSnapshotCapacityError("split Static snapshot exceeds its byte limit")
+    return raw
+
+
+def _import_fit_ap_split_snapshot(db: sqlite3.Connection, site_id: int, raw: bytes) -> None:
+    from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_SITE_VERSION
+
+    if type(raw) is not bytes or not 0 < len(raw) <= _STATIC_EXPORT_BYTES:
+        raise ValueError("invalid split Static snapshot size")
+    value = json.loads(raw)
+    if (type(value) is not dict or set(value) != {"kind", "site_schema", "site_id", "records"}
+            or value["kind"] != "netconsole-v2-fit-ap-split-static"
+            or type(value["site_schema"]) is not int or value["site_schema"] != FIT_AP_SPLIT_SITE_VERSION
+            or type(value["site_id"]) is not int or value["site_id"] != site_id or type(value["records"]) is not dict):
+        raise ValueError("invalid split Static snapshot identity")
+    records = value["records"]
+    tables = tuple(_fit_ap_split_snapshot_tables(db))
+    if set(records) != {table for table, _, _ in tables}:
+        raise ValueError("unexpected split Static snapshot records")
+    remaining = _STATIC_EXPORT_LIMIT
+    for table, columns, _ in tables:
+        rows = records[table]
+        if type(rows) is not list or len(rows) > remaining or any(type(row) is not list or len(row) != len(columns)
+                or any(item is not None and type(item) not in {int, str} for item in row) for row in rows):
+            raise ValueError("invalid split Static snapshot rows")
+        remaining -= len(rows)
+    db.execute("PRAGMA defer_foreign_keys=ON")
+    layout = {table: columns for table, columns, _ in tables}
+    # AC rows must precede AP rows because the active-owner trigger is immediate.
+    for table in ("devices", *(name for name in layout if name != "devices")):
+        columns = layout[table]
+        db.executemany(f"INSERT INTO {table}({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
+                       records[table])
+    if db.execute("PRAGMA foreign_key_check").fetchone() is not None or _split_static_bytes(db, site_id) != raw:
+        raise ValueError("split Static snapshot must round-trip canonically with exact references")
+
+
+def export_fit_ap_split_test_snapshot(root: Path, site_id: int) -> bytes:
+    """Test-only snapshot; the legacy Product importer must reject this format."""
+    verify_fit_ap_split_test_site(root, site_id)
+    uri = (_scoped(root) / str(site_id) / "static.sqlite3").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.execute("BEGIN")
+        return _split_static_bytes(db, site_id)
+
+
 def _create_new_site(site: IntegerSite, *, snapshot: StaticSnapshotPreflight | None = None) -> IntegerSite:
     folder = site.directory
     folder.mkdir()
@@ -3054,12 +3251,14 @@ def _build_integer_site(
     include_formal_syslog: bool = False, include_formal_heartbeat: bool = False,
     include_formal_ac_mesh: bool = False, include_formal_mr_mesh: bool = False,
     include_formal_mr_switch_history: bool = False, include_formal_mr_channel_busy: bool = False,
-    include_formal_mr_radio_statistics: bool = False,
+    include_formal_mr_radio_statistics: bool = False, split_fit_ap_static: bool = False,
 ) -> None:
     """Build one already-admitted directory with the canonical V2 foundation."""
     site_id = require_id(site_id)
     if not isinstance(folder, Path) or not folder.is_dir():
         raise ValueError("integer site build directory must already exist")
+    if split_fit_ap_static and (snapshot is not None or any(folder.iterdir())):
+        raise ValueError("FIT-AP split requires a fresh site without a legacy snapshot")
     if (include_formal_quick_ping or include_formal_syslog or include_formal_heartbeat or include_formal_ac_mesh or include_formal_mr_mesh or include_formal_mr_switch_history or include_formal_mr_radio_statistics) and (
         include_heartbeat_test_history or any(folder.iterdir())
     ):
@@ -3071,6 +3270,13 @@ def _build_integer_site(
         if folder.name != str(site_id) or safe_path(folder) != folder:
             raise ValueError("Heartbeat TEST History requires the canonical isolated integer site")
     for domain, schema in _STORES.items():
+        version = _SCHEMA_VERSION
+        if split_fit_ap_static:
+            from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_SITE_VERSION, split_fit_ap_static_schema
+
+            version = FIT_AP_SPLIT_SITE_VERSION
+            if domain == "static":
+                schema = split_fit_ap_static_schema(schema)
         if include_formal_mr_channel_busy:
             schema = schema.replace(_DEVICE_DIAGNOSTIC_QUICK_PING_ADMISSION_DDL, _DEVICE_DIAGNOSTIC_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL).replace(
                 _DEVICE_DIAGNOSTIC_QUICK_PING_HISTORY_INDEX_DDL, _DEVICE_DIAGNOSTIC_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL,
@@ -3096,7 +3302,9 @@ def _build_integer_site(
                 "CREATE TABLE site_meta(site_id INTEGER NOT NULL CHECK(site_id > 0), "
                 "domain TEXT NOT NULL, version INTEGER NOT NULL) STRICT;" + schema,
             )
-            connection.execute("INSERT INTO site_meta VALUES (?, ?, ?)", (site_id, domain, _SCHEMA_VERSION))
+            connection.execute("INSERT INTO site_meta VALUES (?, ?, ?)", (site_id, domain, version))
+            if split_fit_ap_static and domain in {"tasks", "history"}:
+                _create_fit_ap_subjects_schema(connection, domain)
             if domain == "tasks" and not include_heartbeat_test_history:
                 from netconsole.repositories.v2_product_export_tasks import _check_product_export_tasks_schema
                 _check_product_export_tasks_schema(connection, create=True)
@@ -3112,7 +3320,7 @@ def _build_integer_site(
                 if domain == "history":
                     connection.execute(_QUICK_PING_HISTORY_RANGE_DDL)
                     connection.execute(_QUICK_PING_COMPLETION_EVIDENCE_DDL)
-            if include_formal_syslog and domain in _FORMAL_SYSLOG_SCHEMA:
+            if include_formal_syslog and domain in _FORMAL_SYSLOG_SCHEMA and not (split_fit_ap_static and domain == "static"):
                 for _kind, _name, _table, ddl in _FORMAL_SYSLOG_SCHEMA[domain]:
                     connection.execute(ddl)
                 if domain == "history":
@@ -3217,7 +3425,7 @@ def _build_integer_site(
                     _read_plan(connection,site_id,present=True)
                 if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                     raise ValueError("imported V2 Static references are inconsistent")
-            if include_formal_syslog and domain == "static" and (
+            if include_formal_syslog and domain == "static" and not split_fit_ap_static and (
                 snapshot is None or "syslog_settings" not in snapshot.records
             ):
                 # Formal fresh sites have a saved listener configuration, not
