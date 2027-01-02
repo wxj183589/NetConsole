@@ -381,7 +381,9 @@ def _stats(events: list[dict[str, Any]], start_ns: int, before_ns: int) -> dict[
                                "avg": sum(values) / len(values), "max": max(values)}
                         for name, values in metric_values.items()},
             "coverage_minutes": len({int(row["timestamp_ns"]) // 60_000_000_000 for row in rows}),
-            "window_minutes": max(0, math.ceil((before_ns - start_ns) / 60_000_000_000)),
+            # Match coverage_minutes: intersecting UTC buckets, with an exclusive upper bound.
+            "window_minutes": max(0, (before_ns - 1) // 60_000_000_000 - start_ns // 60_000_000_000 + 1)
+            if before_ns > start_ns else 0,
             "first_timestamp": rows[0]["timestamp"] if rows else None,
             "last_timestamp": rows[-1]["timestamp"] if rows else None,
             "status": "AVAILABLE",

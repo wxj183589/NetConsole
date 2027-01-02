@@ -1,6 +1,7 @@
 """Bounded contract tests for the V2 cross-source vehicle quality report."""
 
 from contextlib import contextmanager, nullcontext
+from hashlib import sha256
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -260,6 +261,50 @@ def test_stats_keep_unknown_out_of_probe_denominator():
     assert stats["rtt_min_ms"] == 0 and stats["rtt_avg_ms"] == 0 and stats["rtt_p95_ms"] == 0
     assert stats["unknown"] == 1
     assert stats["position_evidence"] == {"matched": 0, "ambiguous": 0, "unknown": 3}
+
+
+@pytest.mark.parametrize("start_ns,before_ns,expected", [
+    (0, 60_000_000_000, 1),
+    (1_000_000, 60_001_000_000, 2),
+    (59_999_000_000, 60_001_000_000, 2),
+    (60_000_000_000, 120_000_000_000, 1),
+    (59_999_000_000, 60_000_000_000, 1),
+    (0, 1, 1),
+    (60_000_000_000, 60_000_000_000, 0),
+])
+def test_stats_count_intersecting_utc_minute_buckets(start_ns, before_ns, expected):
+    # The receive window is start-inclusive/before-exclusive, not elapsed minutes.
+    stats = composite._stats([], start_ns, before_ns)
+    assert all(row["window_minutes"] == expected for row in stats.values())
+
+
+def test_cross_source_query_and_export_share_utc_minute_window(monkeypatch, tmp_path):
+    runtime = SimpleNamespace(enrollment=SimpleNamespace(site_id=1), launch_id="a" * 32)
+    start = "2026-01-01T00:00:59.999Z"
+    before = "2026-01-01T00:01:00.001Z"
+    events = [
+        _event("MESH", composite.history_epoch_nanos(start), "mesh:1", outcome="OBSERVED"),
+        _event("MESH", composite.history_epoch_nanos(before) - 1, "mesh:2", outcome="OBSERVED"),
+    ]
+    statuses = {source: {"state": "AVAILABLE", "count": int(source == "MESH") * 2}
+                for source in composite._SOURCES}
+    monkeypatch.setattr(composite, "_read_all", lambda *args, **kwargs: (events, statuses))
+    page = composite.query_cross_source_vehicle_quality(
+        runtime, vehicle_id=11, assignment_id=22, received_from=start, received_before=before,
+        sources=("MESH",),
+    )
+    snapshot_path = tmp_path / "minute-window.json"
+    digest = composite.prepare_cross_source_snapshot(
+        runtime, snapshot_path, vehicle_id=11, assignment_id=22,
+        received_from=start, received_before=before,
+    )
+    payload = snapshot_path.read_bytes()
+    assert sha256(payload).hexdigest() == digest
+    snapshot = json.loads(payload)
+    assert page["stats"]["MESH"] == snapshot["stats"]["MESH"]
+    stats = page["stats"]["MESH"]
+    assert stats["coverage_minutes"] == stats["window_minutes"] == 2
+    assert snapshot["rows"] == events
 
 
 def test_position_evidence_keeps_vehicle_identity_but_refuses_current_ap_inference():
