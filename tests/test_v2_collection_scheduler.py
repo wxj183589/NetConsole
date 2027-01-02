@@ -60,6 +60,42 @@ def test_scheduler_constructor_rolls_back_started_workers_when_later_start_fails
         assert future.result(timeout=2) == "ok"
 
 
+@pytest.mark.parametrize("prime_worker", [False, True])
+def test_scheduler_preserves_failure_when_dispatch_scope_suppresses_exception(prime_worker):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def reservation(_stop):
+        try:
+            yield
+        except RuntimeError:
+            pass
+
+    failure = RuntimeError("capture failed inside dispatch reservation")
+
+    def fail(_stop):
+        raise failure
+
+    scheduler = CollectionScheduler(max_active=1, raw_budget_bytes=10)
+    try:
+        if prime_worker:
+            # A stale result must not masquerade as this failure.
+            _, first = scheduler.submit("first", "device", lambda _stop: "old-result")
+            assert first.result(timeout=2) == "old-result"
+        _, failed = scheduler.submit("failed", "device", fail,
+                                     estimated_raw_bytes=10, reserve_dispatch=reservation)
+        with pytest.raises(RuntimeError, match="capture failed") as caught:
+            failed.result(timeout=2)
+        assert caught.value is failure
+        assert scheduler.budget_snapshot()["reserved_raw_bytes"] == 0
+        assert scheduler.active_count == scheduler.pending_count == 0
+        _, following = scheduler.submit("following", "device", lambda _stop: "recovered",
+                                        estimated_raw_bytes=10)
+        assert following.result(timeout=2) == "recovered"
+    finally:
+        scheduler.shutdown()
+
+
 def test_scheduler_caps_workers_and_rejects_duplicate_device():
     scheduler = CollectionEngine().create_scheduler(max_queue=4)
     entered, release = Event(), Event()
