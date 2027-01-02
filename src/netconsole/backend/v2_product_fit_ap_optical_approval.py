@@ -158,6 +158,7 @@ class ProductFitApOpticalOwner:
         self._budget, self._sample = budget, sample
         self._stop, self._lock, self._used = Event(), Lock(), False
         self._active_io_lock, self._active_io = Lock(), None
+        self._active_io_interrupted = False
         self._close_unconfirmed = False
         self._drain_probe = None
         self._drain_stack = None
@@ -199,12 +200,14 @@ class ProductFitApOpticalOwner:
                 self._interrupt_active_io()
 
     def _interrupt_active_io(self):
-        if self._active_io is not None:
+        if self._active_io is not None and not self._active_io_interrupted:
             try:
                 self._active_io.shutdown(SHUT_RDWR)
             except OSError:
                 # A concurrent peer exit is not proof of confirmed close.
                 pass
+            else:
+                self._active_io_interrupted = True
 
     @contextmanager
     def _hold_active_io(self, session):
@@ -213,6 +216,7 @@ class ProductFitApOpticalOwner:
         owned_socket = getattr(transport, "sock", None)
         with self._active_io_lock:
             self._active_io = owned_socket
+            self._active_io_interrupted = False
         try:
             if self._stop.is_set():
                 with self._active_io_lock:
@@ -221,12 +225,17 @@ class ProductFitApOpticalOwner:
             try:
                 yield
             except (OSError, EOFError) as exc:
-                if self._stop.is_set():
+                # A stop request alone does not explain a transport failure.
+                with self._active_io_lock:
+                    interrupted = self._active_io_interrupted
+                    self._active_io = None
+                if interrupted:
                     raise InterruptedError("FIT-AP optical command cancelled") from exc
                 raise
         finally:
             with self._active_io_lock:
                 self._active_io = None
+                self._active_io_interrupted = False
 
     @property
     def last_task_id(self) -> int | None:

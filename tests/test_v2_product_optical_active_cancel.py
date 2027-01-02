@@ -17,6 +17,7 @@ def _owner():
     owner._stop, owner._lock = Event(), Lock()
     owner._credential_provider = None
     owner._active_io_lock, owner._active_io = Lock(), None
+    owner._active_io_interrupted = False
     owner._close_unconfirmed = False
     return owner
 
@@ -80,6 +81,25 @@ def test_cancel_between_session_open_and_capture_prevents_command():
             pytest.fail("cancelled session must not start an optical command")
     assert owner._active_io is None
     assert calls == [SHUT_RDWR]
+
+
+def test_failed_socket_shutdown_does_not_reclassify_transport_failure():
+    owner = _owner()
+    failure = ConnectionError("independent SSH read failure")
+
+    def shutdown(how):
+        assert how == SHUT_RDWR
+        raise OSError("peer already disconnected")
+
+    session = SimpleNamespace(remote_conn=SimpleNamespace(transport=SimpleNamespace(
+        sock=SimpleNamespace(shutdown=shutdown))))
+    with pytest.raises(ConnectionError) as caught:
+        with owner._hold_active_io(session):
+            owner.request_shutdown()
+            raise failure
+
+    assert caught.value is failure
+    assert owner._active_io is None
 
 
 def test_real_optical_owner_cancelled_io_finishes_cancelled_after_native_close(protected_optical, monkeypatch):
