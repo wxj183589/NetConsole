@@ -1,6 +1,6 @@
 # NetConsole
 
-NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。 [V2](docs/architecture/netconsole-v2/README.md)
+NetConsole V2 是唯一正式产品，正式研发、集成和交付主线为 `main`；`nc-v2` 保留为迁移观察分支，`nc-v1` 为冻结的 V1 只读备份。批量历史导入暂缓。 [V2](docs/architecture/netconsole-v2/README.md)
 
 简体中文 | [English](README_EN.md)
 
@@ -148,7 +148,7 @@ V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetCons
 .\.venv\Scripts\python.exe -m pytest tests\test_v2_integer_foundation.py tests\test_v2_product_tasks_history_exact.py -q
 ```
 
-提交前按 Change Impact 自动选择本地质量门；L4 或最终 `nc-v2` baseline 显式执行 FULL：
+提交前按 Change Impact 自动选择本地质量门；L4 或最终 `main` baseline 显式执行 FULL：
 
 ```powershell
 .\.venv\Scripts\python.exe -m scripts.quality.local_gate --mode auto

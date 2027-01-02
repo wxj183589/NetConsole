@@ -17,7 +17,7 @@ NetConsole 的回归验证以“修改了哪个契约、哪些消费者依赖该
 5. Feature Registry/Snapshot 修改影响导航、FeatureGate、Full/Customer 交付配置和正式包。
 6. PathResolver、DataRoot、SQLite schema/upgrade 修改影响所有局点数据与后台任务。
 7. Electron Main/Preload/IPC/Backend 生命周期修改影响全部窗口和本机能力。
-8. 长生命周期 worktree 反复合并 `nc-v2`，把不属于原任务的共享冲突和其他线程修改带入业务分支。
+8. 长生命周期 worktree 反复合并 `main`，把不属于原任务的共享冲突和其他线程修改带入业务分支。
 
 因此，历史 one-off regression 只能作为证据来源；长期保护应沉淀为共享契约测试、消费者测试和稳定主线 smoke。
 
@@ -113,7 +113,7 @@ Registry/Guard 必须失败关闭以下错误：L3/L4 无 owner/consumer/check�
 
 ### FULL
 
-适用于 L4、发布和新的 `nc-v2` baseline：完整受支持 Python/Renderer/Electron 基线、架构门和适用构建检查。真实设备、Windows GUI、签名、升级、正式安装包仍单独记录，不能由自动测试替代。
+适用于 L4、发布和新的 `main` baseline：完整受支持 Python/Renderer/Electron 基线、架构门和适用构建检查。真实设备、Windows GUI、签名、升级、正式安装包仍单独记录，不能由自动测试替代。
 
 ## 主线 Smoke Matrix
 
@@ -138,8 +138,8 @@ Registry/Guard 必须失败关闭以下错误：L3/L4 无 owner/consumer/check�
 
 ## Worktree 与合并规则
 
-- 普通功能分支尽量在 1 到 2 天内完成。超过该周期且已明显落后 `nc-v2` 时，优先从最新 `nc-v2` 建新分支并移植本任务提交。
-- 业务分支同步 `nc-v2` 时遇到不属于当前领域的共享文件冲突，标记 `out-of-scope conflict`，停止顺手解决；重新评估风险等级，必要时重建分支。
+- 普通功能分支尽量在 1 到 2 天内完成。超过该周期且已明显落后 `main` 时，优先从最新 `main` 建新分支并移植本任务提交。
+- 业务分支同步 `main` 时遇到不属于当前领域的共享文件冲突，标记 `out-of-scope conflict`，停止顺手解决；重新评估风险等级，必要时重建分支。
 - 同一时间最多保持一个大型共享基础设施重构。不同业务功能可以并行，但不得同时重设计多个 L3/L4 契约。
 - 分支旧测试结果在合并后不能证明最终组合。L3/L4 必须在最终合并 commit 上重新执行 Registry 指定消费者回归；L4 还执行完整支持基线和适用 platform/package gate。
 - 合并前后都检查同一共享高风险路径是否有并行 worktree 修改，并在交付中明确列出。

@@ -53,13 +53,13 @@ worktrees/verification/<task>
 worktrees/build/<task>
 ```
 
-优先复用同任务、同负责人、同文件范围且干净的固定工作树。先独立核对 GitHub `nc-v2` 完整 SHA；新任务使用 detached 工作树，不建立永久分支，不重置已有成果。创建入口核对 Git 注册及祖先目录重解析点，在操作前独占登记，发现已有不匹配工作树、未跟踪内容或错误就保留并停止；不以重复创建替代恢复。历史位置可保留待核验，不作为创建模板；全量布局检查仍单独运行。
+优先复用同任务、同负责人、同文件范围且干净的固定工作树。先独立核对 GitHub `main` 完整 SHA；新任务使用 detached 工作树，不建立永久分支，不重置已有成果。创建入口核对 Git 注册及祖先目录重解析点，在操作前独占登记，发现已有不匹配工作树、未跟踪内容或错误就保留并停止；不以重复创建替代恢复。历史位置可保留待核验，不作为创建模板；全量布局检查仍单独运行。
 
 ```powershell
-python -m scripts.maintenance.task_worktree create <task> --category verification --base <verified-nc-v2-full-sha> --owner <agent> --scope <path>
+python -m scripts.maintenance.task_worktree create <task> --category verification --base <verified-main-full-sha> --owner <agent> --scope <path>
 ```
 
-恢复时重读 GitHub `nc-v2`、任务登记和实际进程/租约。任务结束立即释放该任务租约、登记证据及交付 SHA，核对真正的 Git common dir、任务所有权和最新正式主线祖先关系，检查 staged、unstaged、untracked、ignored、独有提交、实际进程/租约、测试证据及真实数据。确认全空闲且可再生，才执行原生 `git worktree remove`（不加 `--force`）。迁移仍在用的工作树先停稳该任务、核对新旧归属和 Git 支持性，再用 `git worktree move` 并复验依赖和运行配置。无法核实活动占用或需要触及未授权的 Git 目录时保留。临时中转仅在已回读并核验可恢复后回收；不得整体归档所有残留或按名称删除。回收需要保留源 SHA、去向、原因及实际空间变化。已有历史兼容入口不能作为 ROG 自动回收依据。
+恢复时重读 GitHub `main`、任务登记和实际进程/租约。任务结束立即释放该任务租约、登记证据及交付 SHA，核对真正的 Git common dir、任务所有权和最新正式主线祖先关系，检查 staged、unstaged、untracked、ignored、独有提交、实际进程/租约、测试证据及真实数据。确认全空闲且可再生，才执行原生 `git worktree remove`（不加 `--force`）。迁移仍在用的工作树先停稳该任务、核对新旧归属和 Git 支持性，再用 `git worktree move` 并复验依赖和运行配置。无法核实活动占用或需要触及未授权的 Git 目录时保留。临时中转仅在已回读并核验可恢复后回收；不得整体归档所有残留或按名称删除。回收需要保留源 SHA、去向、原因及实际空间变化。已有历史兼容入口不能作为 ROG 自动回收依据。
 
 旧版 `D:\NetConsoleData-dev` 与 V2 `D:\NetConsoleData-dev-v2` 都是长期业务根，严禁自动化、合成、一次性数据库、故障注入、临时验证、中转或清理触及。V2 正常 Electron 开发运行只有在持久 V2 启动契约通过后才按进程配置选新根，不硬编码安装默认路径。
 
