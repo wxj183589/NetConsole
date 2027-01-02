@@ -42,6 +42,7 @@ function active(s:ReturnType<typeof scope>){
 }
 function reset(){generation++;request?.abort();request=undefined;open.value=false;busy.value=false;selected.value='';acs.value=[];notice.value=''}
 watch(()=>[props.siteId,props.launchId,props.detail.device.device_id,props.detail.device.retired,props.detail.controller_id,
+  props.detail.device.name,props.detail.device.org_id,props.detail.device.kind,props.detail.controller_name,
   props.detail.controller_assignment_period,siteContextState.value,activeSiteContext.value?.siteId,activeSiteContext.value?.revision],
   () => { needsRefresh.value=false;reset() },{flush:'sync'})
 onBeforeUnmount(reset)

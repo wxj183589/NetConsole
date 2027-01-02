@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { mount,flushPromises } from '@vue/test-utils'
+import { reactive, nextTick } from 'vue'
 import { afterEach,beforeEach,it,expect,vi } from 'vitest'
 import { clearSiteContext,markSiteContextRollback,markSiteContextSwitching,setActiveSiteContext } from '../../stores/siteContext'
 import FitApControllerRegistration from './FitApControllerRegistration.vue'
@@ -116,6 +117,60 @@ it('invalidates an open confirmation when the same controller returns under a ne
   expect(m.request).toHaveBeenCalledTimes(1)
   expect(w.emitted('saved')).toBeUndefined()
   expect(w.find('[data-testid="fit-ap-controller-select"]').exists()).toBe(false)
+  w.unmount()
+})
+
+it.each(['name', 'org_id', 'kind', 'controller_name'] as const)('invalidates confirmation when displayed %s changes', async field => {
+  const w = await mountReplacement('0')
+  const detail = reactive({ ...w.props().detail, device: { ...w.props().detail.device } })
+  await w.setProps({ detail })
+  await w.get('[data-testid="fit-ap-controller-open"]').trigger('click')
+  await flushPromises()
+  await w.get('[data-testid="fit-ap-controller-select"]').setValue('11')
+  let finish!: (confirmed: boolean) => void
+  m.confirm.mockReturnValueOnce(new Promise<boolean>(resolve => { finish = resolve }))
+  await w.get('[data-testid="fit-ap-controller-confirm"]').trigger('click')
+  if (field === 'controller_name') detail.controller_name = 'Renamed old AC'
+  else if (field === 'name') detail.device.name = 'Renamed AP'
+  else if (field === 'kind') detail.device.kind = 'switch'
+  else detail.device.org_id = 3
+  await nextTick()
+  finish(true)
+  await flushPromises()
+  expect(m.request).toHaveBeenCalledTimes(1)
+  expect(w.emitted('saved')).toBeUndefined()
+  expect(w.find('[data-testid="fit-ap-controller-select"]').exists()).toBe(false)
+  w.unmount()
+})
+
+it('discards ready reply after in-place organization changes and requires fresh confirmation', async () => {
+  const w = mountRegistration()
+  const detail = reactive({ ...w.props().detail, device: { ...w.props().detail.device } })
+  await w.setProps({ detail })
+  await w.get('[data-testid="fit-ap-controller-open"]').trigger('click')
+  await flushPromises()
+  await w.get('[data-testid="fit-ap-controller-select"]').setValue('10')
+  let finish!: (value: unknown) => void
+  m.request.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  await w.get('[data-testid="fit-ap-controller-confirm"]').trigger('click')
+  await flushPromises()
+  detail.device.org_id = 3
+  await nextTick()
+  finish({ site_id: 8, launch_id: m.scope.launchId, model: 'netconsole-v2-integer', schema_version: 1,
+    status: 'ready', profile: 'persistent-readonly', fit_ap_controller_create_enabled: true })
+  await flushPromises()
+  expect(m.request).toHaveBeenCalledTimes(2)
+  expect(w.emitted('saved')).toBeUndefined()
+  await w.get('[data-testid="fit-ap-controller-open"]').trigger('click')
+  await flushPromises()
+  await w.get('[data-testid="fit-ap-controller-select"]').setValue('10')
+  await w.get('[data-testid="fit-ap-controller-confirm"]').trigger('click')
+  await flushPromises()
+  expect(m.confirm).toHaveBeenCalledTimes(2)
+  expect(m.request).toHaveBeenLastCalledWith(expect.stringContaining('/fit-ap-controller?'), expect.objectContaining({
+    method: 'POST', body: expect.stringContaining('"ap_org_id":"3"'),
+  }))
+  expect(w.emitted('saved')).toEqual([['AC A']])
   w.unmount()
 })
 

@@ -16,6 +16,8 @@ V2 批量导入的预览同时绑定目标组织节点及其完整祖先链。�
 
 ## 当前状态
 
+V2 FIT-AP 所属 AC 登记／更换弹窗在 AP 名称、组织、类型或原 AC 名称原位更新时立即废弃旧确认及待返回的运行能力检查。须重新打开并确认最新资料后才可调用既有归属 API；此规则不改变 Repository 身份、归属代次、地址或写入授权。
+
 设备管理由 Electron 唯一桌面宿主中的 Vue Renderer 提供。基础台账和档案入口共用设备 UUID。人工桌面操作和真实设备采集状态保持 `IMPLEMENTED_UNVERIFIED / REAL_DEVICE_PENDING`。
 
 ## 页面入口
