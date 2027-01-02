@@ -126,10 +126,23 @@ class ProductHeartbeatBatch:
         with self._lock:
             pending = tuple(self._pending.items())
             owners = tuple(owner for owner, _ in self._owners.values() if owner not in self._native_released)
+        error = None
         for job_id, future in pending:
-            self._scheduler.cancel_pending(job_id,future)
+            try:
+                self._scheduler.cancel_pending(job_id,future)
+            except Exception as exc:
+                if error is None:
+                    error = exc
         for owner in owners:
-            owner.request_shutdown()
+            try:
+                owner.request_shutdown()
+            except Exception as exc:
+                if error is None:
+                    error = exc
+        # One failed acknowledgement must not leave unrelated native windows
+        # running. Keep the error visible and retain all owners for drain retry.
+        if error is not None:
+            raise error
 
     def shutdown_drained(self):
         if not self._drain.acquire(blocking=False):
