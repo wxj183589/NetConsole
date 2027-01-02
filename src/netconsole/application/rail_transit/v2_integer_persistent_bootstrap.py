@@ -104,6 +104,8 @@ class IntegerPersistentBootstrapOperator:
             with closing(sqlite3.connect(":memory:")) as db, db:
                 db.execute("PRAGMA foreign_keys=ON")
                 db.executescript(split_fit_ap_static_schema(foundation._STORES["static"]))
+                from netconsole.repositories.v2_typed_fit_ap_target import create_fit_ap_target_schema
+                create_fit_ap_target_schema(db)
                 foundation._import_fit_ap_split_snapshot(db, site_id, self._static_snapshot)
             snapshot = None
         else:

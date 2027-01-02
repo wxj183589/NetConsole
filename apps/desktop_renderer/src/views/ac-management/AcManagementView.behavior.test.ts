@@ -466,7 +466,8 @@ function mountView(selectedOptical = optical(), activeAction = '', component: Co
 
 function readyForAcHistory(scope: NonNullable<typeof mocks.nativeBinding>, enrolled = false) {
   return { model: 'netconsole-v2-integer', schema_version: 1, status: 'ready', profile: 'persistent-readonly',
-    site_id: scope.siteId, launch_id: scope.launchId, enrolled_history_read: enrolled }
+    site_id: BigInt(scope.siteId) <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(scope.siteId) : scope.siteId,
+    launch_id: scope.launchId, enrolled_history_read: enrolled }
 }
 
 beforeEach(() => {
@@ -1613,8 +1614,8 @@ it('mounts the actual WirelessWorkbench route in V2 without legacy feature loadi
     // Even a temporary mode reset must never select the legacy route in this window.
     setSiteContextMode('legacy')
     await flushPromises()
-    expect(wrapper.findComponent(AcManagementView).exists()).toBe(true)
-    expect(wrapper.text()).toContain('当前局点尚未就绪')
+    expect(wrapper.findComponent(AcManagementView).exists()).toBe(false)
+    expect(wrapper.text()).toContain('无线目录能力尚未核实')
     expect(wrapper.text()).not.toContain('Native AC route')
     expect(mocks.legacyControllerList).not.toHaveBeenCalled()
     expect(mocks.legacyDeployments).not.toHaveBeenCalled()
