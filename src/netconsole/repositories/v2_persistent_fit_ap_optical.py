@@ -130,6 +130,8 @@ def _publish_verified_fit_ap_optical(
         raise ValueError("FIT-AP optical requires bounded verified positive observations")
     if stop is not None and stop.is_set():
         return False
+    if site.site_schema != _SCHEMA_VERSION:
+        raise ValueError("FIT-AP optical Dynamic identity mismatch")
     with site.transaction_guard():
         _require_optical_assignment(site, rows, assignment_period)
         dynamic = site.directory / "dynamic.sqlite3"
@@ -170,6 +172,10 @@ def commit_terminal_fit_ap_optical(
         ) or row[-1] != raw_receipt_sha256 for row in rows
     ):
         raise ValueError("FIT-AP optical observations differ from the exact admitted target")
+    # Only the legacy schema has a production optical publication contract.
+    # Reject before preparing a terminal update or opening any writable store.
+    if site.site_schema != _SCHEMA_VERSION:
+        raise ValueError("persistent collection Tasks identity mismatch")
     prepared = _prepare_collection_finish(
         site, admission, outcome="OBSERVED", fact_count=len(rows), raw_receipt_sha256=raw_receipt_sha256,
         raw_file_id=raw_file_id, receipt_file_id=receipt_file_id,
