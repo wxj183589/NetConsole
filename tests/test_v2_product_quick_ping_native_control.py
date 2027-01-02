@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+from uuid import uuid4
 
 import pytest
 
@@ -87,8 +88,47 @@ def test_native_fixture_uses_distinct_canonical_catalog_and_product_id_types():
     assert tuple(decode_id(intent[key]) for key in host._REQUEST_FIELDS) == (10, 11, 12, 13, 14)
 
 
+class _ControlRetention:
+    """Default to retaining CONTROL unless every phase and owned exit is known."""
+
+    def __init__(self, path, nodeid):
+        self.path = path
+        self.nodeid = nodeid
+        info = path.stat()
+        self.identity = (info.st_dev, info.st_ino)
+        self.outcomes = {}
+        self.processes = []
+
+    def watch_process(self, process):
+        # Keep the actual Popen object, not a PID lookup susceptible to reuse.
+        self.processes.append((process, process.pid))
+
+    def pytest_runtest_logreport(self, report):
+        if report.nodeid != self.nodeid:
+            return
+        self.outcomes[report.when] = report.outcome
+        if report.when != "teardown":
+            return
+        try:
+            info = self.path.stat()
+            removable = (
+                self.outcomes == dict.fromkeys(("setup", "call", "teardown"), "passed")
+                and bool(self.processes)
+                and all(p.pid == pid and p.poll() == 0 for p, pid in self.processes)
+                and safe_path(self.path) == self.path
+                and (info.st_dev, info.st_ino) == self.identity
+            )
+            if removable:
+                shutil.rmtree(self.path)
+            else:
+                print(f"Native CONTROL evidence retained: {self.path}")
+        except (OSError, ValueError):
+            # A changed/occupied path is evidence, not permission to force cleanup.
+            print(f"Native CONTROL cleanup refused; evidence retained: {self.path}")
+
+
 @pytest.fixture()
-def control_temp():
+def control_temp(request):
     # Normal pytest basetemp remains in the named TEST tree. Only this
     # synthetic CONTROL fixture runs in the separately approved workspace temp.
     if os.environ.get("NETCONSOLE_TEST_WINDOWS_CONTROL") != "1":
@@ -103,15 +143,19 @@ def control_temp():
         or safe_path(configured).parent != workspace_temp
     ):
         pytest.fail("native CONTROL needs a new nc-v2-native-control-* child of workspace/temp")
-    # Exclusive creation refuses even an existing empty directory. The
-    # fixture never adopts a previous run or its files.
+    # The configured path is a batch prefix, never an adopted directory.
+    # Retained evidence from one node must not block the next parameter node.
+    if configured.exists():
+        pytest.fail("native CONTROL batch prefix already exists; refusing reuse")
+    configured = configured.with_name(configured.name[:52] + "-" + uuid4().hex)
+    # Each node still exclusively creates a fresh, bounded workspace child.
     configured.mkdir(exist_ok=False)
-    try:
-        yield configured
-    finally:
-        if safe_path(configured) != configured:
-            pytest.fail("native CONTROL fixture path changed; refusing cleanup")
-        shutil.rmtree(configured)
+    retention = _ControlRetention(configured, request.node.nodeid)
+    # Report delivery happens after all fixture finalizers, including this one.
+    # Callers may register owned Popen objects here; absent a witness we retain.
+    request.node._native_control_retention = retention
+    request.config.pluginmanager.register(retention)
+    yield configured
 
 
 @pytest.fixture()
