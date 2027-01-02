@@ -135,6 +135,32 @@ def test_stage_refuses_unsafe_reuse_and_unconfirmed_writes(monkeypatch, fixture,
     assert not f.driver.handles and not f.receipt.root.exists()
 
 
+@pytest.mark.parametrize("schema", [4, 2, 5])
+def test_stage_rejects_nonlegacy_receipt_before_review_or_ticket(monkeypatch, fixture, schema):
+    """No split launch is issued until typed target and writer contracts exist."""
+    f = fixture
+    raw = json.dumps({
+        "kind": "netconsole-v2-catalog-enrollment", "schema": 1, "state": "READY",
+        "root": str(f.receipt.root), "root_volume_id": f.receipt.root_volume_id,
+        "root_file_id": f.receipt.root_file_id, "site_id": 12, "site_schema": schema,
+        "static_snapshot_sha256": f.receipt.static_snapshot_sha256,
+        "ready_marker_sha256": f.receipt.ready_marker_sha256,
+    }, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    def read_receipt(location, *, expected_site_id, expected_site_schema):
+        assert f.receipt_path in f.driver.handles
+        return controls._parse(raw, location, expected_site_id, expected_site_schema)
+
+    monkeypatch.setattr(prepare, "read_approved_catalog_receipt", read_receipt)
+    review, confirm = Mock(), Mock(return_value=True)
+    with pytest.raises(ValueError):
+        prepare.stage_fixed_product_native_launch(f.operator, review=review, confirm=confirm)
+    review.assert_not_called()
+    confirm.assert_not_called()
+    assert not f.ticket.exists() and not f.proof.exists()
+    assert not f.receipt.root.exists() and not f.driver.handles
+
+
 def test_cli_requires_explicit_console_and_exact_mode(monkeypatch):
     stdin = SimpleNamespace(isatty=lambda: True)
     stdout = SimpleNamespace(isatty=lambda: True)

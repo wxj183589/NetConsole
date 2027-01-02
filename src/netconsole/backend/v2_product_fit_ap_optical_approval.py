@@ -91,6 +91,7 @@ def _hold_native_grant(selection, receipt, launch):
         enrollment = TrustedV2CatalogEnrollment(
             receipt.root, receipt.site_id, receipt.ready_marker_sha256, receipt.root_volume_id,
             receipt.root_file_id, receipt.static_snapshot_sha256,
+            site_schema=receipt.site_schema,
         )
         source, generation = decode_id(record["source_id"]), decode_id(record["generation_id"])
         request = IntegerFitApRequest(
