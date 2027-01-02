@@ -440,14 +440,20 @@ class CollectionScheduler:
                     with scope:
                         if not job.future.set_running_or_notify_cancel():
                             continue
-                        if reservation_error is not None:
-                            raise reservation_error
-                        # Re-sample before owner start, including after waiting
-                        # for an unrelated task or dispatch resource.
-                        pressure = self.resource_pressure()
-                        if not pressure.may_start_capture:
-                            raise CollectionPrelaunchResourceBlocked(pressure)
-                        result = job.run(job.stop)
+                        try:
+                            if reservation_error is not None:
+                                raise reservation_error
+                            # Re-sample before owner start, including after waiting
+                            # for an unrelated task or dispatch resource.
+                            pressure = self.resource_pressure()
+                            if not pressure.may_start_capture:
+                                raise CollectionPrelaunchResourceBlocked(pressure)
+                            result = job.run(job.stop)
+                        except BaseException as exc:
+                            # A dispatch cleanup scope may suppress exceptions.
+                            # Preserve the job failure independently of __exit__.
+                            failure = exc
+                            raise
                 except BaseException as exc:
                     failure = exc
             finally:
