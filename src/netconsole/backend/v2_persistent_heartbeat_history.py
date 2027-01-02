@@ -255,6 +255,9 @@ def install_persistent_heartbeat_history_route(
     ) -> dict:
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
             raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        if len(keys) != len(set(keys)) or set(keys) != {"site_id", "launch_id"}:
+            raise HTTPException(400, "invalid integer Heartbeat History scope query", headers=_NO_STORE)
         if (site_id, launch_id) != (str(enrollment.site_id), audience_launch_id):
             raise HTTPException(409, "persistent V2 Heartbeat History scope changed", headers=_NO_STORE)
         if not lease_active():
